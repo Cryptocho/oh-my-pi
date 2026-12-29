@@ -23,8 +23,8 @@ export interface StandaloneJudge {
  * No session ledger exists here, so `purpose` only labels telemetry; native
  * answers still go through the shared answer cache.
  */
-export async function openStandaloneJudge(cwd: string, purpose: string): Promise<StandaloneJudge> {
-	const settings = await Settings.init({ cwd });
+export async function openStandaloneJudge(cwd: string, purpose: string, settings?: Settings): Promise<StandaloneJudge> {
+	settings ??= await Settings.init({ cwd });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const registry = new ModelRegistry(authStorage);

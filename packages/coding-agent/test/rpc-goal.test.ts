@@ -155,6 +155,7 @@ describe("RPC goal command", () => {
 		let state: GoalModeState | undefined;
 		let enabledTools = ["read"];
 		const prompts: Array<{ text: string; options: unknown }> = [];
+		let accepted = 0;
 		const newState = (objective: string, status: "active" | "paused" = "active") => goalState(objective, status);
 		const session = {
 			settings: Settings.isolated({ "goal.continuationModes": [] }),
@@ -180,6 +181,7 @@ describe("RPC goal command", () => {
 			isStreaming: false,
 			prompt: async (text: string, options: unknown) => {
 				prompts.push({ text, options });
+				(options as { onPromptAccepted?: () => void }).onPromptAccepted?.();
 				return true;
 			},
 		} as unknown as RpcGoalSession;
@@ -190,12 +192,14 @@ describe("RPC goal command", () => {
 			remoteSenderIdentityId: "phone-identity",
 			remoteSenderIsOwner: false,
 			onPromptQueued: () => {},
+			onPromptAccepted: () => accepted++,
 		};
 
 		await controller.handleRemoteAction({ kind: "goal", op: "set", objective: "/goal drop" }, context);
 		expect(state).toMatchObject({ enabled: true, goal: { objective: "/goal drop", status: "active" } });
 		expect(enabledTools).toContain("goal");
 		expect(prompts).toHaveLength(1);
+		expect(accepted).toBe(1);
 		expect(prompts[0]).toMatchObject({
 			text: "/goal drop",
 			options: {
@@ -220,6 +224,59 @@ describe("RPC goal command", () => {
 		await controller.handleRemoteAction({ kind: "goal", op: "drop", confirmed: true }, context);
 		expect(state).toBeUndefined();
 		expect(enabledTools).not.toContain("goal");
+	});
+
+	test("does not enqueue replacement Goal context after authorization is revoked", async () => {
+		let authorized = true;
+		let state: GoalModeState | undefined = goalState("current objective");
+		let setStateCalls = 0;
+		let contextSteers = 0;
+		let prompts = 0;
+		const session = {
+			settings: Settings.isolated({ "goal.continuationModes": [] }),
+			goalRuntime: {
+				replaceGoal: async ({ objective }: { objective: string }) => {
+					state = goalState(objective);
+					authorized = false;
+					return state;
+				},
+				dropGoal: async () => {
+					state = undefined;
+				},
+			},
+			getGoalModeState: () => state,
+			setGoalModeState: (next: GoalModeState | undefined) => {
+				setStateCalls++;
+				state = next;
+			},
+			restrictToolNames: false,
+			getEnabledToolNames: () => ["read", "goal"],
+			setActiveToolsByName: async () => {},
+			sendGoalModeContext: async () => {
+				contextSteers++;
+			},
+			isStreaming: true,
+			prompt: async () => {
+				prompts++;
+				return true;
+			},
+		} as unknown as RpcGoalSession;
+		const controller = new RpcGoalController(session);
+		const context = {
+			isAuthorized: () => authorized,
+			remoteSenderIdentityId: "phone-identity",
+			onPromptQueued: () => {},
+			onPromptAccepted: () => {
+				throw new Error("an unauthorized prompt must not be accepted");
+			},
+		};
+
+		await expect(
+			controller.handleRemoteAction({ kind: "goal", op: "set", objective: "replacement objective" }, context),
+		).rejects.toThrow("远程控制已失效");
+		expect(setStateCalls).toBe(0);
+		expect(contextSteers).toBe(0);
+		expect(prompts).toBe(0);
 	});
 
 	test.each([

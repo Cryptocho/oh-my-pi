@@ -309,18 +309,7 @@ export class LocalRpcSession implements SessionConnection {
 			this.#loadMessageHistory(),
 		]);
 
-		const entries: TranscriptMessage[] = messages.map((message, index) => ({
-			id: messageIdentity(message, `${this.#connectionId}:${index}`),
-			source: "local" as const,
-			message: visibleMessage(message),
-			status: "history" as const,
-		}));
-		if (state.isStreaming) {
-			const last = entries.at(-1);
-			if (isAssistantEntry(last) && last.message.completedAt === undefined)
-				entries[entries.length - 1] = { ...last, status: "streaming" };
-		}
-		for (const entry of entries) this.#registerToolRows(entry.id, entry.message);
+		this.#replaceTranscriptHistory(messages, state);
 		this.descriptor.sessionId = state.sessionId;
 		// `id` is the renderer's stable connection key; the RPC may resolve a different
 		// persisted session id, but that must not move its TranscriptStore namespace.
@@ -329,7 +318,6 @@ export class LocalRpcSession implements SessionConnection {
 		this.descriptor.modelFamily = state.model
 			? classifyModel(state.model.provider, state.model.id, { lenient: true }).family
 			: undefined;
-		this.transcript.replace(this.descriptor.id, entries, false);
 		this.#snapshot = {
 			kind: "local",
 			state,
@@ -427,6 +415,77 @@ export class LocalRpcSession implements SessionConnection {
 			}
 		}
 		throw new Error("RPC message history could not be read");
+	}
+
+	#replaceTranscriptHistory(messages: readonly AgentMessage[], state: RpcSessionState): void {
+		const entries: TranscriptMessage[] = messages.map((message, index) => ({
+			id: messageIdentity(message, String(this.#connectionId) + ":" + index),
+			source: "local" as const,
+			message: visibleMessage(message),
+			status: "history" as const,
+		}));
+		if (state.isStreaming) {
+			const last = entries.at(-1);
+			if (isAssistantEntry(last) && last.message.completedAt === undefined)
+				entries[entries.length - 1] = { ...last, status: "streaming" };
+		}
+		this.#messageIds.clear();
+		this.#toolRows.clear();
+		for (const entry of entries) this.#registerToolRows(entry.id, entry.message);
+		this.transcript.replace(this.descriptor.id, entries, false);
+	}
+
+	async #reloadSessionAfterChange(): Promise<void> {
+		if (this.#closed || this.#loading) return;
+		this.#loading = true;
+		this.#responseBoundaries.clear();
+		let loaded = false;
+		try {
+			const [state, desktopStatus, subagents, messages] = await Promise.all([
+				this.#data<RpcSessionState>({ type: "get_state" }),
+				this.#data<RpcDesktopStatusSnapshot>({ type: "get_desktop_status" }),
+				this.#data<{ subagents: RpcSubagentSnapshot[] }>({ type: "get_subagents" }).then(data => data.subagents),
+				this.#loadMessageHistory(),
+			]);
+			if (this.#closed) return;
+			this.#replaceTranscriptHistory(messages, state);
+			this.descriptor.sessionId = state.sessionId;
+			this.descriptor.title = state.sessionName || this.project.label;
+			this.descriptor.modelFamily = state.model
+				? classifyModel(state.model.provider, state.model.id, { lenient: true }).family
+				: undefined;
+			this.#replaceSnapshot({
+				state,
+				desktopStatus,
+				subagents,
+				activeTools: undefined,
+				recentAgents: undefined,
+				recentGoal: undefined,
+			});
+			await this.#refreshControlState();
+			loaded = true;
+		} catch (error) {
+			this.#emit({
+				type: "connection",
+				connected: false,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		} finally {
+			this.#loading = false;
+			const buffered = this.#bufferedFrames;
+			this.#bufferedFrames = [];
+			if (!this.#closed && loaded) {
+				this.#emit({ type: "snapshot", snapshot: this.#snapshot! });
+				for (const item of buffered) {
+					if (isMessageLifecycleFrame(item.frame)) {
+						this.#applyMessageFrame(item.frame);
+						continue;
+					}
+					if (this.#coveredByInitialSnapshot(item.frame, item.sequence)) continue;
+					this.#applyFrame(item.frame);
+				}
+			}
+		}
 	}
 
 	async #refreshControlState(): Promise<void> {
@@ -559,6 +618,17 @@ export class LocalRpcSession implements SessionConnection {
 				return;
 			case "available_commands_update":
 				if (this.#snapshot) this.#replaceSnapshot({ commands: frame.commands });
+				return;
+			case "session_info_update":
+				if (frame.sessionId !== this.descriptor.sessionId) {
+					void this.#reloadSessionAfterChange();
+					return;
+				}
+				this.descriptor.title = frame.title || this.project.label;
+				if (this.#snapshot)
+					this.#replaceSnapshot({
+						state: { ...this.#snapshot.state, sessionName: frame.title },
+					});
 				return;
 			case "fast_mode_changed":
 				this.#patchState({

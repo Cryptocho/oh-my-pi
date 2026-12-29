@@ -581,6 +581,7 @@ void main() {
           controller.actionStates[rejectedId],
           'The desktop could not apply this action',
         );
+        expect(controller.isActionConfirmed(rejectedId), isFalse);
 
         client.emit({
           'v': 1,
@@ -618,6 +619,7 @@ void main() {
           }),
         );
         expect(controller.actionStates, isEmpty);
+        expect(controller.isActionConfirmed(pendingId), isFalse);
 
         final currentId = await controller.sendAction({
           'kind': 'send',
@@ -632,6 +634,7 @@ void main() {
           }),
         );
         expect(controller.actionStates[currentId], '已接受');
+        expect(controller.isActionConfirmed(currentId), isTrue);
       } finally {
         controller.dispose();
         await client.close();
@@ -952,6 +955,74 @@ void main() {
       }
     },
   );
+
+  test('late positive recovery receipt confirms the exact unconfirmed action without retry', () async {
+    final harness = _newRecoveryHarness();
+    final oldClient = harness.client;
+    final app = harness.app;
+    final controller = harness.controller;
+    final instance = harness.instance;
+    final resumedClient = _FakeRemoteClient();
+    try {
+      await controller.start();
+      oldClient.emit(_snapshot(instance.instanceId, 'session-a'));
+      final pending = controller.sendAction(
+        {'kind': 'send', 'text': 'already delivered'},
+        awaitAck: true,
+        acknowledgementLabel: '消息发送',
+      );
+      final actionId = oldClient.sentActions.single['id']! as String;
+      final unconfirmed = expectLater(
+        pending,
+        throwsA(
+          isA<RemoteActionUnconfirmed>().having(
+            (error) => error.actionId,
+            'correlated action ID',
+            actionId,
+          ),
+          ),
+      );
+
+      oldClient.disconnect();
+      app.setClient(null);
+      await _flush();
+      await unconfirmed;
+      expect(controller.actionStates[actionId], '正在恢复电脑确认…');
+
+      app.setClient(resumedClient);
+      await _flush();
+      final query = resumedClient.subscriptions.single;
+      expect(query['recoverActionIds'], [actionId]);
+      resumedClient.emit(
+        _delivery(instance.instanceId, {
+          'type': 'subscribed',
+          'id': query['id'],
+          'sessionId': 'session-a',
+          'seq': 0,
+          'rights': {'mode': 'control'},
+          'recoveringActionIds': [actionId],
+        }),
+      );
+      resumedClient.emit(
+        _delivery(instance.instanceId, {
+          'type': 'ack',
+          'id': actionId,
+          'accepted': true,
+          'message': '已接受',
+        }),
+      );
+
+      expect(controller.isActionConfirmed(actionId), isTrue);
+      expect(controller.actionStates[actionId], '断线前操作已确认');
+      expect(oldClient.sentActions, hasLength(1));
+      expect(resumedClient.sentActions, isEmpty);
+    } finally {
+      controller.dispose();
+      await oldClient.close();
+      await resumedClient.close();
+      app.dispose();
+    }
+  });
 
   test('recovery queries the most recent 32 action IDs only', () async {
     final harness = _newRecoveryHarness();

@@ -1889,22 +1889,43 @@ export class RemoteDesktopController {
 			this.#respondAck(actor, request.id, await cached.result);
 			return;
 		}
+		const resultDeferred = Promise.withResolvers<ActionResult>();
 		const entry = {
 			identityId: actor.identityId,
 			deviceId: actor.deviceId,
 			instanceId: this.#instanceId,
 			sessionId: request.sessionId,
-			result: this.#applyAction(actor, request.sessionId, request.action).catch(() => ({
-				accepted: false,
-				code: "action_rejected",
-				message: "The desktop could not apply this action.",
-			})),
+			result: resultDeferred.promise,
+		};
+		let accepted = false;
+		const accept = () => {
+			accepted = true;
+			resultDeferred.resolve({ accepted: true });
 		};
 		this.#rememberAction(key, entry);
+		void this.#applyAction(actor, request.sessionId, request.action, accept).then(
+			result => {
+				if (!accepted) resultDeferred.resolve(result);
+			},
+			() => {
+				if (!accepted) {
+					resultDeferred.resolve({
+						accepted: false,
+						code: "action_rejected",
+						message: "The desktop could not apply this action.",
+					});
+				}
+			},
+		);
 		this.#respondAck(actor, request.id, await entry.result);
 	}
 
-	async #applyAction(actor: RemoteActor, targetSessionId: string, action: RemoteAction): Promise<ActionResult> {
+	async #applyAction(
+		actor: RemoteActor,
+		targetSessionId: string,
+		action: RemoteAction,
+		onAccepted: () => void,
+	): Promise<ActionResult> {
 		if (!this.#isCurrentSession(targetSessionId)) {
 			return { accepted: false, code: "session_changed", message: "The session is no longer active." };
 		}
@@ -1970,7 +1991,12 @@ export class RemoteDesktopController {
 			return { accepted: false, code: "grant_expired", message: "Control is no longer active." };
 		}
 		try {
-			await this.#host.applyAction(resolved.action, actor, this.#actionAuthorization(actor, targetSessionId, grant));
+			await this.#host.applyAction(
+				resolved.action,
+				actor,
+				this.#actionAuthorization(actor, targetSessionId, grant),
+				onAccepted,
+			);
 			return { accepted: true };
 		} catch (error) {
 			return {
@@ -2463,6 +2489,8 @@ export class RemoteDesktopController {
 		};
 		if (blocks.length > 0) delta.blocks = blocks;
 		if (remove.length > 0) delta.remove = remove;
+		if (subscription.projection.before !== projection.before && projection.before !== undefined)
+			delta.before = projection.before;
 		const oldPoints = new Map(
 			(subscription.projection.rewindPoints ?? []).map(point => [`${point.blockId}\u0000${point.pointId}`, point]),
 		);

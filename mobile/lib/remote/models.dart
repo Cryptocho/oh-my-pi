@@ -864,19 +864,77 @@ class RemoteAgent {
     required this.status,
     this.result,
     this.activity,
+    this.name,
+    this.role,
+    this.model,
+    this.effort,
+    this.tool,
+    this.intent,
   });
   final String id;
   final String title;
   final String status;
   final String? result;
   final String? activity;
+  final String? name;
+  final String? role;
+  final String? model;
+  final String? effort;
+  final String? tool;
+  final String? intent;
+  String get displayName {
+    final value = name?.trim();
+    if (value != null && value.isNotEmpty) return value;
+    final identifier = id.trim();
+    return identifier.isNotEmpty ? identifier : title;
+  }
+
+  String? get displayRole {
+    final value = role?.trim();
+    final shown = value != null && value.isNotEmpty ? value : title.trim();
+    return shown.isEmpty || shown == displayName ? null : shown;
+  }
+
+  String? get modelLabel {
+    final value = model?.trim();
+    if (value == null || value.isEmpty) return null;
+    final level = effort?.trim();
+    return level == null ||
+            level.isEmpty ||
+            level == "off" ||
+            level == "inherit"
+        ? value
+        : "$value · $level";
+  }
+
+  String? get currentWork {
+    if (status != "running") return null;
+    final currentTool = tool?.trim();
+    final currentIntent = intent?.trim();
+    if (currentTool != null && currentTool.isNotEmpty) {
+      return currentIntent == null || currentIntent.isEmpty
+          ? currentTool
+          : "$currentTool · $currentIntent";
+    }
+    if (currentIntent != null && currentIntent.isNotEmpty) return currentIntent;
+    final currentActivity = activity?.trim();
+    return currentActivity == null || currentActivity.isEmpty
+        ? null
+        : currentActivity;
+  }
 
   factory RemoteAgent.fromJson(JsonMap json) => RemoteAgent(
-    id: _string(json, 'id'),
-    title: _string(json, 'title'),
-    status: _string(json, 'status'),
-    result: json['result'] as String?,
-    activity: json['activity'] as String?,
+    id: _string(json, "id"),
+    title: _string(json, "title"),
+    status: _string(json, "status"),
+    result: json["result"] is String ? json["result"]! as String : null,
+    activity: json["activity"] is String ? json["activity"]! as String : null,
+    name: json["name"] is String ? json["name"]! as String : null,
+    role: json["role"] is String ? json["role"]! as String : null,
+    model: json["model"] is String ? json["model"]! as String : null,
+    effort: json["effort"] is String ? json["effort"]! as String : null,
+    tool: json["tool"] is String ? json["tool"]! as String : null,
+    intent: json["intent"] is String ? json["intent"]! as String : null,
   );
 }
 

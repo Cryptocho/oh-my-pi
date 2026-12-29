@@ -196,6 +196,11 @@ function decodeBase64(data: unknown): Buffer {
 export class RpcFrameDecoder {
 	#pending?: PendingRpcChunks;
 
+	/** Discard a partial sequence after a malformed transport frame. */
+	reset(): void {
+		this.#pending = undefined;
+	}
+
 	push(value: unknown): object | undefined {
 		if (!isRpcChunkFrame(value)) {
 			if (this.#pending) throw new Error("rpc chunk sequence interrupted");

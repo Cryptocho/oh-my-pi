@@ -1,9 +1,17 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { parseCodexRateLimitHeaders, type UsageResetCreditDetail, type UsageReport } from "@oh-my-pi/pi-ai";
+import {
+	parseCodexRateLimitHeaders,
+	type Api,
+	type ModelSpec,
+	type UsageResetCreditDetail,
+	type UsageReport,
+} from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { AgentSession } from "../src/session/agent-session";
 import { evaluateCodexFastPolicy, GlobalFastCoordinator } from "../src/session/global-fast";
+import { applyFastModeOverride } from "../src/session/model-controls";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "../src/slash-commands/builtin-modes";
 import type { SlashCommandRuntime } from "../src/slash-commands/types";
 
@@ -196,6 +204,45 @@ describe("Codex global Fast policy", () => {
 		expect(coordinator.snapshot.enabled).toBe(false);
 		expect(coordinator.snapshot.revision).toBe(manualRevision + 1);
 		expect(coordinator.snapshot.revision).toBeGreaterThan(automaticRevision);
+	});
+
+	test("Global Fast toggles do not erase or downgrade an explicit Ultrafast tier", () => {
+		const model = buildModel({
+			name: "gpt-6.1-sol",
+			id: "gpt-6.1-sol",
+			api: "openai-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			reasoning: true,
+			contextWindow: 128_000,
+			maxTokens: 64_000,
+			serviceTiers: ["priority", "ultrafast"],
+		} satisfies ModelSpec<Api>);
+		expect(applyFastModeOverride(model, "ultrafast", false)).toBe("ultrafast");
+		expect(applyFastModeOverride(model, "ultrafast", true)).toBe("ultrafast");
+		expect(applyFastModeOverride(model, "priority", false)).toBeUndefined();
+		expect(applyFastModeOverride(model, "priority", true)).toBe("priority");
+	});
+
+	test("the first ineligible report establishes a baseline without overriding manual Global Fast", async () => {
+		const agentDir = await tempAgentDir();
+		const coordinator = new GlobalFastCoordinator(agentDir);
+		await coordinator.setGlobalFastMode(true);
+		const manual = coordinator.snapshot;
+		const firstReportAt = Date.now() + 10_000;
+
+		await coordinator.observeUsageReports([usageReport(81, 24, firstReportAt)], firstReportAt);
+		expect(coordinator.snapshot).toEqual(manual);
+
+		const thresholdCrossingAt = firstReportAt + 60_000;
+		await coordinator.observeUsageReports([usageReport(20, 24, thresholdCrossingAt)], thresholdCrossingAt);
+		expect(coordinator.snapshot).toMatchObject({
+			enabled: true,
+			revision: manual.revision + 1,
+			source: "automatic",
+		});
 	});
 
 	test("a five-hour-only refresh does not force Global Fast off", async () => {

@@ -408,6 +408,8 @@ interface PersistedHistoryFileScan {
 	cache?: PersistedHistoryFileCache;
 	unchanged?: boolean;
 	cancelled?: boolean;
+	changed?: boolean;
+	retry?: boolean;
 }
 
 const HISTORY_TAIL_GUARD_BYTES = 128;
@@ -418,6 +420,25 @@ const HISTORY_TAIL_GUARD_BYTES = 128;
  * complete record without a trailing newline is already included in history.
  */
 async function scanPersistedHistoryFile(
+	transcript: PersistedTranscript,
+	shouldContinue: () => boolean,
+	previous?: PersistedHistoryFileCache,
+): Promise<PersistedHistoryFileScan> {
+	const first = await scanPersistedHistorySnapshot(transcript, shouldContinue, previous);
+	if (!first.retry) return first;
+	if (!shouldContinue()) return { cancelled: true };
+	// A writer appended while the bounded scan was running. Rebuild from the
+	// beginning rather than retrying the incremental accumulator we just changed.
+	const second = await scanPersistedHistorySnapshot(transcript, shouldContinue);
+	if (second.retry && second.history && second.cache && shouldContinue()) {
+		// The second pass also raced an append. Its bounded prefix is still
+		// consistent, and the cache lets the next scan pick up the newer tail.
+		return { history: second.history, cache: second.cache };
+	}
+	return second;
+}
+
+async function scanPersistedHistorySnapshot(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
 	previous?: PersistedHistoryFileCache,
@@ -467,8 +488,15 @@ async function scanPersistedHistoryFile(
 
 		const startOffset = append && previous ? previous.offset : 0;
 		const accumulator = append && previous ? previous.accumulator : createHistoryAccumulator();
+		const anchorLength = Math.min(HISTORY_TAIL_GUARD_BYTES, stat.size);
+		const tail = Buffer.allocUnsafe(anchorLength);
+		if (anchorLength > 0) {
+			const { bytesRead } = await handle.read(tail, 0, anchorLength, stat.size - anchorLength);
+			if (bytesRead !== anchorLength) return { changed: true };
+		}
 		let offset = startOffset;
 		let complete = false;
+		let appendedDuringScan = false;
 		try {
 			await visitEntriesFromFileStream(
 				transcript.sessionFile,
@@ -484,26 +512,27 @@ async function scanPersistedHistoryFile(
 				},
 			);
 			const current = await fs.promises.stat(transcript.sessionFile);
-			if (
-				!complete ||
-				current.size !== stat.size ||
-				current.mtimeMs !== stat.mtimeMs ||
-				current.dev !== stat.dev ||
-				current.ino !== stat.ino
-			) {
-				return { cancelled: true };
+			appendedDuringScan = current.dev === stat.dev && current.ino === stat.ino && current.size > stat.size;
+			if (appendedDuringScan && tail.length > 0) {
+				const currentTail = Buffer.allocUnsafe(tail.length);
+				const { bytesRead } = await handle.read(currentTail, 0, currentTail.length, stat.size - tail.length);
+				appendedDuringScan = bytesRead === tail.length && currentTail.equals(tail);
 			}
+			if (
+				current.dev !== stat.dev ||
+				current.ino !== stat.ino ||
+				current.size < stat.size ||
+				(current.size === stat.size && current.mtimeMs !== stat.mtimeMs) ||
+				(current.size > stat.size && !appendedDuringScan)
+			) {
+				return { changed: true };
+			}
+			if (!shouldContinue() || (!complete && !appendedDuringScan)) return { cancelled: true };
 		} catch (error) {
 			if (isFilesystemError(error)) throw error;
 			return { cancelled: true };
 		}
 
-		const anchorLength = Math.min(HISTORY_TAIL_GUARD_BYTES, stat.size);
-		const tail = Buffer.allocUnsafe(anchorLength);
-		if (anchorLength > 0) {
-			const { bytesRead } = await handle.read(tail, 0, anchorLength, stat.size - anchorLength);
-			if (bytesRead !== anchorLength) return { cancelled: true };
-		}
 		const cache: PersistedHistoryFileCache = {
 			sessionFile: transcript.sessionFile,
 			stamp,
@@ -514,7 +543,14 @@ async function scanPersistedHistoryFile(
 			tailAnchor: tail,
 			accumulator,
 		};
-		return { history: summarizePersistedHistory(accumulator, transcript), cache };
+		const history = summarizePersistedHistory(accumulator, transcript);
+		if (appendedDuringScan) {
+			// This result covers the exact original-size prefix. Include it now,
+			// retry once for a newer snapshot, and retain the prefix if writes
+			// continue during that retry.
+			return { history, cache, retry: true };
+		}
+		return { history, cache };
 	} finally {
 		await handle.close();
 	}
@@ -715,6 +751,7 @@ export async function scanPersistedSubagents(
 						if (fileScan.unchanged) return;
 						if (
 							fileScan.cancelled ||
+							fileScan.changed ||
 							!shouldContinue() ||
 							registry.get(transcript.id) !== ref ||
 							ref.sessionFile !== transcript.sessionFile ||

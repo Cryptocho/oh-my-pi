@@ -254,6 +254,89 @@ describe("local memory change queue", () => {
 		}
 	});
 
+	it("bounds retries when the failed batch is followed by an already-queued backlog", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			for (let index = 0; index < 65; index++) {
+				enqueueMemoryChange(agentDir, cwd, "project", { memory: `old-${index}` });
+			}
+
+			const thirdFailure = Promise.withResolvers<void>();
+			let calls = 0;
+			stop = startMemoryQueue(agentDir, cwd, async (_scope, current, changes) => {
+				calls++;
+				if (calls <= 3) {
+					if (calls === 3) thirdFailure.resolve();
+					throw new Error("temporary editor failure");
+				}
+				return `${current}${current ? "|" : ""}${changes.map(change => change.memory).join("|")}`;
+			});
+			await thirdFailure.promise;
+
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			const queueState = () => {
+				const db = new Database(getAgentDbPath(agentDir));
+				try {
+					return db
+						.prepare("SELECT attempts, blocked FROM memory_queue_documents WHERE document_path = ?")
+						.get(documentPath) as { attempts: number; blocked: number } | null;
+				} finally {
+					db.close();
+				}
+			};
+			await waitFor(() => queueState()?.blocked === 1, "the batch should stop after three failed attempts");
+			expect(calls).toBe(3);
+
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "new-arrival" });
+			await waitFor(
+				async () =>
+					queueState() === null && (await readDocument(documentPath))?.includes("old-64|new-arrival") === true,
+				"a genuinely new change should re-enable the retained backlog",
+			);
+			expect(calls).toBe(5);
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("retries a failed batch when a genuinely newer change arrives during the edit", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			for (let index = 0; index < 65; index++) {
+				enqueueMemoryChange(agentDir, cwd, "project", { memory: `old-${index}` });
+			}
+
+			const firstStarted = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			let calls = 0;
+			stop = startMemoryQueue(agentDir, cwd, async (_scope, current, changes) => {
+				calls++;
+				if (calls === 1) {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+					throw new Error("temporary editor failure");
+				}
+				return `${current}${current ? "|" : ""}${changes.map(change => change.memory).join("|")}`;
+			});
+			await firstStarted.promise;
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "arrived-during-edit" });
+			releaseFirst.resolve();
+
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				async () =>
+					calls === 3 && (await readDocument(documentPath))?.includes("old-64|arrived-during-edit") === true,
+				"the newer arrival should reset the failed batch and drain the backlog",
+			);
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
 	it("fences in-flight output when a document is cleared", async () => {
 		const { dir, agentDir, cwd } = tempProject();
 		let stop: (() => void) | undefined;

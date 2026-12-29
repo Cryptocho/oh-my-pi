@@ -168,7 +168,7 @@ import {
 } from "../async";
 import { planParallel } from "../auto-parallel/planner";
 import { reset as resetCapabilities } from "../capability";
-import { DEFAULT_PROMPT_PRESET, resolvePromptPresetConfig } from "../prompt-presets";
+import { DEFAULT_PROMPT_PRESET, hasPromptPreset, resolvePromptPresetConfig } from "../prompt-presets";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -7568,13 +7568,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const memo = this.#persistedHeadMemo;
 		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
 		let head: PersistedHead | undefined;
+		let promptPresetChangedAfterHead = false;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
 			if (entry.type === "reset_boundary") break;
+			if (entry.type === "prompt_preset") {
+				promptPresetChangedAfterHead = true;
+				continue;
+			}
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
-				head = found;
+				// Prompt preset changes are journaled immediately, but a folded head is
+				// durable only when a request sends it. After a preset entry with no
+				// subsequent request, this branch's older head is stale and must not be
+				// adopted on startup or rewind.
+				head = promptPresetChangedAfterHead ? undefined : found;
 				break;
 			}
 		}
@@ -10760,6 +10769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: typedText,
 				audios: options?.audios,
 				onPromptQueued: options?.onPromptQueued,
+				onPromptAccepted: options?.onPromptAccepted,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
@@ -10847,6 +10857,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				onPromptAccepted: options?.onPromptAccepted,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -11434,6 +11445,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| "skipCompactionCheck"
 			| "solutionSpace"
 			| "onPromptAdmitted"
+			| "onPromptAccepted"
 			| "remoteSenderIdentityId"
 			| "remoteSenderIsOwner"
 		> & {
@@ -11710,6 +11722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#clientRunClaimed = true;
 						this.#wakeDispatchLiveWaiters();
 					}
+					options?.onPromptAccepted?.();
 					options?.followUpBatch?.release();
 				});
 				await run;
@@ -11970,6 +11983,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			audios: options?.audios,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
+			onPromptAccepted: options?.onPromptAccepted,
 		});
 		const tracked = preparing.then(
 			() => {},
@@ -11977,7 +11991,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.#preparingSteers.add(tracked);
 		try {
-			await preparing;
+			if (!(await preparing)) throw new PromptDroppedError();
 		} finally {
 			this.#preparingSteers.delete(tracked);
 		}
@@ -12030,18 +12044,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const submittedAt = Date.now();
 		if (!options?.synthetic) {
 			const expanded = this.#expandKeepingAtoms(text, text, options?.richText, expand);
-			await this.#queueUserMessage(expanded.text, images, "followUp", {
-				timestamp: submittedAt,
-				attribution: options?.attribution,
-				remoteSender: options?.remoteSender,
-				remoteSenderIdentityId: options?.remoteSenderIdentityId,
-				remoteSenderIsOwner: options?.remoteSenderIsOwner,
-				prependMessages: options?.prependMessages,
-				richText: expanded.richText,
-				audios: options?.audios,
-				rawText: text,
-				onPromptQueued: options?.onPromptQueued,
-			});
+			if (
+				!(await this.#queueUserMessage(expanded.text, images, "followUp", {
+					timestamp: submittedAt,
+					attribution: options?.attribution,
+					remoteSender: options?.remoteSender,
+					remoteSenderIdentityId: options?.remoteSenderIdentityId,
+					remoteSenderIsOwner: options?.remoteSenderIsOwner,
+					prependMessages: options?.prependMessages,
+					richText: expanded.richText,
+					audios: options?.audios,
+					rawText: text,
+					onPromptQueued: options?.onPromptQueued,
+					onPromptAccepted: options?.onPromptAccepted,
+				}))
+			) {
+				throw new PromptDroppedError();
+			}
 			return;
 		}
 		// Synthetic branch: agent-initiated hidden developer message. Bypass
@@ -12066,6 +12085,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.agent.followUp(directive);
 		options.onPromptQueued?.([directive]);
+		options.onPromptAccepted?.();
 		this.#scheduleIdleQueueDrain();
 	}
 
@@ -12205,6 +12225,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			preprocessed?: { images?: ImageContent[] };
 			/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
 			onPromptAdmitted?: () => void;
+			/** Called synchronously once the message is accepted for delivery. See {@link PromptOptions.onPromptAccepted}. */
+			onPromptAccepted?: () => void;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 			/**
@@ -12338,6 +12360,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			this.#irc.queueAside(records);
+			options?.onPromptAccepted?.();
 			options?.onPromptAdmitted?.();
 			// The awaits above (image normalization) can span the run's
 			// settle, so the run may already be idle by the time the record lands in the aside
@@ -12360,6 +12383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.remoteSenderIdentityId,
 			options?.remoteSenderIsOwner,
 		);
+		options?.onPromptAccepted?.();
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
 		// joinActiveTurn admission must never start an autonomous turn: the
@@ -13252,6 +13276,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					prependMessages: options?.prependMessages,
 					rawText: text,
 					onPromptQueued: options?.onPromptQueued,
+					onPromptAccepted: options?.onPromptAccepted,
 				}))
 			) {
 				throw new PromptDroppedError();
@@ -13280,6 +13305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",
 			throwOnDrop: true,
 			onPromptQueued: options?.onPromptQueued,
+			onPromptAccepted: options?.onPromptAccepted,
 		});
 	}
 
@@ -17052,7 +17078,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
 		let uiTeardown: SessionUiTeardown | undefined;
+		let resumeMemoryBackend: (() => boolean) | undefined;
+		let deferredMemoryBackendApply = false;
 		try {
+			if (switchingToDifferentSession) {
+				resumeMemoryBackend = this.#memory.suspendTransitions();
+				await this.#memory.settle();
+			}
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
 				// still observe message_end, then mute before swapping files.
@@ -17069,6 +17101,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
+			if (switchingToDifferentSession) {
+				const presetEntry = this.sessionManager.getPromptPresetEntry();
+				const savedMemory =
+					presetEntry?.memory === null ||
+					(typeof presetEntry?.memory === "string" && presetEntry.memory.trim() !== "")
+						? presetEntry.memory
+						: undefined;
+				// Project rescoping rebuilds the prompt. Restore the target preset first so
+				// its memory scope, skills, and commands are used for that rebuild.
+				await this.#restorePromptPreset(presetEntry?.preset ?? DEFAULT_PROMPT_PRESET, savedMemory, { emit: false });
+			}
 			// Compared through the filesystem: a symlink spelling of the same directory is no move (#23311).
 			const previousCwd = normalizePathForComparison(previousSessionState.cwd);
 			if (!options?.onCwdChange && normalizePathForComparison(recordedCwd) !== previousCwd) {
@@ -17251,15 +17294,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Refresh the workspace-roots block to match the resumed session's directory set.
 			// Wrapped so a rebuild failure (e.g. a gate that intentionally fails in tests)
 			// doesn't roll back an otherwise-successful session switch.
-			if (switchingToDifferentSession) {
-				const presetEntry = this.sessionManager.getPromptPresetEntry();
-				const savedMemory =
-					presetEntry?.memory === null ||
-					(typeof presetEntry?.memory === "string" && presetEntry.memory.trim() !== "")
-						? presetEntry.memory
-						: undefined;
-				await this.#restorePromptPreset(presetEntry?.preset ?? DEFAULT_PROMPT_PRESET, savedMemory);
-			}
 			this.#restartHeads();
 			try {
 				await this.forceHeadFold();
@@ -17298,11 +17332,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#releasePersistedBrowserTabs();
 			}
 			this.#recordModelPreset();
+			this.#recordPromptPreset();
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
+			if (switchingToDifferentSession) {
+				if (resumeMemoryBackend) {
+					deferredMemoryBackendApply = resumeMemoryBackend();
+					resumeMemoryBackend = undefined;
+				}
+				if (deferredMemoryBackendApply) {
+					deferredMemoryBackendApply = false;
+					try {
+						await this.#memory.applyMemoryBackend();
+					} catch (error) {
+						logger.warn("Failed to apply memory backend after session switch", {
+							targetSessionFile: sessionPath,
+							error: String(error),
+						});
+					}
+				}
+				this.#emit({ type: "prompt_preset_changed", preset: this.#promptPreset });
+			}
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
@@ -17417,6 +17470,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					logger.warn("Failed to restore cwd after session switch", { cwd: previousSessionState.cwd });
 					const original = error instanceof Error ? error.message : String(error);
 					throw new Error(`${original} (${rollbackFailure}; the process may remain in ${cwdChangeTarget})`);
+				}
+			}
+			if (resumeMemoryBackend) {
+				deferredMemoryBackendApply ||= resumeMemoryBackend();
+				resumeMemoryBackend = undefined;
+			}
+			if (deferredMemoryBackendApply) {
+				deferredMemoryBackendApply = false;
+				try {
+					await this.#memory.applyMemoryBackend();
+				} catch (memoryError) {
+					logger.warn("Failed to restore memory backend after session-switch rollback", {
+						targetSessionFile: sessionPath,
+						error: String(memoryError),
+					});
 				}
 			}
 			this.#bash.finishSessionTransition(bashTransition, false);
@@ -17921,6 +17989,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// The live preset stays across the move: record it where the branch now continues, so a resume restores it.
 		this.#recordModelPreset();
+		this.#recordPromptPreset();
 
 		// Update agent state — build display context to populate agent messages.
 		const stateContext = this.sessionManager.buildSessionContext({
@@ -19384,6 +19453,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			applyLinkedModelPreset: boolean;
 			force?: boolean;
 			refresh?: boolean;
+			record?: boolean;
+			emit?: boolean;
 			memory?: string | null;
 		},
 	): Promise<void> {
@@ -19412,8 +19483,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					throw new Error(formatModelPresetSwitch(linkedModelPreset, result));
 				}
 			}
-			this.#recordPromptPreset();
-			this.#emit({ type: "prompt_preset_changed", preset });
+			if (options.record !== false) this.#recordPromptPreset();
+			if (options.emit !== false) this.#emit({ type: "prompt_preset_changed", preset });
 		} catch (error) {
 			this.#promptPreset = previous;
 			this.#promptPresetMemory = previousMemory;
@@ -19442,13 +19513,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #restorePromptPreset(preset: string, memory?: string | null): Promise<void> {
+	async #restorePromptPreset(preset: string, memory?: string | null, options?: { emit?: boolean }): Promise<void> {
+		const selectedPreset = (await hasPromptPreset(this.#promptPresetAgentDir, preset))
+			? preset
+			: DEFAULT_PROMPT_PRESET;
 		await this.#withPromptPresetChange(() =>
-			this.#selectPromptPreset(preset, {
+			this.#selectPromptPreset(selectedPreset, {
 				applyLinkedModelPreset: false,
 				force: true,
 				refresh: false,
-				...(memory !== undefined ? { memory } : {}),
+				record: false,
+				emit: options?.emit !== false,
+				...(selectedPreset === preset && memory !== undefined ? { memory } : {}),
 			}),
 		);
 	}

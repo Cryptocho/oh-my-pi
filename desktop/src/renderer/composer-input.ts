@@ -1,5 +1,10 @@
 import { fileReferenceToken } from "./session";
 
+export interface InputHistoryCursor {
+	items: string[];
+	index: number;
+}
+
 export interface AtMentionRange {
 	start: number;
 	end: number;
@@ -36,4 +41,15 @@ export function fileReferencePrefix(path: string): string | null {
 	const token = fileReferenceToken(directory);
 	if (!token) return null;
 	return token.startsWith('@"') || token.startsWith("@'") ? token.slice(0, -1) : token;
+}
+
+export function moveInputHistory(
+	cursor: InputHistoryCursor | null,
+	items: string[],
+	draft: string,
+	direction: -1 | 1,
+): { cursor: InputHistoryCursor; text: string } {
+	const current = cursor ?? { items: [...items, draft], index: items.length };
+	current.index = Math.max(0, Math.min(current.items.length - 1, current.index + direction));
+	return { cursor: current, text: current.items[current.index]! };
 }

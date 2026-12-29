@@ -7,6 +7,7 @@ import { HeightIndex } from "./height-index";
 import { isVisibleTimelineEntry, MessageRow, type TimelineRow } from "./MessageRow";
 import { assistantTextParts, assistantToolCalls, isToolEntry, roughEntryLength, visibleRole } from "./message-utils";
 import type { ThreadFileTarget } from "./file-links";
+import { applyWheelDelta, computedLineHeight, discreteWheelDelta, isWheelScrollableOverflow } from "../wheel-scroll";
 
 const OVERSCAN_PX = 820;
 const HISTORY_EDGE_PX = 180;
@@ -327,8 +328,24 @@ function ThreadSession({
 			});
 		};
 		const onWheel = (event: WheelEvent) => {
-			if (event.target instanceof Element && event.target.closest(".thread-code-body, .thread-tool-detail pre"))
-				return;
+			const source = event.target instanceof Element ? event.target : root;
+			const code = source.closest<HTMLElement>(
+				".thread-code-body, .thread-tool-detail pre, .thread-task-receipt > details > pre, .thread-remote-tool-text",
+			);
+			const codeScroll = code && isWheelScrollableOverflow(window.getComputedStyle(code).overflowY) ? code : null;
+			const text =
+				source.closest<HTMLElement>(
+					".thread-user-text, .thread-assistant-body, .thread-markdown, .thread-tool-summary-text, .thread-thinking",
+				) ?? root.querySelector<HTMLElement>(".thread-user-text, .thread-assistant-body, .thread-markdown");
+			const delta = discreteWheelDelta(event, computedLineHeight(code ?? text ?? root));
+			if (delta !== undefined) {
+				if (codeScroll && applyWheelDelta(event, codeScroll, delta)) return;
+				if (applyWheelDelta(event, root, delta)) {
+					trackUserScrollIntent();
+					return;
+				}
+			}
+			if (code) return;
 			trackUserScrollIntent();
 		};
 		const onTouchMove = (event: TouchEvent) => {
@@ -369,7 +386,7 @@ function ThreadSession({
 					void loadOlder();
 			});
 		};
-		root.addEventListener("wheel", onWheel, { passive: true });
+		root.addEventListener("wheel", onWheel, { passive: false });
 		root.addEventListener("touchmove", onTouchMove, { passive: true });
 		root.addEventListener("pointerdown", onPointerDown, { passive: true });
 		root.addEventListener("pointermove", onPointerMove, { passive: true });

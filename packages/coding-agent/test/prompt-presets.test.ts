@@ -15,6 +15,7 @@ import { ruleCapability, type Rule } from "../src/capability/rule";
 import { slashCommandCapability, type SlashCommand } from "../src/capability/slash-command";
 import { systemPromptCapability, type SystemPrompt } from "../src/capability/system-prompt";
 import { discoverWatchdogFiles } from "../src/advisor/watchdog";
+import { localBackend } from "../src/memory-backend/local-backend";
 import { discoverSystemPromptOverride } from "../src/system-prompt";
 import {
 	hasPromptPreset,
@@ -30,7 +31,8 @@ import type { AuthStorage } from "../src/session/auth-storage";
 import { AgentStorage } from "../src/session/agent-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { encodeRawPng } from "../src/utils/png-encode";
-import { memoryDocumentPath } from "../src/memories/documents";
+import { getMemoryRoot, memoryDocumentPath } from "../src/memories/documents";
+import { rescopeSessionToCwd } from "../src/session/cwd-rescope";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
@@ -55,7 +57,7 @@ async function put(directory: string, filename: string, content: string) {
 	await fs.writeFile(path.join(directory, filename), content);
 }
 
-function offlineStreamFn(requests: Context[]): StreamFn {
+function offlineStreamFn(requests: Context[], cacheWrite = 0): StreamFn {
 	return (model, context) => {
 		requests.push(context);
 		const stream = new AssistantMessageEventStream();
@@ -69,7 +71,7 @@ function offlineStreamFn(requests: Context[]): StreamFn {
 				input: 0,
 				output: 0,
 				cacheRead: 0,
-				cacheWrite: 0,
+				cacheWrite,
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
@@ -86,6 +88,7 @@ afterEach(async () => {
 	for (const session of sessions.splice(0)) await session.dispose();
 	for (const authStorage of authStorages.splice(0)) authStorage.close();
 	AgentStorage.close();
+	vi.restoreAllMocks();
 	resetCapabilities();
 	for (const directory of sandboxes.splice(0)) await fs.rm(directory, { recursive: true, force: true });
 });
@@ -507,5 +510,319 @@ describe("prompt presets", () => {
 		sessions.push(explicitlyDefault.session);
 		expect(explicitlyDefault.session.promptPreset).toBe("default");
 		expect(explicitlyDefault.session.promptPresetMemory).toBe("base-global");
+	});
+
+	it("reopens the latest startup preset after an override that sent no messages", async () => {
+		const { cwd, agentDir, root } = await sandbox();
+		await put(path.join(agentDir, "prompts", "default"), "SYSTEM_TEMPLATE.md", "Default startup persona");
+		await put(path.join(agentDir, "prompts", "default"), "preset.yml", "memory: base-global\n");
+		await put(path.join(agentDir, "prompts", "alternate"), "SYSTEM_TEMPLATE.md", "Alternate startup persona");
+		await put(path.join(agentDir, "prompts", "alternate"), "preset.yml", "memory: shared-review\n");
+		for (const [name, marker] of [
+			["base-global", "BASE STARTUP MEMORY"],
+			["shared-review", "REVIEW STARTUP MEMORY"],
+		]) {
+			const file = memoryDocumentPath(agentDir, cwd, "global", name);
+			await put(path.dirname(file), path.basename(file), marker);
+		}
+
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		const model = getBundledModel("openai", "gpt-5.4");
+		if (!model) throw new Error("Expected bundled GPT-5.4 model");
+		authStorage.keys.setRuntime(model.provider, "offline-test-key");
+		const settings = Settings.isolated({ "compaction.enabled": false, "memory.backend": "local" });
+		const sessionManager = SessionManager.create(cwd, path.join(root, "sessions"));
+		const requests: Context[] = [];
+		const first = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager,
+			cwd,
+			agentDir,
+			authStorage,
+			settings,
+			toolNames: ["read"],
+			model,
+		});
+		sessions.push(first.session);
+		first.session.agent.streamFn = offlineStreamFn(requests, 32);
+		await first.session.prompt("Write a warm default head.");
+		await first.session.waitForIdle();
+		expect(requests[0]?.systemPrompt?.join("\n")).toContain("Default startup persona");
+
+		const overridden = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager,
+			cwd,
+			agentDir,
+			authStorage,
+			settings,
+			toolNames: ["read"],
+			model,
+			promptPreset: "alternate",
+		});
+		sessions.push(overridden.session);
+		expect(overridden.session.promptPreset).toBe("alternate");
+		expect(overridden.session.promptPresetMemory).toBe("shared-review");
+		expect(requests).toHaveLength(1);
+
+		const reopened = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager,
+			cwd,
+			agentDir,
+			authStorage,
+			settings,
+			toolNames: ["read"],
+			model,
+		});
+		sessions.push(reopened.session);
+		reopened.session.agent.streamFn = offlineStreamFn(requests);
+		await reopened.session.prompt("This is the first request after reopening.");
+		await reopened.session.waitForIdle();
+
+		const outgoingPrompt = requests[1]?.systemPrompt?.join("\n") ?? "";
+		expect(outgoingPrompt).toContain("Alternate startup persona");
+		expect(outgoingPrompt).toContain("REVIEW STARTUP MEMORY");
+		expect(outgoingPrompt).not.toContain("Default startup persona");
+		expect(outgoingPrompt).not.toContain("BASE STARTUP MEMORY");
+		expect(reopened.session.model?.id).toBe(model.id);
+	});
+
+	it("rescope after cross-project resume uses the target preset's memory without logging the source scope", async () => {
+		const { cwd: sourceCwd, root, agentDir } = await sandbox();
+		const targetCwd = path.join(root, "target-workspace");
+		await fs.mkdir(targetCwd, { recursive: true });
+		await put(path.join(agentDir, "prompts", "source"), "SYSTEM_TEMPLATE.md", "Source project persona");
+		await put(path.join(agentDir, "prompts", "source"), "preset.yml", "memory: source-scope\n");
+		await put(path.join(agentDir, "prompts", "target"), "SYSTEM_TEMPLATE.md", "Target project persona");
+		await put(path.join(agentDir, "prompts", "target"), "preset.yml", "memory: target-scope\n");
+		for (const [cwd, name, marker] of [
+			[sourceCwd, "source-scope", "SOURCE PROJECT MEMORY"],
+			[targetCwd, "source-scope", "WRONG SOURCE MEMORY IN TARGET"],
+			[targetCwd, "target-scope", "TARGET PROJECT MEMORY"],
+		]) {
+			const file = memoryDocumentPath(agentDir, cwd, "global", name);
+			await put(path.dirname(file), path.basename(file), marker);
+		}
+
+		const targetManager = SessionManager.create(targetCwd, path.join(root, "sessions"));
+		targetManager.appendPromptPreset("target", "target-scope");
+		targetManager.appendMessage({ role: "user", content: "Target session history", timestamp: Date.now() });
+		expect(targetManager.getPromptPreset()).toBe("target");
+		expect(await hasPromptPreset(agentDir, "target")).toBe(true);
+		const targetFile = targetManager.getSessionFile();
+		await targetManager.ensureOnDisk();
+		await targetManager.flush();
+		await targetManager.close();
+		if (!targetFile) throw new Error("Expected a persisted target session");
+		expect(await Bun.file(targetFile).text()).toContain('"type":"prompt_preset"');
+		const verifiedTarget = await SessionManager.open(targetFile);
+		expect(verifiedTarget.getPromptPreset()).toBe("target");
+		await verifiedTarget.close();
+
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		const model = getBundledModel("openai", "gpt-5.4");
+		if (!model) throw new Error("Expected bundled GPT-5.4 model");
+		authStorage.keys.setRuntime(model.provider, "offline-test-key");
+		const settings = await Settings.loadIsolated({
+			cwd: sourceCwd,
+			agentDir,
+			inMemory: true,
+			overrides: { "compaction.enabled": false, "memory.backend": "local" },
+		});
+		const sessionManager = SessionManager.create(sourceCwd, path.join(root, "sessions"));
+		const requests: Context[] = [];
+		const source = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager,
+			cwd: sourceCwd,
+			agentDir,
+			authStorage,
+			settings,
+			toolNames: ["read"],
+			model,
+			promptPreset: "source",
+		});
+		sessions.push(source.session);
+		source.session.agent.streamFn = offlineStreamFn(requests);
+		const startedMemoryScopes: string[] = [];
+		const startMemoryBackend = localBackend.start.bind(localBackend);
+		vi.spyOn(localBackend, "start").mockImplementation(options => {
+			startedMemoryScopes.push(options.session.promptPresetMemory ?? "global");
+			return startMemoryBackend(options);
+		});
+		let inCwdChange = false;
+		const presetEvents: string[] = [];
+		source.session.subscribe(event => {
+			if (event.type === "prompt_preset_changed") presetEvents.push(`${event.preset}:${inCwdChange}`);
+		});
+
+		expect(
+			await source.session.switchSession(targetFile, {
+				onCwdChange: async (newCwd, previousCwd) => {
+					inCwdChange = true;
+					try {
+						const targetScopeActive = newCwd === targetCwd;
+						expect(sessionManager.getPromptPreset()).toBe(targetScopeActive ? "target" : "source");
+						expect(source.session.promptPreset).toBe(targetScopeActive ? "target" : "source");
+						await rescopeSessionToCwd(source.session, settings, newCwd);
+						expect(source.session.promptPreset).toBe(targetScopeActive ? "target" : "source");
+						if (targetScopeActive) expect(startedMemoryScopes).not.toContain("target-scope");
+						return previousCwd !== newCwd;
+					} finally {
+						inCwdChange = false;
+					}
+				},
+			}),
+		).toBe(true);
+		expect(presetEvents).toEqual(["target:false"]);
+		expect(startedMemoryScopes).toContain("target-scope");
+		expect(source.session.promptPreset).toBe("target");
+		expect(source.session.promptPresetMemory).toBe("target-scope");
+		await source.session.prompt("Use the resumed project's scope.");
+		await source.session.waitForIdle();
+
+		const outgoingPrompt = requests.at(-1)?.systemPrompt?.join("\n") ?? "";
+		expect(outgoingPrompt).toContain("Target project persona");
+		expect(outgoingPrompt).toContain("TARGET PROJECT MEMORY");
+		expect(outgoingPrompt).not.toContain("WRONG SOURCE MEMORY IN TARGET");
+		const targetSnapshots = sessionManager.getBranch().flatMap(entry => {
+			if (entry.type !== "custom" || entry.customType !== "local-memory-document-snapshot") return [];
+			return [
+				entry.data as {
+					root: string;
+					globalDocumentPath: string;
+					global: string;
+					project: string;
+				},
+			];
+		});
+		expect(targetSnapshots.filter(snapshot => snapshot.root === getMemoryRoot(agentDir, targetCwd))).toEqual([
+			{
+				root: getMemoryRoot(agentDir, targetCwd),
+				globalDocumentPath: memoryDocumentPath(agentDir, targetCwd, "global", "target-scope"),
+				global: "TARGET PROJECT MEMORY",
+				project: "",
+			},
+		]);
+	});
+
+	it("records the live prompt preset on a rewound branch without dropping its model preset", async () => {
+		const { cwd, agentDir } = await sandbox();
+		await put(path.join(agentDir, "prompts", "default"), "SYSTEM_TEMPLATE.md", "Default before rewind");
+		await put(path.join(agentDir, "prompts", "default"), "preset.yml", "memory: base-global\n");
+		await put(path.join(agentDir, "prompts", "alternate"), "SYSTEM_TEMPLATE.md", "Alternate after rewind");
+		await put(path.join(agentDir, "prompts", "alternate"), "preset.yml", "memory: review-scope\n");
+		for (const [name, marker] of [
+			["base-global", "BASE REWIND MEMORY"],
+			["review-scope", "REVIEW REWIND MEMORY"],
+		]) {
+			const file = memoryDocumentPath(agentDir, cwd, "global", name);
+			await put(path.dirname(file), path.basename(file), marker);
+		}
+		const settings = Settings.isolated({ "compaction.enabled": false, "memory.backend": "local" });
+		const sessionManager = SessionManager.inMemory(cwd);
+
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		const model = getBundledModel("openai", "gpt-5.4");
+		if (!model) throw new Error("Expected bundled GPT-5.4 model");
+		authStorage.keys.setRuntime(model.provider, "offline-test-key");
+		const requests: Context[] = [];
+		const created = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager,
+			cwd,
+			agentDir,
+			authStorage,
+			settings,
+			toolNames: ["read"],
+			model,
+		});
+		sessions.push(created.session);
+		created.session.agent.streamFn = offlineStreamFn(requests, 32);
+
+		await created.session.prompt("The original branch target.");
+		await created.session.waitForIdle();
+		const originalHeadId = sessionManager
+			.getBranch()
+			.findLast(entry => entry.type === "custom" && entry.customType === "committed-head")?.id;
+		expect(originalHeadId).toBeDefined();
+		expect(requests[0]?.systemPrompt?.join("\n")).toContain("Default before rewind");
+		settings.setSessionModelPreset({ preset: "manual-override" });
+		sessionManager.appendModelPreset({ preset: "manual-override" });
+		await created.session.setPromptPreset("alternate");
+		await created.session.prompt("Move forward with the alternate preset.");
+		await created.session.waitForIdle();
+		expect(requests[1]?.systemPrompt?.join("\n")).toContain("Alternate after rewind");
+		await created.session.navigateTree(originalHeadId!);
+
+		expect(sessionManager.getPromptPreset()).toBe("alternate");
+		expect(sessionManager.getPromptPresetMemory()).toBe("review-scope");
+		expect(sessionManager.getModelPreset()).toEqual({ preset: "manual-override" });
+		created.session.agent.streamFn = offlineStreamFn(requests, 32);
+		await created.session.prompt("Continue with the live preset after rewind.");
+		await created.session.waitForIdle();
+		const outgoingPrompt = requests.at(-1)?.systemPrompt?.join("\n") ?? "";
+		expect(outgoingPrompt).toContain("Alternate after rewind");
+		expect(outgoingPrompt).toContain("REVIEW REWIND MEMORY");
+		expect(outgoingPrompt).not.toContain("Default before rewind");
+		expect(outgoingPrompt).not.toContain("BASE REWIND MEMORY");
+	});
+
+	it("falls back to default when resuming a session whose preset directory was removed", async () => {
+		const { cwd, root, agentDir } = await sandbox();
+		await put(path.join(agentDir, "prompts", "default"), "SYSTEM_TEMPLATE.md", "Default after removal");
+		await put(path.join(agentDir, "prompts", "default"), "preset.yml", "memory: base-global\n");
+		await put(path.join(agentDir, "prompts", "deleted-scope"), "unused.md", "remove this directory");
+		const baseMemory = memoryDocumentPath(agentDir, cwd, "global", "base-global");
+		await put(path.dirname(baseMemory), path.basename(baseMemory), "DEFAULT MEMORY AFTER REMOVAL");
+
+		const targetManager = SessionManager.create(cwd, path.join(root, "sessions"));
+		targetManager.appendPromptPreset("deleted-scope", "deleted-memory");
+		targetManager.appendMessage({ role: "user", content: "Resume after preset removal.", timestamp: Date.now() });
+		const targetFile = targetManager.getSessionFile();
+		await targetManager.ensureOnDisk();
+		await targetManager.close();
+		if (!targetFile) throw new Error("Expected a persisted target session");
+		const verifiedTarget = await SessionManager.open(targetFile);
+		expect(verifiedTarget.getPromptPreset()).toBe("deleted-scope");
+		await verifiedTarget.close();
+		await fs.rm(path.join(agentDir, "prompts", "deleted-scope"), { recursive: true, force: true });
+
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		const model = getBundledModel("openai", "gpt-5.4");
+		if (!model) throw new Error("Expected bundled GPT-5.4 model");
+		authStorage.keys.setRuntime(model.provider, "offline-test-key");
+		const settings = Settings.isolated({ "compaction.enabled": false, "memory.backend": "local" });
+		const sessionManager = SessionManager.create(cwd, path.join(root, "sessions"));
+		const requests: Context[] = [];
+		const created = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager,
+			cwd,
+			agentDir,
+			authStorage,
+			settings,
+			toolNames: ["read"],
+			model,
+		});
+		sessions.push(created.session);
+		created.session.agent.streamFn = offlineStreamFn(requests);
+
+		expect(await created.session.switchSession(targetFile)).toBe(true);
+		expect(created.session.promptPreset).toBe("default");
+		expect(created.session.promptPresetMemory).toBe("base-global");
+		expect(sessionManager.getPromptPreset()).toBe("default");
+		await created.session.prompt("Use the default fallback.");
+		await created.session.waitForIdle();
+
+		const outgoingPrompt = requests.at(-1)?.systemPrompt?.join("\n") ?? "";
+		expect(outgoingPrompt).toContain("Default after removal");
+		expect(outgoingPrompt).toContain("DEFAULT MEMORY AFTER REMOVAL");
+		expect(outgoingPrompt).not.toContain("deleted-memory");
 	});
 });

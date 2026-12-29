@@ -6,7 +6,9 @@
  * the prompt unwinds must drain on settle.
  */
 import { describe, expect, it } from "bun:test";
+import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { type } from "@oh-my-pi/omptype";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { MockHandler, MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
@@ -35,6 +37,18 @@ const PATH_PASTED_IMAGE = tagImageAttachmentSource(IMAGE, IMAGE_SOURCE_PATH, "im
 const IMAGE_PROMPT = "What is in [Image #1]?";
 const PAUSE_CALL = { type: "toolCall", id: "pause", name: "pause", arguments: {} } as const;
 const SKILL_INVOCATION = "/skill:reviewer  focus on risks\nand correctness";
+const TEST_MODEL = buildModel({
+	id: "queued-steer-test",
+	name: "Queued steer test",
+	provider: "anthropic",
+	api: "anthropic-messages",
+	baseUrl: "",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 4096,
+	maxTokens: 1024,
+} as ModelSpec<Api>) as Model<Api>;
 type Queue = "steering" | "followUp";
 
 const kinds = (messages: readonly AgentMessage[]) =>
@@ -136,6 +150,7 @@ describe("AgentSession queued steer delivery", () => {
 	function createSession(responses: Array<MockHandler | string>, promptTemplates: PromptTemplate[] = []) {
 		const mock = { responses: responses.map(r => (typeof r === "string" ? { content: [r] } : r)) };
 		const { session, mock: model } = harness.create({
+			model: TEST_MODEL,
 			mock,
 			promptTemplates,
 			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },

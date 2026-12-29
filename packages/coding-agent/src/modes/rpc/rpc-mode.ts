@@ -99,7 +99,7 @@ import {
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
 import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
-import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
+import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcGoalController } from "./rpc-goal";
@@ -1734,6 +1734,8 @@ export interface RpcModeOptions {
 	setRemoteGoalAction?: (
 		handler: (action: RemoteGoalAction, context: RemoteGoalActionContext) => Promise<void>,
 	) => void;
+	/** Routes phone session resume through the RPC lifecycle, including Goal reattachment. */
+	setRemoteResumeSession?: (handler: (sessionPath: string, canResume?: () => boolean) => Promise<boolean>) => void;
 	/** Notifies the co-resident RemoteSessionHost after a direct `set_todos` RPC command. */
 	onTodoChanged?: () => void;
 }
@@ -1755,6 +1757,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		controlRequests,
 		setRemoteAskBridge,
 		setRemoteGoalAction,
+		setRemoteResumeSession,
 		onTodoChanged,
 	} = options;
 	// Signal to RPC clients that the server is ready to accept commands
@@ -1765,6 +1768,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	process.env.PI_NOTIFICATIONS = "off";
 
 	const frameEncoder = new RpcFrameEncoder();
+	// Protocol-v2 clients may chunk large stdin commands as well as server output.
+	const inputFrameDecoder = new RpcFrameDecoder();
+	let inputProtocolV2Enabled = false;
 	// Bun on Windows writes a piped process.stdout with a blocking WriteFile on the
 	// JS thread and never reports backpressure, so a client that stops reading
 	// stdout froze the whole worker, stdin reader included. An fd write stream
@@ -1795,8 +1801,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		const delta = streamDeltaOf(obj, encodeFrames);
 		if (delta) outputWriter.writeDelta(delta);
 		else outputWriter.write(frameEncoder.encodeFrames(obj));
-		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
+		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true) {
 			frameEncoder.setProtocolVersion(2);
+			inputProtocolV2Enabled = true;
+		}
 	};
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
@@ -2215,6 +2223,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// other frame is held, in arrival order, for that loop.
 	let heldFrames: unknown[] | undefined = [];
 	const receiveFrame = (parsed: unknown): void => {
+		if (isRecord(parsed) && parsed.type === "rpc_chunk" && !inputProtocolV2Enabled) {
+			output(error(undefined, "parse", "RPC chunk received before protocol negotiation"));
+			return;
+		}
+		try {
+			const decoded = inputFrameDecoder.push(parsed);
+			if (!decoded) return;
+			parsed = decoded;
+		} catch (err: unknown) {
+			inputFrameDecoder.reset();
+			output(error(undefined, "parse", err instanceof Error ? err.message : String(err)));
+			return;
+		}
 		if (!heldFrames) {
 			inputDispatcher.dispatch(parsed);
 		} else if (isRpcExtensionUIResponse(parsed)) {
@@ -2227,7 +2248,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
 	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
-	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
+	const inputRead = readRpcInputFrames(input, receiveFrame, message => {
+		inputFrameDecoder.reset();
+		output(error(undefined, "parse", message));
+	});
 	const rejectStartupDialogs = (): void => {
 		if (heldFrames) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
 	};
@@ -2363,6 +2387,46 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await emitAvailableCommandsUpdate();
 
 	const inputGate = new RpcUserInputGate();
+	setRemoteResumeSession?.((sessionPath, canResume) =>
+		withSessionChange(async () => {
+			if (canResume && !canResume()) return false;
+			const command: Extract<RpcSessionChangeCommand, { type: "switch_session" }> = {
+				type: "switch_session",
+				sessionPath: await resolveRpcSessionPath(session.sessionManager, { sessionPath }),
+			};
+			if (canResume && !canResume()) return false;
+			await stopDictationForSessionChange();
+			if (canResume && !canResume()) return false;
+			await goalController.beginSessionChange();
+			using runEnd = watchRunEnd(session);
+			let result: RpcSessionChangeResult | undefined;
+			let switchAttempted = false;
+			try {
+				if (canResume && !canResume()) return false;
+				switchAttempted = true;
+				result = await handleRpcSessionChange(session, command, subagentRegistry);
+			} finally {
+				await goalController.endSessionChange({
+					detachedRun:
+						result !== undefined
+							? !result.data.cancelled
+							: switchAttempted && (runEnd.ended || !session.isStreaming),
+				});
+				await goalController.settled();
+			}
+			if (!result || result.data.cancelled) return false;
+			inputGate.commitSessionChange(command);
+			promptResults.abortOpen();
+			void settleWatcher.check();
+			await emitAvailableCommandsUpdate();
+			output({
+				type: "session_info_update",
+				title: session.sessionName,
+				sessionId: session.sessionManager.getSessionId(),
+			});
+			return true;
+		}),
+	);
 	// A queued admission can finish *during* reset. Wait for its outcome before admitting that
 	// frame or discarding it.
 	let clearingContext: Promise<void> | undefined;

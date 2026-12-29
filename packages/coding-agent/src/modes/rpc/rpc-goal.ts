@@ -251,14 +251,17 @@ export class RpcGoalController {
 			}
 			if (current?.enabled) {
 				const state = await this.#session.goalRuntime.replaceGoal({ objective });
+				if (!context.isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
 				this.#session.setGoalModeState(state);
 				this.#resetContinuation();
 				if (this.#session.isStreaming) {
+					if (!context.isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
 					await this.#session.sendGoalModeContext({ deliverAs: "steer" });
 				}
 			} else {
 				await this.#enter(() => this.#session.goalRuntime.createGoal({ objective }), {
 					scheduleContinuation: false,
+					isAuthorized: context.isAuthorized,
 				});
 			}
 			if (!context.isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
@@ -273,6 +276,7 @@ export class RpcGoalController {
 						? { remoteSenderIsOwner: context.remoteSenderIsOwner }
 						: {}),
 					onPromptQueued: context.onPromptQueued,
+					...(context.onPromptAccepted ? { onPromptAccepted: context.onPromptAccepted } : {}),
 					...(this.#session.isStreaming ? { streamingBehavior: "steer" } : {}),
 				});
 			} catch {
@@ -338,15 +342,35 @@ export class RpcGoalController {
 		return this.#state;
 	}
 
-	async #enter(start: () => Promise<GoalModeState>, options?: { scheduleContinuation?: boolean }): Promise<void> {
+	async #enter(
+		start: () => Promise<GoalModeState>,
+		options?: { scheduleContinuation?: boolean; isAuthorized?: () => boolean },
+	): Promise<void> {
 		// Only a `goal` the controller added belongs to goal mode. A `goal` the host
 		// enabled beforehand stays enabled when the goal ends.
 		const enabledTools = this.#session.getEnabledToolNames();
-		const state = await start();
-		this.#goalToolAddedByMode = !enabledTools.includes("goal");
-		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], {
-			modeSwitch: this.#goalToolAddedByMode,
-		});
+		let state: GoalModeState;
+		try {
+			state = await start();
+			if (options?.isAuthorized && !options.isAuthorized()) throw new Error("Remote control is no longer active.");
+			this.#goalToolAddedByMode = !enabledTools.includes("goal");
+			await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], {
+				modeSwitch: this.#goalToolAddedByMode,
+			});
+			if (options?.isAuthorized && !options.isAuthorized()) throw new Error("Remote control is no longer active.");
+		} catch (error) {
+			if (options?.isAuthorized && !options.isAuthorized()) {
+				let dropped = false;
+				try {
+					await this.#session.goalRuntime.dropGoal();
+					dropped = true;
+				} catch (rollbackError) {
+					reportControllerError(rollbackError);
+				}
+				if (dropped) await this.#exit().catch(reportControllerError);
+			}
+			throw error;
+		}
 		this.#session.setGoalModeState(state);
 		this.#resetContinuation();
 		if (this.#session.isStreaming) {

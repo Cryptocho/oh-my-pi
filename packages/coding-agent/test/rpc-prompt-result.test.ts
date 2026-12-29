@@ -11,7 +11,7 @@ import {
 	watchAndReportPromptResult,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
-import type { RpcCommand, RpcPromptStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type { RpcPromptStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { ExtensionActions } from "../src/extensibility/extensions/types";
@@ -107,7 +107,7 @@ const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA"
 type WireFrame = Record<string, unknown>;
 
 type RawRpc = {
-	send: (command: RpcCommand) => Promise<void>;
+	send: (frame: object) => Promise<void>;
 	until: (description: string, done: () => boolean) => Promise<void>;
 	response: (id: string) => Promise<void>;
 	held: (message: string) => Promise<void>;
@@ -139,9 +139,13 @@ async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup 
 		if (isRecord(next.value)) seen.push(next.value);
 		return true;
 	};
-	const send = async (command: RpcCommand) => {
-		child.stdin.write(`${JSON.stringify(command)}\n`);
-		await withTimeout(Promise.resolve(child.stdin.flush()), WAIT_MS, `writing ${command.type} ${command.id}`);
+	const send = async (frame: object) => {
+		child.stdin.write(`${JSON.stringify(frame)}\n`);
+		const label =
+			isRecord(frame) && typeof frame.type === "string"
+				? `${frame.type}${typeof frame.id === "string" ? ` ${frame.id}` : ""}`
+				: "frame";
+		await withTimeout(Promise.resolve(child.stdin.flush()), WAIT_MS, `writing ${label}`);
 	};
 	const until = (description: string, done: () => boolean, timeoutMs = WAIT_MS) =>
 		withTimeout(
@@ -342,6 +346,71 @@ describe("RPC prompt_result for a dropped prompt", () => {
 		},
 		45_000,
 	);
+
+	test("reassembles a protocol-v2 chunked image prompt before RPC dispatch", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "negotiate_protocol", protocolVersion: 2, id: "negotiate-v2" });
+			await rpc.response("negotiate-v2");
+
+			const frame = {
+				type: "prompt",
+				id: "chunked-image-prompt",
+				message: "Review this image",
+				images: [
+					{
+						type: "image",
+						mimeType: "image/png",
+						data: Buffer.alloc(850_000, 7).toString("base64"),
+					},
+				],
+			};
+			const bytes = Buffer.from(JSON.stringify(frame));
+			expect(bytes.byteLength).toBeGreaterThan(1024 * 1024);
+
+			const chunkBytes = 256 * 1024;
+			const count = Math.ceil(bytes.byteLength / chunkBytes);
+			for (let index = 0; index < count; index++) {
+				await rpc.send({
+					type: "rpc_chunk",
+					chunkId: "chunked-image-prompt",
+					index,
+					count,
+					byteLength: bytes.byteLength,
+					data: bytes.subarray(index * chunkBytes, (index + 1) * chunkBytes).toString("base64"),
+				});
+			}
+
+			await rpc.response("chunked-image-prompt");
+			await rpc.finish("chunked-image-prompt");
+			expectWireResult(rpc.seen, "chunked-image-prompt", "completed");
+		});
+	}, 30_000);
+
+	test("recovers stdin dispatch after rejecting a malformed chunk sequence", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "negotiate_protocol", protocolVersion: 2, id: "negotiate-v2" });
+			await rpc.response("negotiate-v2");
+
+			const payload = Buffer.from(JSON.stringify({ type: "get_state", id: "broken" })).toString("base64");
+			for (let index = 0; index < 2; index++) {
+				await rpc.send({
+					type: "rpc_chunk",
+					chunkId: "broken-sequence",
+					index,
+					count: 2,
+					byteLength: 1024 * 1024,
+					data: payload,
+				});
+			}
+			await rpc.send({ type: "get_state", id: "recovered" });
+			await rpc.response("recovered");
+			await rpc.finish();
+
+			expect(
+				rpc.seen.some(frame => frame.type === "response" && frame.command === "parse" && frame.success === false),
+			).toBe(true);
+		});
+	}, 30_000);
 });
 
 function hold() {

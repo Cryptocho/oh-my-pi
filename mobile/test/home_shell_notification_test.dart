@@ -12,6 +12,7 @@ import 'package:omp_remote/ui/theme.dart';
 class _Client extends Fake implements RemoteClient {
   final StreamController<JsonMap> _frames = StreamController.broadcast();
   final subscriptions = <(String, String)>[];
+  final unsubscriptions = <String>[];
   bool open = true;
 
   @override
@@ -33,7 +34,17 @@ class _Client extends Fake implements RemoteClient {
   }
 
   @override
-  Future<void> unsubscribe(String instanceId) async {}
+  Future<void> unsubscribe(String instanceId) async {
+    unsubscriptions.add(instanceId);
+  }
+
+  void deliver(String instanceId, JsonMap payload) {
+    _frames.add({
+      'type': 'delivery',
+      'instanceId': instanceId,
+      'payload': payload,
+    });
+  }
 }
 
 class _App extends RemoteAppState {
@@ -130,6 +141,218 @@ void main() {
       await client._frames.close();
     }
   });
+
+  testWidgets(
+    'reopening an already visible notification session keeps its subscription',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _Client();
+      final app = _App(client, const [
+        RemoteInstance(
+          instanceId: 'omp-a',
+          computerId: 'computer-a',
+          computerLabel: '工作站 A',
+          ownerId: 'owner-a',
+          ownerName: '我',
+          online: true,
+          status: InstanceStatus(
+            sessionId: 'current-session',
+            project: '/project',
+            title: '活动会话',
+            state: InstanceState.idle,
+          ),
+        ),
+      ]);
+      final event = RemoteNotification(
+        kind: 'complete',
+        instanceId: 'omp-a',
+        sessionId: 'notification-session',
+        at: 100,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: HomeShell(app: app),
+        ),
+      );
+      app.openNotification(event);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      app.openNotification(event);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byType(SessionPage), findsOneWidget);
+      expect(client.subscriptions, [('omp-a', 'notification-session')]);
+      expect(client.unsubscriptions, isEmpty);
+
+      Navigator.of(tester.element(find.byType(SessionPage))).pop();
+      await tester.pumpAndSettle();
+      expect(client.unsubscriptions, ['omp-a']);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+      await client._frames.close();
+    },
+  );
+
+  testWidgets(
+    'same-instance notification reuses the top route and back restores its draft',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _Client();
+      final instance = const RemoteInstance(
+        instanceId: 'omp-a',
+        computerId: 'computer-a',
+        computerLabel: '工作站 A',
+        ownerId: 'owner-a',
+        ownerName: '我',
+        online: true,
+        status: InstanceStatus(
+          sessionId: 'current-session',
+          project: '/project',
+          title: '活动会话',
+          state: InstanceState.idle,
+        ),
+      );
+      final app = _App(client, [instance]);
+      final eventA = RemoteNotification(
+        kind: 'complete',
+        instanceId: instance.instanceId,
+        sessionId: 'session-a',
+        at: 100,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: HomeShell(app: app),
+        ),
+      );
+      app.openNotification(eventA);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(client.subscriptions, [('omp-a', 'session-a')]);
+      final routeA = SessionPage.openRouteForInstance(app, instance.instanceId);
+      expect(routeA, isNotNull);
+      client.deliver('omp-a', {
+        'type': 'snapshot',
+        'sessionId': 'session-a',
+        'seq': 1,
+        'branchRevision': 1,
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+        'status': instance.status.toJson(),
+      });
+      await tester.pump();
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        'A 的草稿',
+      );
+      FocusScope.of(
+        tester.element(find.byKey(const ValueKey('session-composer'))),
+      ).unfocus();
+      await tester.pump();
+
+      final navigator = Navigator.of(tester.element(find.byType(SessionPage)));
+      final routeB = MaterialPageRoute<void>(
+        builder: (_) => SessionPage(
+          app: app,
+          instance: instance,
+          initialSessionId: 'session-b',
+        ),
+      );
+      unawaited(navigator.push<void>(routeB));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(
+        SessionPage.openRouteForInstance(app, instance.instanceId),
+        same(routeB),
+      );
+      expect(
+        tester
+            .widgetList<SessionPage>(
+              find.byType(SessionPage, skipOffstage: false),
+            )
+            .last
+            .initialSessionId,
+        'session-b',
+      );
+      expect(client.subscriptions, [
+        ('omp-a', 'session-a'),
+        ('omp-a', 'session-b'),
+      ]);
+
+      app.openNotification(eventA);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(SessionPage, skipOffstage: false), findsNWidgets(2));
+      expect(
+        tester
+            .widgetList<SessionPage>(
+              find.byType(SessionPage, skipOffstage: false),
+            )
+            .last
+            .initialSessionId,
+        'session-b',
+      );
+      expect(client.subscriptions, [
+        ('omp-a', 'session-a'),
+        ('omp-a', 'session-b'),
+      ]);
+
+      Navigator.of(
+        tester.element(find.byType(SessionPage, skipOffstage: false).last),
+      ).pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(SessionPage, skipOffstage: false), findsOneWidget);
+      expect(
+        SessionPage.openRouteForInstance(app, instance.instanceId),
+        same(routeA),
+      );
+      expect(
+        tester.widget<SessionPage>(find.byType(SessionPage)).initialSessionId,
+        'session-a',
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        'A 的草稿',
+      );
+      expect(client.subscriptions, [
+        ('omp-a', 'session-a'),
+        ('omp-a', 'session-b'),
+        ('omp-a', 'session-a'),
+      ]);
+      expect(client.unsubscriptions, ['omp-a']);
+
+      app.openNotification(eventA);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(SessionPage, skipOffstage: false), findsOneWidget);
+      expect(client.subscriptions, [
+        ('omp-a', 'session-a'),
+        ('omp-a', 'session-b'),
+        ('omp-a', 'session-a'),
+      ]);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+      await client._frames.close();
+    },
+  );
 
   testWidgets(
     'deep-link tap waits safely for reconnect and opens its session',

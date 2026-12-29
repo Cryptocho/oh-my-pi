@@ -89,6 +89,7 @@ export type RpcDesktopFrame =
 	| RpcExtensionUIRequest
 	| RpcPromptResultFrame
 	| RpcSessionSettledFrame
+	| { type: "session_info_update"; title?: string; sessionId: string }
 	| RpcLiveFrame
 	| RpcDictationFrame
 	| RpcControlOpenStateFrame

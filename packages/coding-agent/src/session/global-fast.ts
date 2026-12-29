@@ -499,7 +499,8 @@ export class GlobalFastCoordinator {
 			const suppressGlobalDecision = resetDetected || pendingOlderReport || manualStateNewerThanReport;
 			const nextAutoDecision = pendingOlderReport ? (current.autoEnabled ?? decision) : decision;
 			const changed = current.autoEnabled !== nextAutoDecision;
-			const applyAutoDecision = changed && !suppressGlobalDecision;
+			const firstAutoDecisionAfterManual = current.source === "manual" && current.autoEnabled === null;
+			const applyAutoDecision = changed && !firstAutoDecisionAfterManual && !suppressGlobalDecision;
 			const refreshed = reportFetchedAt > (current.usageFetchedAt ?? Number.NEGATIVE_INFINITY);
 			if (!changed && !refreshed && !snapshotIsNew && !pendingReport && !resetDetected) {
 				return current;

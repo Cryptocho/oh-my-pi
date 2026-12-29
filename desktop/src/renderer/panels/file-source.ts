@@ -11,6 +11,10 @@ export interface SourcePage {
 	clipped: boolean;
 }
 
+export function clampPageOffset(offset: number, initial: number, pageCount: number): number {
+	return Math.max(-initial, Math.min(offset, Math.max(0, pageCount - 1 - initial)));
+}
+
 export function sourcePages(content: string, firstLine: number, target?: ProjectFileTarget): SourcePage[] {
 	const text = content.replaceAll("\r\n", "\n");
 	const pages: SourcePage[] = [];

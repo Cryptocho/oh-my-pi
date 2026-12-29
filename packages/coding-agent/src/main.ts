@@ -101,6 +101,7 @@ import {
 } from "./modes/startup-frame";
 import type { SubmittedUserInput } from "./modes/types";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
+import type { AgentProgress } from "./task/task-details";
 import { projectRpcUiAgents, subscribeRpcUiAgentChanges } from "./remote/rpc-ui-projection";
 import type { RemoteGoalAction } from "./remote/protocol";
 import type { RemoteGoalActionContext } from "./remote/session-host";
@@ -2521,6 +2522,9 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 			let handleRemoteGoalAction:
 				| ((action: RemoteGoalAction, context: RemoteGoalActionContext) => Promise<void>)
 				| undefined;
+			let handleRemoteResumeSession:
+				| ((sessionPath: string, canResume?: () => boolean) => Promise<boolean>)
+				| undefined;
 			if (mode === "rpc-ui") {
 				const [{ RemoteDesktopRuntime }, { createRemoteDesktopHost }, { projectRemoteTodos }] = await Promise.all([
 					import("./remote/runtime"),
@@ -2532,6 +2536,8 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 					(sessionId: string, requests: readonly import("./remote/protocol").RemoteControlRequest[]) => void
 				>();
 				const remoteSessionListeners = new Set<() => void>();
+				const agentProgressById = new Map<string, AgentProgress>();
+				let agentProgressSessionId = session.sessionManager.getSessionId();
 				notifyRemoteTodoChanged = () => {
 					for (const listener of remoteSessionListeners) listener();
 				};
@@ -2540,8 +2546,21 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 				const host = createRemoteDesktopHost(session, {
 					getAsk: () => remoteAskBridge?.getAsk(),
 					answerAsk: (askId, answers) => remoteAskBridge?.answerAsk(askId, answers) ?? false,
-					getAgents: () => projectRpcUiAgents(session),
+					getAgents: () => {
+						const currentSessionId = session.sessionManager.getSessionId();
+						if (currentSessionId !== agentProgressSessionId) {
+							agentProgressById.clear();
+							agentProgressSessionId = currentSessionId;
+						}
+						return projectRpcUiAgents(session, agentProgressById);
+					},
 					getTodos: () => projectRemoteTodos(session.getTodoPhases()),
+					get resumeSession() {
+						const handler = handleRemoteResumeSession;
+						return handler
+							? (sessionPath: string, canResume?: () => boolean) => handler(sessionPath, canResume)
+							: undefined;
+					},
 					handleGoalAction: async (action, context) => {
 						if (!handleRemoteGoalAction) throw new Error("远程目标服务尚未就绪，请稍后重试。");
 						await handleRemoteGoalAction(action, context);
@@ -2555,10 +2574,16 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 					},
 					subscribe: listener => {
 						remoteSessionListeners.add(listener);
-						const unsubscribeAgents = subscribeRpcUiAgentChanges(session, subagentEventBus, listener);
+						const unsubscribeAgents = subscribeRpcUiAgentChanges(
+							session,
+							subagentEventBus,
+							listener,
+							agentProgressById,
+						);
 						return () => {
 							unsubscribeAgents();
 							remoteSessionListeners.delete(listener);
+							if (remoteSessionListeners.size === 0) agentProgressById.clear();
 						};
 					},
 				});
@@ -2634,6 +2659,9 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 				setRemoteAskBridge,
 				setRemoteGoalAction: handler => {
 					handleRemoteGoalAction = handler;
+				},
+				setRemoteResumeSession: handler => {
+					handleRemoteResumeSession = handler;
 				},
 				onTodoChanged: notifyRemoteTodoChanged,
 				input: rpcInput,

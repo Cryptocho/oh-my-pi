@@ -6,6 +6,7 @@ import { formatBytes, formatDuration, formatNumber, mixHex } from "@oh-my-pi/pi-
 import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
 import { closeDaemonClient } from "../daemon/client";
 import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
+import { Settings } from "../config/settings";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { openStandaloneJudge } from "../judgment/standalone";
 import { spotlightAllowed } from "../spotlight/access";
@@ -167,15 +168,16 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	}
 	const label = cmd.name?.trim() || (path ?? "stdin");
 	const cwd = process.cwd();
-	const { settings, registry, close } = await openStandaloneJudge(cwd, "spotlight");
+	const settings = await Settings.init({ cwd });
+	if (cmd.noJudge) cfgNoJudge.override(settings, true);
+	if (cmd.offline) cfgOffline.override(settings, true);
+	if (!spotlightAllowed(settings)) {
+		console.error(chalk.red("Error: Spotlight is disabled by spotlight.experiment.enabled"));
+		process.exitCode = 1;
+		return;
+	}
+	const { registry, close } = await openStandaloneJudge(cwd, "spotlight", settings);
 	try {
-		if (cmd.noJudge) cfgNoJudge.override(settings, true);
-		if (cmd.offline) cfgOffline.override(settings, true);
-		if (!spotlightAllowed(settings)) {
-			console.error(chalk.red("Error: Spotlight is disabled by spotlight.experiment.enabled"));
-			process.exitCode = 1;
-			return;
-		}
 		let read: ReadText;
 		try {
 			read =

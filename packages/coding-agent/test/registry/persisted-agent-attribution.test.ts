@@ -6,7 +6,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SONNET = { provider: "anthropic", model: "claude-sonnet-5" };
@@ -279,6 +279,38 @@ describe("persisted agent model attribution", () => {
 		expect(ref.history?.directCost).toBeCloseTo(0.75);
 	});
 
+	it("retries the history scan when the transcript is appended after its initial snapshot", async () => {
+		using tempDir = TempDir.createSync("omp-history-scan-append-");
+		const rootFile = path.join(tempDir.path(), "main.jsonl");
+		const transcriptFile = path.join(tempDir.path(), "main", "Worker.jsonl");
+		const first = assistant("a1", "si", SONNET, "stop", text("first"), 0.5);
+		const second = assistant("a2", "a1", SONNET, "stop", text("second"), 0.25);
+		const third = assistant("a3", "a2", SONNET, "stop", text("third"), 0.125);
+		await Bun.write(rootFile, "");
+		await Bun.write(transcriptFile, `${HEAD.join("\n")}\n${first}\n`);
+
+		const realVisit = sessionLoader.visitEntriesFromFileStream;
+		let historyScans = 0;
+		vi.spyOn(sessionLoader, "visitEntriesFromFileStream").mockImplementation((async (
+			...args: Parameters<typeof realVisit>
+		) => {
+			const result = await realVisit(...args);
+			if (args[0] === transcriptFile && args[2]?.onResumeOffset) {
+				historyScans++;
+				await fs.appendFile(transcriptFile, `${historyScans === 1 ? second : third}\n`);
+			}
+			return result;
+		}) as typeof sessionLoader.visitEntriesFromFileStream);
+
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, rootFile);
+		expect(historyScans).toBe(2);
+		expect(registry.get("Worker")?.history).toMatchObject({
+			directCost: expect.closeTo(0.75),
+			metrics: { requests: 2, cost: expect.closeTo(0.75) },
+		});
+	});
+
 	it("updates appended child metrics by reading only appended bytes while retaining tools and model attribution", async () => {
 		using tempDir = TempDir.createSync("omp-history-append-bytes-");
 		const oldRecords: string[] = [];
@@ -311,7 +343,7 @@ describe("persisted agent model attribution", () => {
 		await fs.appendFile(transcriptFile, `${appended}\n`);
 
 		const readBytes = countReadBytes(transcriptFile);
-		await visitEntriesFromFileStream(transcriptFile, () => {});
+		await sessionLoader.visitEntriesFromFileStream(transcriptFile, () => {});
 		const fullRescanBytes = readBytes.read();
 		readBytes.reset();
 		await registerPersistedSubagents(registry, rootFile);

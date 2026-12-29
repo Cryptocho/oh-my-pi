@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { fileReferencePrefix, findAtMention } from "./composer-input";
+import { fileReferencePrefix, findAtMention, moveInputHistory, type InputHistoryCursor } from "./composer-input";
 
 describe("composer input attachments", () => {
 	it("keeps the file button search active while typing without consuming the existing draft suffix", () => {
@@ -47,5 +47,28 @@ describe("composer input attachments", () => {
 		expect(fileReferencePrefix("src/my folder")).toBe('@"src/my folder/');
 		expect(fileReferencePrefix('src/a"folder')).toBe("@'src/a\"folder/");
 		expect(fileReferencePrefix("src/a\"b'c")).toBeNull();
+	});
+
+	it("keeps one history cursor across repeated ↑ and lets ↓ return to the original draft", () => {
+		const items = ["earlier", "latest"];
+		let cursor: InputHistoryCursor | null = null;
+		let text = "unsent draft";
+		let next = moveInputHistory(cursor, items, text, -1);
+		cursor = next.cursor;
+		text = next.text;
+		expect(text).toBe("latest");
+
+		next = moveInputHistory(cursor, items, text, -1);
+		cursor = next.cursor;
+		text = next.text;
+		expect(text).toBe("earlier");
+
+		next = moveInputHistory(cursor, items, text, 1);
+		cursor = next.cursor;
+		text = next.text;
+		expect(text).toBe("latest");
+
+		next = moveInputHistory(cursor, items, text, 1);
+		expect(next.text).toBe("unsent draft");
 	});
 });

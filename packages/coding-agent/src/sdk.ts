@@ -1982,6 +1982,10 @@ async function createAgentSessionScoped(
 		: reuseRecordedPromptMemory && recordedPromptPresetMemory !== undefined
 			? (recordedPromptPresetMemory ?? undefined)
 			: promptPresetConfig.memory;
+	const startupPromptPresetChanged =
+		recordedPromptPresetEntry !== undefined
+			? promptPreset !== recordedPromptPreset || promptPresetMemory !== (recordedPromptPresetMemory ?? undefined)
+			: options.promptPreset !== undefined;
 	const usePromptPresetModelLink =
 		bindsProcessState &&
 		promptPresetConfig.modelPreset !== undefined &&
@@ -5900,6 +5904,10 @@ async function createAgentSessionScoped(
 		);
 		hasSession = true;
 		session.seedHeadSignature();
+		// A resumed transcript may still have a warm persisted head for the prior
+		// preset. Make an explicit startup override (or a deleted-preset fallback)
+		// a forced fold so its first request cannot reuse that stale prompt.
+		if (startupPromptPresetChanged) await session.forceHeadFold();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
 		credentialNoticeSession = session;

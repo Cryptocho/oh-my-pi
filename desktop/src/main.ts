@@ -79,6 +79,8 @@ interface LocalConnection {
 	bufferedFrames: RpcDesktopFrame[];
 	subscribed: boolean;
 	closed: boolean;
+	stopRequested: boolean;
+	writeTail: Promise<void>;
 	stdoutDecoder: StringDecoder;
 	stdoutBuffer: string;
 	pendingChunks?: PendingChunkSequence;
@@ -505,6 +507,7 @@ function registerIpcHandlers(): void {
 		connection.subscribed = true;
 		for (const frame of connection.bufferedFrames) event.sender.send("local:frame", connection.id, frame);
 		connection.bufferedFrames = [];
+		if (connection.closed) localConnections.delete(connection.id);
 	});
 
 	ipcMain.handle("local:unsubscribe", (event, connectionId: unknown) => {
@@ -514,9 +517,15 @@ function registerIpcHandlers(): void {
 
 	ipcMain.handle("local:stop", (event, connectionId: unknown) => {
 		assertTrustedRenderer(event);
-		const connection = requireLocalConnection(connectionId);
-		if (!connection.closed) requestProcessStop(connection.child);
-		else localConnections.delete(connection.id);
+		const id = requireString(connectionId, "connectionId", 128);
+		const connection = localConnections.get(id);
+		if (!connection) return;
+		if (connection.closed) {
+			localConnections.delete(connection.id);
+			return;
+		}
+		connection.stopRequested = true;
+		requestProcessStop(connection.child);
 	});
 
 	ipcMain.handle("remote:request", async (event, rawMethod: unknown, rawParams: unknown) => {
@@ -751,6 +760,8 @@ async function startLocalConnection(project: StoredProject, args: string[]): Pro
 		bufferedFrames: [],
 		subscribed: false,
 		closed: false,
+		stopRequested: false,
+		writeTail: Promise.resolve(),
 		stdoutDecoder: new StringDecoder("utf8"),
 		stdoutBuffer: "",
 	};
@@ -776,6 +787,7 @@ async function startLocalConnection(project: StoredProject, args: string[]): Pro
 		if (connection.closed) return;
 		connection.closed = true;
 		emitLocalFrame(connection, { type: "process_exit", exitCode, signal });
+		if (connection.stopRequested || connection.subscribed) localConnections.delete(connection.id);
 	});
 	return connection;
 }
@@ -906,7 +918,16 @@ function emitLocalFrame(connection: LocalConnection, frame: RpcDesktopFrame): vo
 	connection.bufferedFrames.push(frame);
 }
 
-async function writeLocalFrame(connection: LocalConnection, frame: RpcExtensionUIResponse | RpcCommand): Promise<void> {
+function writeLocalFrame(connection: LocalConnection, frame: RpcExtensionUIResponse | RpcCommand): Promise<void> {
+	const write = connection.writeTail.then(() => writeLocalFrameNow(connection, frame));
+	connection.writeTail = write.catch(() => {});
+	return write;
+}
+
+async function writeLocalFrameNow(
+	connection: LocalConnection,
+	frame: RpcExtensionUIResponse | RpcCommand,
+): Promise<void> {
 	if (connection.closed || !connection.child.stdin.writable) throw new Error("Local session process is not running.");
 	const json = JSON.stringify(frame);
 	const byteLength = Buffer.byteLength(json, "utf8");

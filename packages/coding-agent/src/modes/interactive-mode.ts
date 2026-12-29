@@ -99,7 +99,12 @@ import {
 	selectReportableAccounts,
 } from "../slash-commands/helpers/usage-accounts";
 import { remoteConfigPath, remoteCredentialVaultAvailable } from "../remote/store";
-import { createRemoteDesktopHost, remoteAgentSummary, type RemoteGoalActionContext } from "../remote/session-host";
+import {
+	createRemoteDesktopHost,
+	remoteAgentSummary,
+	subscribeRemoteAgentProjectionChanges,
+	type RemoteGoalActionContext,
+} from "../remote/session-host";
 import { projectRemoteMessages, projectRemoteTodos } from "../remote/session-projection";
 import type {
 	RemoteActionAuthorization,
@@ -685,7 +690,12 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
 type RemoteGoalPromptOptions = Pick<
 	RemoteGoalActionContext,
-	"remoteSender" | "remoteSenderIdentityId" | "remoteSenderIsOwner" | "onPromptQueued"
+	| "isAuthorized"
+	| "remoteSender"
+	| "remoteSenderIdentityId"
+	| "remoteSenderIsOwner"
+	| "onPromptQueued"
+	| "onPromptAccepted"
 > & { runCommands: false; attribution: "user" };
 
 function recoveredPrompt(
@@ -4003,6 +4013,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		tokenBudget?: number;
 		resume?: boolean;
 		silent?: boolean;
+		isAuthorized?: () => boolean;
 	}): Promise<void> {
 		if (this.goalModeEnabled) return;
 		// Goal mode runs through the `goal` tool, which a --no-tools session does not register.
@@ -4021,16 +4032,33 @@ export class InteractiveMode implements InteractiveModeContext {
 						objective: options.objective ?? "",
 						tokenBudget: options.tokenBudget,
 					});
+			if (options.isAuthorized && !options.isAuthorized()) throw new Error("Remote control is no longer active.");
 			await this.session.setActiveToolsByName(goalTools, { modeSwitch: !enabledTools.includes("goal") });
+			if (options.isAuthorized && !options.isAuthorized()) throw new Error("Remote control is no longer active.");
 		} catch (error) {
-			this.#goalToolAddedByMode = ownedGoalTool;
 			// The journaled goal must not stay active without its tool, or every later entry is refused.
+			let rollbackComplete = true;
 			if (state) {
 				const runtime = this.session.goalRuntime;
-				await (options.resume ? runtime.pauseGoal() : runtime.dropGoal()).catch((rollbackError: unknown) =>
-					logger.warn("Failed to roll back goal after tool activation failed", { error: String(rollbackError) }),
+				try {
+					await (options.resume ? runtime.pauseGoal() : runtime.dropGoal());
+				} catch (rollbackError) {
+					rollbackComplete = false;
+					logger.warn("Failed to roll back goal after tool activation failed", { error: String(rollbackError) });
+				}
+			}
+			if (
+				rollbackComplete &&
+				options.isAuthorized &&
+				!options.isAuthorized() &&
+				this.#goalToolAddedByMode &&
+				!ownedGoalTool
+			) {
+				await this.#removeGoalToolPreservingRoster().catch((rollbackError: unknown) =>
+					logger.warn("Failed to roll back Goal tool activation", { error: String(rollbackError) }),
 				);
 			}
+			this.#goalToolAddedByMode = ownedGoalTool;
 			throw error;
 		}
 		this.goalModePaused = false;
@@ -4211,8 +4239,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		remoteOptions?: RemoteGoalPromptOptions,
 	): Promise<boolean> {
 		if (remoteOptions) {
+			const { isAuthorized, ...promptOptions } = remoteOptions;
+			if (!isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
 			await this.session.prompt(text, {
-				...remoteOptions,
+				...promptOptions,
 				...(this.session.isStreaming ? { streamingBehavior: "steer" as const } : {}),
 			});
 			return true;
@@ -4327,12 +4357,14 @@ export class InteractiveMode implements InteractiveModeContext {
 				throw new Error("请先恢复或删除暂停的目标，再设置新目标。");
 			}
 			const promptOptions: RemoteGoalPromptOptions = {
+				isAuthorized: context.isAuthorized,
 				runCommands: false,
 				attribution: "user",
 				...(context.remoteSender ? { remoteSender: context.remoteSender } : {}),
 				remoteSenderIdentityId: context.remoteSenderIdentityId,
 				...(context.remoteSenderIsOwner !== undefined ? { remoteSenderIsOwner: context.remoteSenderIsOwner } : {}),
 				onPromptQueued: context.onPromptQueued,
+				...(context.onPromptAccepted ? { onPromptAccepted: context.onPromptAccepted } : {}),
 			};
 			try {
 				if (this.goalModeEnabled) {
@@ -4343,7 +4375,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			} catch {
 				throw new Error("目标设置失败或目标提示未能提交；请重新同步后重试。");
 			}
-			if (!context.isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
 			return;
 		}
 
@@ -4493,7 +4524,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		input?: ModePromptInput,
 		remoteOptions?: RemoteGoalPromptOptions,
 	): Promise<boolean> {
-		await this.#enterGoalMode({ objective, silent: true });
+		await this.#enterGoalMode({ objective, silent: true, isAuthorized: remoteOptions?.isAuthorized });
+		if (remoteOptions && !remoteOptions.isAuthorized()) {
+			await this.#dropGoalAction();
+			throw new Error("远程控制已失效，目标提示未提交。");
+		}
 		this.#resetGoalContinuationSuppression();
 		return this.#dispatchModePrompt(objective, input, remoteOptions);
 	}
@@ -4504,6 +4539,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		remoteOptions?: RemoteGoalPromptOptions,
 	): Promise<boolean> {
 		const state = await this.session.goalRuntime.replaceGoal({ objective });
+		if (remoteOptions && !remoteOptions.isAuthorized()) {
+			throw new Error("远程控制已失效，目标提示未提交。");
+		}
 		this.session.setGoalModeState(state);
 		this.goalModeEnabled = true;
 		this.goalModePaused = false;
@@ -5809,8 +5847,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					);
 					return createdSessionId;
 				},
-				resumeSession: sessionPath =>
-					this.#selectorController.handleResumeSession(sessionPath, { followContinuation: true }),
+				resumeSession: (sessionPath, canResume) =>
+					this.#selectorController.handleResumeSession(sessionPath, { followContinuation: true }, canResume),
 				handleGoalAction: (action, context) => this.handleRemoteGoalAction(action, context),
 				getTodos: () => projectRemoteTodos(this.session.getTodoPhases()),
 				onControlRequest: notice => this.#handleRemoteControlRequest(notice),
@@ -5828,10 +5866,15 @@ export class InteractiveMode implements InteractiveModeContext {
 					const unAsk = this.#extensionUiController.subscribeRemoteAsk(listener);
 					const unStatus = this.statusLine.subscribeRemoteStatus(listener);
 					this.#remoteTodoListeners.add(listener);
-					const unAgents = AgentRegistry.global().onChange(() => {
-						this.#remoteAgentSnapshot = this.#remoteAgentSummaries();
-						listener();
-					});
+					const unAgents = subscribeRemoteAgentProjectionChanges(
+						AgentRegistry.global(),
+						this.#observerRegistry,
+						() => this.#remoteAgentSummaries(),
+						agents => {
+							this.#remoteAgentSnapshot = agents;
+							listener();
+						},
+					);
 					return () => {
 						unAsk();
 						unStatus();
@@ -5946,7 +5989,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			.listVisibleTo(MAIN_AGENT_ID)
 			.slice(0, 100)
 			.map(ref => {
-				const summary = remoteAgentSummary(ref);
+				const observed = this.#observerRegistry.getSession(ref.id);
+				const summary = remoteAgentSummary(ref, observed?.status === "active" ? observed.progress : undefined);
 				if (!ref.session || !isLocalAgentSession(ref.session)) return summary;
 				try {
 					const projected = projectRemoteMessages({

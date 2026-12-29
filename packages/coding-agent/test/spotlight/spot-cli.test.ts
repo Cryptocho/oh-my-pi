@@ -23,8 +23,9 @@ test("omp spot uses the configured-judge ranker and reports aligned heat without
 	const file = dir.join("sample.txt");
 	await Bun.write(file, lines.join("\n"));
 	const settings = Settings.isolated({});
+	vi.spyOn(Settings, "init").mockResolvedValue(settings);
 	const rankRequests: Array<{ state: unknown; source: string; items: readonly string[]; questions: unknown }> = [];
-	vi.spyOn(standalone, "openStandaloneJudge").mockResolvedValue({
+	const openJudge = vi.spyOn(standalone, "openStandaloneJudge").mockResolvedValue({
 		settings,
 		registry: {} as ModelRegistry,
 		judge: {} as ChainJudge,
@@ -67,6 +68,7 @@ test("omp spot uses the configured-judge ranker and reports aligned heat without
 
 	expect(cfgNoJudge.get(settings)).toBe(true);
 	expect(cfgOffline.get(settings)).toBe(true);
+	expect(openJudge).toHaveBeenCalledWith(process.cwd(), "spotlight", settings);
 	expect(rankRequests).toHaveLength(1);
 	expect(rankRequests[0]!.items).toEqual(lines.filter(line => line.trim()));
 	expect(rankRequests[0]!.questions).toEqual({ line: shapeProbeFor("Keep the needle line for this task") });
@@ -80,4 +82,27 @@ test("omp spot uses the configured-judge ranker and reports aligned heat without
 	});
 	expect(result.scores).toEqual(lines.map((line, index) => (line.trim() ? (index === 1 ? 1 : 0) : null)));
 	expect(result.heat).toHaveLength(lines.length);
+});
+
+test("omp spot checks the disabled setting before starting the standalone judge", async () => {
+	using dir = TempDir.createSync("omp-spot-disabled-");
+	const file = dir.join("sample.txt");
+	await Bun.write(file, "a line\n");
+	const previousExitCode = process.exitCode;
+	const settings = Settings.isolated({ "spotlight.experiment.enabled": false });
+	vi.spyOn(Settings, "init").mockResolvedValue(settings);
+	const openJudge = vi.spyOn(standalone, "openStandaloneJudge").mockResolvedValue({
+		settings,
+		registry: {} as ModelRegistry,
+		judge: {} as ChainJudge,
+		leadJudge: () => ({}) as ChainJudge,
+		close() {},
+	});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+
+	await runSpotCommand({ path: file, json: true });
+
+	expect(openJudge).not.toHaveBeenCalled();
+	expect(process.exitCode).toBe(1);
+	process.exitCode = previousExitCode ?? 0;
 });

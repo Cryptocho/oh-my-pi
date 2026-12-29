@@ -27,13 +27,24 @@ import '../save_image.dart';
 import 'ask_card.dart';
 import 'remote_status.dart';
 import 'session_subagents.dart';
+import 'agent_summary.dart';
 import 'session_tools.dart';
 import 'session_todos.dart';
 import 'session_transients.dart';
 import 'theme.dart';
 import 'tool_activity.dart';
 
+class _OpenSessionRoute {
+  _OpenSessionRoute(this.route, {this.resumeSubscription});
+
+  final Route<dynamic> route;
+  Future<void> Function()? resumeSubscription;
+}
+
 class SessionPage extends StatefulWidget {
+  static final Expando<Map<String, List<_OpenSessionRoute>>> _openRoutes =
+      Expando('open session routes');
+
   const SessionPage({
     required this.app,
     required this.instance,
@@ -45,6 +56,61 @@ class SessionPage extends StatefulWidget {
   final RemoteInstance instance;
   final String initialSessionId;
 
+  static Route<dynamic>? openRouteForInstance(
+    RemoteAppState app,
+    String instanceId,
+  ) {
+    final routes = _openRoutes[app]?[instanceId];
+    return routes == null || routes.isEmpty ? null : routes.last.route;
+  }
+
+  static void registerOpenRoute(
+    RemoteAppState app,
+    String instanceId,
+    Route<dynamic> route, {
+    Future<void> Function()? resumeSubscription,
+  }) {
+    final routes = _openRoutes[app] ??= {};
+    final instanceRoutes = routes.putIfAbsent(
+      instanceId,
+      () => <_OpenSessionRoute>[],
+    );
+    final existing = instanceRoutes.where(
+      (entry) => identical(entry.route, route),
+    );
+    if (existing.isNotEmpty) {
+      existing.first.resumeSubscription = resumeSubscription;
+      return;
+    }
+    instanceRoutes.add(
+      _OpenSessionRoute(route, resumeSubscription: resumeSubscription),
+    );
+  }
+
+  static void unregisterOpenRoute(
+    RemoteAppState app,
+    String instanceId,
+    Route<dynamic> route,
+  ) {
+    final routes = _openRoutes[app];
+    final instanceRoutes = routes?[instanceId];
+    if (routes == null || instanceRoutes == null) return;
+    instanceRoutes.removeWhere((entry) => identical(entry.route, route));
+    if (instanceRoutes.isEmpty) {
+      routes.remove(instanceId);
+    }
+  }
+
+  static Future<void> resumeOpenRoute(
+    RemoteAppState app,
+    String instanceId,
+  ) async {
+    final routes = _openRoutes[app]?[instanceId];
+    if (routes == null || routes.isEmpty) return;
+    final resumeSubscription = routes.last.resumeSubscription;
+    if (resumeSubscription != null) await resumeSubscription();
+  }
+
   @override
   State<SessionPage> createState() => _SessionPageState();
 }
@@ -52,6 +118,7 @@ class SessionPage extends StatefulWidget {
 class _SessionPageState extends State<SessionPage> {
   static const int _maxImages = 32;
   static const int _maxTotalImageBytes = 64 * 1024 * 1024;
+  static const int _maxPendingComposerReceipts = 32;
   static final Expando<Map<(String, String, String), _ComposerDraft>>
   _composerDrafts = Expando('session composer drafts');
 
@@ -67,6 +134,9 @@ class _SessionPageState extends State<SessionPage> {
       LinkedHashMap<String, ImageDownload>();
   final Map<String, Future<ImageDownload>> _attachmentLoads = {};
   final Map<String, String> _operationStates = {};
+  final Map<String, _PendingComposerSend> _pendingComposerSends = {};
+  int _composerRevision = 0;
+  String _lastComposerText = '';
   String? _transferProgress;
   int _cachedAttachmentBytes = 0;
   bool _sending = false;
@@ -74,6 +144,7 @@ class _SessionPageState extends State<SessionPage> {
   bool _subagentsExpanded = false;
   bool _keyboardOpen = false;
   bool _rewinding = false;
+  bool _selectingAttachments = false;
   bool _imaginePending = false;
   bool? _imaginePendingFrom;
   Timer? _imaginePendingTimer;
@@ -87,6 +158,7 @@ class _SessionPageState extends State<SessionPage> {
   bool _followLatest = true;
   bool _latestScrollScheduled = false;
   double? _pendingSnapshotOffset;
+  Route<dynamic>? _registeredRoute;
 
   @override
   void initState() {
@@ -97,7 +169,8 @@ class _SessionPageState extends State<SessionPage> {
     _images.addAll(draft?.images ?? const []);
     _phoneFiles.addAll(draft?.phoneFiles ?? const []);
     _projectFiles.addAll(draft?.projectFiles ?? const []);
-    _composer.addListener(_saveComposerDraft);
+    _lastComposerText = _composer.text;
+    _composer.addListener(_onComposerChanged);
     _session = SessionController(
       app: widget.app,
       instance: widget.instance,
@@ -113,7 +186,17 @@ class _SessionPageState extends State<SessionPage> {
   (String, String, String) get _composerDraftKey =>
       (widget.app.identityId, widget.instance.instanceId, _sessionId);
 
-  void _saveComposerDraft() {
+  void _onComposerChanged() {
+    final currentText = _composer.text;
+    if (currentText != _lastComposerText) {
+      _composerRevision++;
+      _lastComposerText = currentText;
+    }
+    _saveComposerDraft(contentChanged: false);
+  }
+
+  void _saveComposerDraft({bool contentChanged = true}) {
+    if (contentChanged) _composerRevision++;
     final value = _composer.value;
     final drafts = _draftsForApp();
     final key = _composerDraftKey;
@@ -136,9 +219,42 @@ class _SessionPageState extends State<SessionPage> {
     if (_composer.text == submittedValue.text) _composer.clear();
   }
 
+  void _reconcilePendingComposerSends(String targetSessionId) {
+    for (final entry in _pendingComposerSends.entries.toList()) {
+      final id = entry.key;
+      final pending = entry.value;
+      if (pending.sessionId != targetSessionId) {
+        _pendingComposerSends.remove(id);
+        continue;
+      }
+      if (_session.isActionConfirmed(id)) {
+        if (_composerRevision == pending.composerRevision) {
+          _clearComposerAfterSend(pending.text);
+          _images.clear();
+          _phoneFiles.clear();
+          _projectFiles.clear();
+          _saveComposerDraft(contentChanged: false);
+        }
+        _pendingComposerSends.remove(id);
+        continue;
+      }
+      if (!_session.isActionPending(id)) _pendingComposerSends.remove(id);
+    }
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route != null && !identical(route, _registeredRoute)) {
+      _registeredRoute = route;
+      SessionPage.registerOpenRoute(
+        widget.app,
+        widget.instance.instanceId,
+        route,
+        resumeSubscription: _session.resumeSubscription,
+      );
+    }
     final open = MediaQuery.viewInsetsOf(context).bottom > 0;
     if (open && !_keyboardOpen) {
       _todosExpanded = false;
@@ -205,6 +321,7 @@ class _SessionPageState extends State<SessionPage> {
   void _onSessionChanged() {
     if (!mounted) return;
     final targetSessionId = _session.sessionId;
+    _reconcilePendingComposerSends(targetSessionId);
     final snapshotChanged = !identical(_seenSnapshot, _session.snapshot);
     if (snapshotChanged) _seenSnapshot = _session.snapshot;
     if (_session.stale &&
@@ -260,6 +377,7 @@ class _SessionPageState extends State<SessionPage> {
         ..clear()
         ..addAll(draft?.projectFiles ?? const []);
       _composer.value = draft?.text ?? TextEditingValue.empty;
+      _lastComposerText = _composer.text;
       _operationStates.clear();
     }
     if (_session.activeAgents.isEmpty) _subagentsExpanded = false;
@@ -299,6 +417,14 @@ class _SessionPageState extends State<SessionPage> {
   @override
   void dispose() {
     _imaginePendingTimer?.cancel();
+    final route = _registeredRoute;
+    if (route != null) {
+      SessionPage.unregisterOpenRoute(
+        widget.app,
+        widget.instance.instanceId,
+        route,
+      );
+    }
     _session
       ..removeListener(_onSessionChanged)
       ..dispose();
@@ -307,6 +433,15 @@ class _SessionPageState extends State<SessionPage> {
     _scroll
       ..removeListener(_onScroll)
       ..dispose();
+    if (SessionPage.openRouteForInstance(
+          widget.app,
+          widget.instance.instanceId,
+        ) !=
+        null) {
+      unawaited(
+        SessionPage.resumeOpenRoute(widget.app, widget.instance.instanceId),
+      );
+    }
     super.dispose();
   }
 
@@ -372,6 +507,19 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _selectImage(ImageSource options) async {
+    if (_selectingAttachments) {
+      _message('附件选择正在进行，请稍后再试。');
+      return;
+    }
+    _selectingAttachments = true;
+    try {
+      await _selectImageUnlocked(options);
+    } finally {
+      _selectingAttachments = false;
+    }
+  }
+
+  Future<void> _selectImageUnlocked(ImageSource options) async {
     final target = _sessionId;
     if (_images.length >= _maxImages ||
         _images.length + _phoneFiles.length >= FileTransferClient.maxFiles) {
@@ -475,6 +623,19 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _selectPhoneFiles() async {
+    if (_selectingAttachments) {
+      _message('附件选择正在进行，请稍后再试。');
+      return;
+    }
+    _selectingAttachments = true;
+    try {
+      await _selectPhoneFilesUnlocked();
+    } finally {
+      _selectingAttachments = false;
+    }
+  }
+
+  Future<void> _selectPhoneFilesUnlocked() async {
     if (!_session.loaded || _session.stale || !_session.canControl) {
       _message('会话同步完成且拥有控制权后才能选择手机文件。');
       return;
@@ -599,6 +760,7 @@ class _SessionPageState extends State<SessionPage> {
   Future<void> _send(String kind) async {
     if (_sending) return;
     final submittedValue = _composer.value;
+    final submittedRevision = _composerRevision;
     final text = submittedValue.text.trim();
     if (text.isEmpty &&
         _images.isEmpty &&
@@ -730,6 +892,17 @@ class _SessionPageState extends State<SessionPage> {
         );
       }
       _scrollToLatest();
+    } on RemoteActionUnconfirmed catch (error) {
+      _pendingComposerSends[error.actionId] = _PendingComposerSend(
+        sessionId: targetSession,
+        text: submittedValue,
+        composerRevision: submittedRevision,
+      );
+      while (_pendingComposerSends.length > _maxPendingComposerReceipts) {
+        _pendingComposerSends.remove(_pendingComposerSends.keys.first);
+      }
+      _reconcilePendingComposerSends(targetSession);
+      if (mounted) setState(() => _transferProgress = null);
     } catch (error) {
       for (final transferId in imageTransferIds) {
         await transferClient.cancel(
@@ -2206,11 +2379,20 @@ class _SessionPageState extends State<SessionPage> {
     final runningOperation = _session.operations
         .where((operation) => operation.state == 'running')
         .lastOrNull;
-    final latestAction = _session.actionStates.values.lastOrNull;
+    final latestActionEntry = _session.actionStates.entries.lastOrNull;
+    final latestAction =
+        latestActionEntry == null ||
+            _session.isActionConfirmed(latestActionEntry.key)
+        ? null
+        : latestActionEntry.value;
+    final actionUnconfirmed =
+        latestAction == '正在恢复电脑确认…' || latestAction == '操作结果未知；没有重试，请到桌面确认';
     final action =
         _transferProgress ??
-        (runningOperation == null
-            ? (latestAction == '已接受' ? null : latestAction)
+        (actionUnconfirmed
+            ? latestAction
+            : runningOperation == null
+            ? latestAction
             : _operationProgress(runningOperation));
     return Scaffold(
       backgroundColor: Mocha.mantle,
@@ -4118,16 +4300,12 @@ class _AgentHubSheet extends StatelessWidget {
                                 initiallyExpanded:
                                     agent.id == initiallyExpandedAgentId,
                                 tilePadding: EdgeInsets.zero,
-                                title: Text(agent.title),
-                                subtitle: Text(
-                                  [
-                                    agent.status,
-                                    if (agent.activity?.isNotEmpty == true)
-                                      agent.activity!,
-                                  ].join(' · '),
-                                  maxLines: 2,
+                                title: Text(
+                                  agent.displayName,
+                                  maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
+                                subtitle: AgentSummaryDetails(agent: agent),
                                 children: [
                                   if (agent.result case final result?
                                       when result.trim().isNotEmpty)
@@ -5327,6 +5505,18 @@ class _ComposerDraft {
   final List<_ImageAttachment> images;
   final List<_PhoneAttachment> phoneFiles;
   final List<String> projectFiles;
+}
+
+class _PendingComposerSend {
+  const _PendingComposerSend({
+    required this.sessionId,
+    required this.text,
+    required this.composerRevision,
+  });
+
+  final String sessionId;
+  final TextEditingValue text;
+  final int composerRevision;
 }
 
 String _projectFileReference(String path) {

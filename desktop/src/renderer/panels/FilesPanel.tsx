@@ -16,6 +16,7 @@ import type { ThreadFileTarget } from "../thread/file-links";
 import { FileGlyph } from "./FileGlyph";
 import { dragFileReference, formatFileReference } from "./file-reference";
 import { errorMessage } from "./report-shared";
+import { computedLineHeight, scrollByDiscreteWheel } from "../wheel-scroll";
 import "./tree.css";
 
 interface ProjectFilesProps {
@@ -125,6 +126,17 @@ function ProjectTree({ api, project, activePath, onOpenFile }: ProjectFilesProps
 		const observer = new ResizeObserver(() => setVisible(element.clientHeight > 0));
 		observer.observe(element);
 		return () => observer.disconnect();
+	}, []);
+
+	useEffect(() => {
+		const root = tree.current;
+		if (!root) return;
+		const onWheel = (event: WheelEvent) => {
+			const rowHeight = root.querySelector<HTMLElement>(".project-tree-row")?.getBoundingClientRect().height;
+			scrollByDiscreteWheel(event, root, rowHeight || computedLineHeight(root));
+		};
+		root.addEventListener("wheel", onWheel, { passive: false });
+		return () => root.removeEventListener("wheel", onWheel);
 	}, []);
 
 	useEffect(() => {

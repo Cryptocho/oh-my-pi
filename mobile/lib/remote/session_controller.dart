@@ -17,6 +17,12 @@ class _ActionTransfers {
   final List<String> files;
 }
 
+class RemoteActionUnconfirmed extends StateError {
+  RemoteActionUnconfirmed(this.actionId, super.message);
+
+  final String actionId;
+}
+
 class SessionController extends ChangeNotifier {
   static const _maxConcurrentBlockTextLoads = 4;
 
@@ -55,8 +61,10 @@ class SessionController extends ChangeNotifier {
   bool controlOpenKnown = false;
   bool controlOpenPending = false;
   final List<RemoteBlock> _blocks = [];
+  final List<RemoteBlock> _projectionBlocks = [];
   List<RemoteBlock> get blocks => List.unmodifiable(_blocks);
   final Map<String, String> actionStates = {};
+  final Set<String> _confirmedActionIds = {};
   final Map<String, _ActionTransfers> _actionTransfers = {};
   final Map<String, String> _actionTargets = {};
   final Map<String, Completer<JsonMap>> _actionAcks = {};
@@ -93,6 +101,8 @@ class SessionController extends ChangeNotifier {
   bool get loaded => snapshot != null;
   bool get canControl => rights?.canControl ?? false;
   bool get isOwner => rights?.mode == RightsMode.owner;
+  bool isActionConfirmed(String id) => _confirmedActionIds.contains(id);
+  bool isActionPending(String id) => _actionTargets.containsKey(id);
   RemoteTransientEvent? get latestIrcTransient => _latestIrcTransient;
   List<RemoteAgent> get activeAgents => agents
       .where((agent) => agent.status == 'running')
@@ -113,6 +123,15 @@ class SessionController extends ChangeNotifier {
     app.addListener(_onAppStateChanged);
     _connectionSubscription = app.connectionEvents.listen(_onConnectionChanged);
     await _bindClient(app.client);
+  }
+
+  Future<void> resumeSubscription() {
+    final client = app.client;
+    return _bindClient(
+      client,
+      keepFrameSubscription:
+          identical(_boundClient, client) && _subscription != null,
+    );
   }
 
   void _onAppStateChanged() {
@@ -193,12 +212,14 @@ class SessionController extends ChangeNotifier {
     controlOpenKnown = false;
     controlOpenPending = false;
     _blocks.clear();
+    _projectionBlocks.clear();
     _blockTextLoads.clear();
     _transientExpiryTimer?.cancel();
     _transientExpiryTimer = null;
     _actionTargets.clear();
     _clearRecoveryState();
     actionStates.clear();
+    _confirmedActionIds.clear();
     _failActionAcks('会话已切换，操作未确认。');
     _historyRequestId = null;
     _historyRequestCursor = null;
@@ -224,7 +245,10 @@ class SessionController extends ChangeNotifier {
     unawaited(_bindClient(client));
   }
 
-  Future<void> _bindClient(RemoteClient? client) async {
+  Future<void> _bindClient(
+    RemoteClient? client, {
+    bool keepFrameSubscription = false,
+  }) async {
     final bindGeneration = ++_bindGeneration;
     if (!identical(_boundClient, client)) {
       if (_boundClient != null) _recoveryNeeded.addAll(_actionTargets.keys);
@@ -235,13 +259,13 @@ class SessionController extends ChangeNotifier {
       _clearRecoveryQuery();
       _recoveringActionIds.clear();
     }
-    await _subscription?.cancel();
+    if (!keepFrameSubscription) await _subscription?.cancel();
     if (_disposed ||
         bindGeneration != _bindGeneration ||
         !identical(_boundClient, client)) {
       return;
     }
-    _subscription = null;
+    if (!keepFrameSubscription) _subscription = null;
     if (client == null || !client.isOpen) {
       _recoveryNeeded.addAll(_actionTargets.keys);
       controlOpenKnown = false;
@@ -263,27 +287,29 @@ class SessionController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    _subscription = client.frames.listen(
-      (frame) => _onFrame(frame, source: client),
-      onDone: () {
-        if (!identical(client, app.client) ||
-            !identical(client, _boundClient)) {
-          return;
-        }
-        controlOpenKnown = false;
-        stale = true;
-        notifyListeners();
-      },
-      onError: (_) {
-        if (!identical(client, app.client) ||
-            !identical(client, _boundClient)) {
-          return;
-        }
-        controlOpenKnown = false;
-        stale = true;
-        notifyListeners();
-      },
-    );
+    if (!keepFrameSubscription) {
+      _subscription = client.frames.listen(
+        (frame) => _onFrame(frame, source: client),
+        onDone: () {
+          if (!identical(client, app.client) ||
+              !identical(client, _boundClient)) {
+            return;
+          }
+          controlOpenKnown = false;
+          stale = true;
+          notifyListeners();
+        },
+        onError: (_) {
+          if (!identical(client, app.client) ||
+              !identical(client, _boundClient)) {
+            return;
+          }
+          controlOpenKnown = false;
+          stale = true;
+          notifyListeners();
+        },
+      );
+    }
     try {
       final pendingRecoveryIds = _actionTargets.keys
           .where(
@@ -534,6 +560,7 @@ class SessionController extends ChangeNotifier {
     _actionTargets.clear();
     _clearRecoveryState();
     actionStates.clear();
+    _confirmedActionIds.clear();
     _failActionAcks('实例已离线，操作结果未知；没有重试。');
     _historyRequestId = null;
     _historyRequestCursor = null;
@@ -578,6 +605,11 @@ class SessionController extends ChangeNotifier {
       return false;
     }
     final message = payload['message'] as String?;
+    if (accepted) {
+      _confirmedActionIds.add(id);
+    } else {
+      _confirmedActionIds.remove(id);
+    }
     actionStates[id] = accepted
         ? (recovered
               ? (message == null || message == '已接受'
@@ -618,12 +650,56 @@ class SessionController extends ChangeNotifier {
       return false;
     }
     actionStates[id] = message;
+    _confirmedActionIds.remove(id);
     final ack = _actionAcks.remove(id);
     if (ack != null && !ack.isCompleted) {
       ack.complete({'accepted': false, 'message': message, 'code': ?code});
     }
     if (transfers != null) unawaited(_cancelTransfers(transfers));
     return true;
+  }
+
+  int? _snapshotOverlapStart(
+    List<RemoteBlock> previous,
+    List<RemoteBlock> incoming,
+  ) {
+    final incomingIndices = <String, int>{
+      for (var index = 0; index < incoming.length; index++)
+        incoming[index].blockId: index,
+    };
+    final shared = <(int, int)>[];
+    for (var index = 0; index < previous.length; index++) {
+      final incomingIndex = incomingIndices[previous[index].blockId];
+      if (incomingIndex != null) shared.add((index, incomingIndex));
+    }
+    if (shared.isEmpty) return null;
+    final first = shared.first;
+    var previousIncomingIndex = -1;
+    for (final pair in shared) {
+      if (pair.$2 <= previousIncomingIndex) return null;
+      previousIncomingIndex = pair.$2;
+    }
+    return first.$1;
+  }
+
+  bool _isRollingProjectionEviction(
+    List<RemoteBlock> projected,
+    Set<String> removed,
+    List<RemoteBlock> updates,
+  ) {
+    if (projected.isEmpty ||
+        removed.isEmpty ||
+        removed.length >= projected.length) {
+      return false;
+    }
+    var prefixLength = 0;
+    while (prefixLength < projected.length &&
+        removed.contains(projected[prefixLength].blockId)) {
+      prefixLength++;
+    }
+    if (prefixLength != removed.length) return false;
+    final projectedIds = projected.map((block) => block.blockId).toSet();
+    return updates.any((block) => !projectedIds.contains(block.blockId));
   }
 
   void _applySnapshot(RemoteSnapshot next) {
@@ -676,9 +752,15 @@ class SessionController extends ChangeNotifier {
     optionsRefreshing = false;
     controlRequests = next.controlRequests;
     final nextIds = next.blocks.map((block) => block.blockId).toSet();
-    final sharedIndex = keepHistory
-        ? previousBlocks.indexWhere((block) => nextIds.contains(block.blockId))
-        : -1;
+    final overlapIndex = keepHistory
+        ? _snapshotOverlapStart(_projectionBlocks, next.blocks)
+        : null;
+    final sharedBlockId = overlapIndex == null
+        ? null
+        : _projectionBlocks[overlapIndex].blockId;
+    final sharedIndex = sharedBlockId == null
+        ? -1
+        : previousBlocks.indexWhere((block) => block.blockId == sharedBlockId);
     final retainedOlder = sharedIndex < 0
         ? const <RemoteBlock>[]
         : previousBlocks
@@ -699,6 +781,9 @@ class SessionController extends ChangeNotifier {
       ..clear()
       ..addAll(retainedOlder)
       ..addAll(nextBlocks);
+    _projectionBlocks
+      ..clear()
+      ..addAll(next.blocks);
     if (hasRetainedHistory) {
       final retainedIds = retainedOlder.map((block) => block.blockId).toSet();
       final retainedPoints = previousRewindPoints.where(
@@ -745,6 +830,12 @@ class SessionController extends ChangeNotifier {
       return;
     }
     seq = nextSeq;
+    final previousProjectionIds = _projectionBlocks
+        .map((block) => block.blockId)
+        .toSet();
+    final hadRetainedHistory = _blocks.any(
+      (block) => !previousProjectionIds.contains(block.blockId),
+    );
     if (payload['fastModeActive'] is bool) {
       fastModeActive.value = payload['fastModeActive']! as bool;
     }
@@ -755,26 +846,53 @@ class SessionController extends ChangeNotifier {
       imagineModeEnabled = payload['imagineModeEnabled']! as bool;
     }
     final remove = payload['remove'];
-    if (remove is List) {
-      final removed = remove.whereType<String>().toSet();
+    final removed = remove is List
+        ? remove.whereType<String>().toSet()
+        : const <String>{};
+    final incoming = payload['blocks'];
+    final incomingBlocks = incoming is List
+        ? incoming
+              .whereType<Map>()
+              .map((item) => RemoteBlock.fromJson(asJsonMap(item)))
+              .toList(growable: false)
+        : const <RemoteBlock>[];
+    final rollingEviction = _isRollingProjectionEviction(
+      _projectionBlocks,
+      removed,
+      incomingBlocks,
+    );
+    if (removed.isNotEmpty && !rollingEviction) {
       _blocks.removeWhere((block) => removed.contains(block.blockId));
     }
-    final incoming = payload['blocks'];
-    if (incoming is List) {
-      for (final item in incoming.whereType<Map>()) {
-        final block = RemoteBlock.fromJson(asJsonMap(item));
-        final index = _blocks.indexWhere(
-          (value) => value.blockId == block.blockId,
-        );
-        if (index == -1) {
-          _blocks.add(block);
-          _hydrateBlockText(block);
-        } else {
-          final merged = _mergeIncomingBlockText(_blocks[index], block);
-          _blocks[index] = merged;
-          _hydrateBlockText(merged);
-        }
+    for (final block in incomingBlocks) {
+      final index = _blocks.indexWhere(
+        (value) => value.blockId == block.blockId,
+      );
+      if (index == -1) {
+        _blocks.add(block);
+        _hydrateBlockText(block);
+      } else {
+        final merged = _mergeIncomingBlockText(_blocks[index], block);
+        _blocks[index] = merged;
+        _hydrateBlockText(merged);
       }
+    }
+    final projected = <String, RemoteBlock>{
+      for (final block in _projectionBlocks) block.blockId: block,
+    };
+    for (final blockId in removed) {
+      projected.remove(blockId);
+    }
+    for (final block in incomingBlocks) {
+      projected[block.blockId] = block;
+    }
+    _projectionBlocks
+      ..clear()
+      ..addAll(projected.values);
+    final nextBefore = payload['before'];
+    if (nextBefore is String && before == null && !hadRetainedHistory) {
+      before = nextBefore;
+      hasOlder = true;
     }
     if (payload['status'] is Map) {
       status = InstanceStatus.fromJson(asJsonMap(payload['status']));
@@ -824,7 +942,7 @@ class SessionController extends ChangeNotifier {
     final removedIds = payload['remove'] is List
         ? (payload['remove'] as List).whereType<String>().toSet()
         : const <String>{};
-    if (removedIds.isNotEmpty) {
+    if (removedIds.isNotEmpty && !rollingEviction) {
       rewindPoints = rewindPoints
           .where((point) => !removedIds.contains(point.blockId))
           .toList(growable: false);
@@ -1340,8 +1458,10 @@ class SessionController extends ChangeNotifier {
       if (ack != null) {
         final result = await ack.future.timeout(
           const Duration(seconds: 20),
-          onTimeout: () =>
-              throw StateError('电脑未确认此$acknowledgementLabel；草稿已保留，没有重试。'),
+          onTimeout: () => throw RemoteActionUnconfirmed(
+            id,
+            '电脑未确认此$acknowledgementLabel；草稿已保留，没有重试。',
+          ),
         );
         if (result['accepted'] != true) {
           final unsupportedGoalAction =
@@ -1357,6 +1477,7 @@ class SessionController extends ChangeNotifier {
       }
     } catch (_) {
       _actionAcks.remove(id);
+      var outcomeUnknown = false;
       if (!submitted && _actionTargets[id] == targetSession) {
         _actionTargets.remove(id);
         final transfers = _actionTransfers.remove(id);
@@ -1371,11 +1492,19 @@ class SessionController extends ChangeNotifier {
         if (disconnected) {
           _recoveryNeeded.add(id);
           actionStates[id] = '正在恢复电脑确认…';
+          outcomeUnknown = true;
         } else {
           actionStates[id] = '操作结果未知；没有重试，请到桌面确认';
+          outcomeUnknown = true;
         }
       }
       notifyListeners();
+      if (outcomeUnknown) {
+        throw RemoteActionUnconfirmed(
+          id,
+          '电脑未确认此$acknowledgementLabel；草稿已保留，没有重试。',
+        );
+      }
       rethrow;
     }
     return id;

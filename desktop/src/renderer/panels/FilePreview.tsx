@@ -9,6 +9,7 @@ import type { MarkdownScrollAnchor } from "../thread/MarkdownBody";
 import { MarkdownDocument } from "../thread/markdown-client";
 import {
 	addressedSelection,
+	clampPageOffset,
 	formatBytes,
 	highlightedLines,
 	type SourcePage,
@@ -18,6 +19,7 @@ import {
 } from "./file-source";
 import { dragFileReference, formatFileReference } from "./file-reference";
 import { errorMessage } from "./report-shared";
+import { computedLineHeight, scrollByDiscreteWheel } from "../wheel-scroll";
 import "./file-preview.css";
 
 export type ReferenceFile = (file: ProjectFileTarget & { selectedText?: string }) => void;
@@ -137,6 +139,14 @@ const SourceCode = memo(function SourceCode({
 			doc.dispose();
 		};
 	}, [language, page]);
+
+	useEffect(() => {
+		const root = viewport.current;
+		if (!root) return;
+		const onWheel = (event: WheelEvent) => scrollByDiscreteWheel(event, root, computedLineHeight(root));
+		root.addEventListener("wheel", onWheel, { passive: false });
+		return () => root.removeEventListener("wheel", onWheel);
+	}, []);
 
 	useLayoutEffect(() => {
 		const root = viewport.current;
@@ -261,6 +271,7 @@ function PreviewRequest({
 	onViewState,
 }: PreviewProps) {
 	const body = useRef<HTMLElement>(null);
+	const markdownViewport = useRef<HTMLDivElement>(null);
 	const viewValues = useRef<PreviewViewState>({
 		scrollTop: viewState?.scrollTop,
 		pageIndex: viewState?.pageIndex ?? 0,
@@ -358,10 +369,17 @@ function PreviewRequest({
 				? loaded.file.endLine
 				: undefined;
 
+	useEffect(() => {
+		const root = markdownViewport.current;
+		if (!root) return;
+		const onWheel = (event: WheelEvent) => scrollByDiscreteWheel(event, root, computedLineHeight(root));
+		root.addEventListener("wheel", onWheel, { passive: false });
+		return () => root.removeEventListener("wheel", onWheel);
+	}, [markdown]);
+
 	useLayoutEffect(() => {
 		if (!loaded) return;
-		const lastPageIndex = Math.max(0, pages.length - 1 - initial);
-		const nextPageIndex = Math.max(0, Math.min(pageIndex, lastPageIndex));
+		const nextPageIndex = clampPageOffset(pageIndex, initial, pages.length);
 		if (nextPageIndex === pageIndex) return;
 		saveViewState({ pageIndex: nextPageIndex, scrollTop: undefined });
 		setPageIndex(nextPageIndex);
@@ -411,17 +429,15 @@ function PreviewRequest({
 		}
 	}, [loaded, selectionNow]);
 
-	const copyLocationShortcut = useCallback((event: LocationShortcutEvent) => {
-		if (
-			!loaded ||
-			event.key.toLowerCase() !== "c" ||
-			!event.shiftKey ||
-			(!event.ctrlKey && !event.metaKey)
-		)
-			return;
-		event.preventDefault();
-		void copyLocation();
-	}, [copyLocation, loaded]);
+	const copyLocationShortcut = useCallback(
+		(event: LocationShortcutEvent) => {
+			if (!loaded || event.key.toLowerCase() !== "c" || !event.shiftKey || (!event.ctrlKey && !event.metaKey))
+				return;
+			event.preventDefault();
+			void copyLocation();
+		},
+		[copyLocation, loaded],
+	);
 
 	useEffect(() => {
 		function shortcut(event: globalThis.KeyboardEvent) {
@@ -542,6 +558,7 @@ function PreviewRequest({
 				<div className="file-placeholder">空文件</div>
 			) : markdown ? (
 				<div
+					ref={markdownViewport}
 					className="file-markdown"
 					onScroll={event => {
 						saveViewState({ scrollTop: event.currentTarget.scrollTop });

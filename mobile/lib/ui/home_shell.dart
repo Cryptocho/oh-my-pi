@@ -77,15 +77,38 @@ class _HomeShellState extends State<HomeShell> {
           .showSnackBar(const SnackBar(content: Text('此实例当前不可用，可能已离线或已退出')));
       return;
     }
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => SessionPage(
-          app: widget.app,
-          instance: matches.first,
-          initialSessionId: event.sessionId,
+    await _openSession(matches.first, event.sessionId);
+  }
+
+  Future<void> _openSession(RemoteInstance instance, String sessionId) async {
+    if (!mounted || sessionId.isEmpty) return;
+    final existingRoute = SessionPage.openRouteForInstance(
+      widget.app,
+      instance.instanceId,
+    );
+    if (existingRoute != null) {
+      Navigator.of(context)
+          .popUntil((route) => identical(route, existingRoute));
+      return;
+    }
+    final route = MaterialPageRoute<void>(
+      builder: (_) => SessionPage(
+        app: widget.app,
+        instance: instance,
+        initialSessionId: sessionId,
+      ),
+    );
+    SessionPage.registerOpenRoute(widget.app, instance.instanceId, route);
+    unawaited(
+      route.completed.then<void>(
+        (_) => SessionPage.unregisterOpenRoute(
+          widget.app,
+          instance.instanceId,
+          route,
         ),
       ),
     );
+    unawaited(Navigator.of(context).push<void>(route).then<void>((_) {}));
   }
 
   Future<void> _openLaunchResult(RemoteNotification event) async {
@@ -106,14 +129,9 @@ class _HomeShellState extends State<HomeShell> {
               .where((item) => item.instanceId == instanceId)
               .firstOrNull;
     if (current != null && current.state == 'started' && instance != null) {
-      await Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (_) => SessionPage(
-            app: widget.app,
-            instance: instance,
-            initialSessionId: current.sessionId ?? instance.status.sessionId,
-          ),
-        ),
+      await _openSession(
+        instance,
+        current.sessionId ?? instance.status.sessionId,
       );
       return;
     }

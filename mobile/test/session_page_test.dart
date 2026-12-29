@@ -101,6 +101,7 @@ class ChatClient extends Fake implements RemoteClient {
   bool failRewindOperation = false;
   bool rejectControlOpen = false;
   bool rejectNextMessage = false;
+  bool deferMessageAcknowledgement = false;
   bool failNextHistoryRequest = false;
   int? failFileBeginAt;
   int? failFileChunkAt;
@@ -236,12 +237,14 @@ class ChatClient extends Fake implements RemoteClient {
     if (action['kind'] == 'send' || action['kind'] == 'steer') {
       final rejected = rejectNextMessage;
       rejectNextMessage = false;
-      deliver({
-        'type': 'ack',
-        'id': id,
-        'accepted': !rejected,
-        if (rejected) 'message': '桌面拒绝了此消息',
-      });
+      if (!deferMessageAcknowledgement) {
+        deliver({
+          'type': 'ack',
+          'id': id,
+          'accepted': !rejected,
+          if (rejected) 'message': '桌面拒绝了此消息',
+        });
+      }
     }
     return id!;
   }
@@ -488,6 +491,29 @@ class MemoryFilePicker extends FilePickerPlatform {
   }
 }
 
+class DeferredFilePicker extends FilePickerPlatform {
+  final pending = <Completer<List<PlatformFile>>>[];
+
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) {
+    final result = Completer<List<PlatformFile>>();
+    pending.add(result);
+    return result.future;
+  }
+}
+
 Future<ChatClient> openChat(
   WidgetTester tester,
   List<JsonMap> blocks, {
@@ -589,7 +615,26 @@ JsonMap agent(
   String title = 'experimenter',
   String status = 'running',
   String? result,
-}) => {'id': id, 'title': title, 'status': status, 'result': ?result};
+  String? name,
+  String? role,
+  String? model,
+  String? effort,
+  String? tool,
+  String? intent,
+  String? activity,
+}) => {
+  'id': id,
+  'title': title,
+  'status': status,
+  'result': ?result,
+  'name': ?name,
+  'role': ?role,
+  'model': ?model,
+  'effort': ?effort,
+  'tool': ?tool,
+  'intent': ?intent,
+  'activity': ?activity,
+};
 
 void main() {
   setUpAll(() async {
@@ -959,12 +1004,18 @@ void main() {
         lessThan(2),
       );
 
+      final subscriptionsBeforeRecreation = client.subscribeCount;
       Navigator.of(tester.element(find.byType(SessionPage)))
           .pushReplacementNamed('/session');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 600));
+      await tester.runAsync(() async {
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+      });
       await tester.pump();
       expect(find.byType(SessionPage), findsOneWidget);
+      expect(client.subscribeCount, greaterThan(subscriptionsBeforeRecreation));
       expect(find.textContaining('row-23 '), findsNothing);
       client.deliver({
         'type': 'snapshot',
@@ -1710,6 +1761,54 @@ void main() {
     },
   );
 
+  testWidgets(
+    'concurrent attachment selection is serialized without losing the draft',
+    (tester) async {
+      final previousPicker = FilePickerPlatform.instance;
+      final picker = DeferredFilePicker();
+      FilePickerPlatform.instance = picker;
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final client = await openChat(tester, [], disableAnimations: true);
+      final composer = find.byKey(const ValueKey('session-composer'));
+
+      await tester.enterText(composer, '保留中的消息草稿');
+      await tester.tap(find.byTooltip('添加附件'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择手机文件'));
+      await tester.pump();
+      expect(picker.pending, hasLength(1));
+
+      await tester.tap(find.byTooltip('添加附件'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择手机文件'));
+      await tester.pump();
+      expect(picker.pending, hasLength(1));
+      expect(find.text('附件选择正在进行，请稍后再试。'), findsOneWidget);
+
+      picker.pending.single.complete(
+        List.generate(
+          32,
+          (index) => MemoryPlatformFile('file-$index.txt', [index]),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.widget<TextField>(composer).controller!.text, '保留中的消息草稿');
+      expect(
+        find.byKey(const ValueKey('composer-phone-file-0-file-0.txt')),
+        findsOneWidget,
+      );
+      ScaffoldMessenger.of(tester.element(find.byType(SessionPage)))
+          .hideCurrentSnackBar();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(client.fileBegins, hasLength(32));
+      expect((client.actions.single['files']! as List), hasLength(32));
+      expect(client.actions.single['text'], '保留中的消息草稿');
+    },
+  );
+
   for (final failurePoint in ['file_begin', 'file_chunk']) {
     testWidgets(
       'partial $failurePoint failure cancels every staged phone file',
@@ -2010,6 +2109,80 @@ void main() {
         findsOneWidget,
       );
       expect(tester.testTextInput.isVisible, isTrue);
+    },
+  );
+
+  testWidgets(
+    'late receipts clear only the exact unchanged submitted composer draft',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        disableAnimations: true,
+        onAppCreated: (app) =>
+            app.chatClient.deferMessageAcknowledgement = true,
+      );
+      await tester.pumpAndSettle();
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '已经提交的消息');
+      await tester.pump();
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.descendant(
+                of: find.byTooltip('发送'),
+                matching: find.byType(FilledButton),
+              ),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      await tester.tap(find.byTooltip('发送'));
+      for (var frame = 0; frame < 5 && client.actionId == null; frame++) {
+        await tester.pump();
+      }
+      expect(client.actions, hasLength(1));
+      final actionId = client.actionId!;
+
+      await tester.pump(const Duration(seconds: 21));
+      await tester.pump();
+      expect(tester.widget<TextField>(composer).controller!.text, '已经提交的消息');
+      expect(find.text('操作结果未知；没有重试，请到桌面确认'), findsOneWidget);
+      expect(find.textContaining('电脑未确认此消息发送'), findsNothing);
+
+      await tester.enterText(composer, '用户后来编辑的新草稿');
+      await tester.pump();
+      client.deliver({
+        'type': 'ack',
+        'id': actionId,
+        'accepted': true,
+        'message': '已接受',
+      });
+      await tester.pump();
+
+      expect(tester.widget<TextField>(composer).controller!.text, '用户后来编辑的新草稿');
+      expect(find.text('操作结果未知；没有重试，请到桌面确认'), findsNothing);
+      expect(client.actions, hasLength(1));
+
+      await tester.tap(find.byTooltip('发送'));
+      for (var frame = 0; frame < 5 && client.actions.length < 2; frame++) {
+        await tester.pump();
+      }
+      expect(client.actions, hasLength(2));
+      final nextActionId = client.actionId!;
+      await tester.pump(const Duration(seconds: 21));
+      await tester.pump();
+      expect(tester.widget<TextField>(composer).controller!.text, '用户后来编辑的新草稿');
+      client.deliver({
+        'type': 'ack',
+        'id': nextActionId,
+        'accepted': true,
+        'message': '已接受',
+      });
+      await tester.pump();
+      expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
+      expect(find.text('操作结果未知；没有重试，请到桌面确认'), findsNothing);
+      expect(client.actions, hasLength(2));
     },
   );
 
@@ -2959,7 +3132,7 @@ const answer = 42;
     await tester.tap(find.byTooltip('Agent Hub、TODO 与 Goal'));
     await tester.pumpAndSettle();
     expect(find.text('Agent Hub'), findsOneWidget);
-    await tester.tap(find.text('experimenter'));
+    await tester.tap(find.text('long-result'));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('普通结果段落'), findsOneWidget);
@@ -2995,12 +3168,12 @@ const answer = 42;
 
       await tester.tap(find.byTooltip('Agent Hub、TODO 与 Goal'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('empty'));
+      await tester.tap(find.text('empty-result'));
       await tester.pumpAndSettle();
       expect(find.text('失败结果可见'), findsNothing);
       expect(tester.takeException(), isNull);
 
-      await tester.tap(find.text('failed'));
+      await tester.tap(find.text('failed-result'));
       await tester.pumpAndSettle();
       expect(find.text('失败结果可见'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -3020,7 +3193,7 @@ const answer = 42;
 
     await tester.tap(find.text('1 个子 Agent 正在运行'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('running-agent'));
+    await tester.tap(find.text('active-result'));
     await tester.pumpAndSettle();
 
     expect(find.text('Agent Hub'), findsOneWidget);
@@ -3028,6 +3201,57 @@ const answer = 42;
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'Agent Hub shows unique names, model effort and current tool intent',
+    (tester) async {
+      await openChat(
+        tester,
+        const [],
+        size: const Size(320, 800),
+        agents: [
+          agent(
+            'task-name-1',
+            title: 'task',
+            name: 'task-name-1',
+            role: 'task',
+            model: 'sonnet',
+            effort: 'high',
+            tool: 'read',
+            intent: '读取中文配置并核对设置',
+          ),
+          agent(
+            'task-name-2',
+            title: 'task',
+            name: 'task-name-2',
+            role: 'task',
+            model: 'sonnet',
+            effort: 'low',
+            tool: 'grep',
+            intent: '搜索窄屏布局',
+          ),
+          agent(
+            'task-name-3',
+            title: 'task',
+            status: 'idle',
+            tool: 'task',
+            intent: '旧工具工作不应继续显示',
+          ),
+        ],
+      );
+
+      await tester.tap(find.byTooltip('Agent Hub、TODO 与 Goal'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('task-name-1'), findsOneWidget);
+      expect(find.text('task-name-2'), findsOneWidget);
+      expect(find.text('task-name-3'), findsOneWidget);
+      expect(find.textContaining('类型：task'), findsNWidgets(3));
+      expect(find.textContaining('sonnet · high'), findsOneWidget);
+      expect(find.textContaining('read · 读取中文配置并核对设置'), findsOneWidget);
+      expect(find.textContaining('旧工具工作不应继续显示'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
   testWidgets('tool activity distinguishes completion, timeout, and running', (
     tester,
   ) async {
@@ -3251,14 +3475,14 @@ const answer = 42;
     expect(find.text('39 $label').hitTestable(), findsOneWidget);
     await tester.tap(agents);
     await tester.pumpAndSettle();
-    expect(find.text('子任务 0').hitTestable(), findsOneWidget);
+    expect(find.text('0').hitTestable(), findsOneWidget);
     expect(find.text('最新消息').hitTestable(), findsOneWidget);
     final composer = find.byKey(const ValueKey('session-composer'));
     await tester.enterText(composer, '输入草稿\n第二行\n第三行');
     tester.view.viewInsets = const FakeViewPadding(bottom: 280);
     await tester.pumpAndSettle();
     expect(find.text('0 $label'), findsOneWidget);
-    expect(find.text('子任务 0'), findsNothing);
+    expect(find.text('0'), findsNothing);
     expect(find.text('最新消息').hitTestable(), findsOneWidget);
     await tester.enterText(composer, '保留草稿');
     await tester.tap(title);
@@ -3267,7 +3491,7 @@ const answer = 42;
     await tester.tap(agents);
     await tester.pumpAndSettle();
     expect(find.text(label), findsNothing);
-    expect(find.text('子任务 0').hitTestable(), findsOneWidget);
+    expect(find.text('0').hitTestable(), findsOneWidget);
     expect(find.text('保留草稿'), findsOneWidget);
     expect(tester.getBottomLeft(composer).dy, lessThanOrEqualTo(360));
     expect(tester.takeException(), isNull);

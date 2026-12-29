@@ -98,10 +98,19 @@ export interface RemoteAsk {
 
 export interface RemoteAgent {
 	id: string;
+	/** Legacy role-like label; keep for older mobile peers. */
 	title: string;
 	status: "running" | "idle" | "parked" | "aborted";
 	activity?: string;
 	result?: string;
+	/** Unique child name; the role-like label remains in `title`. */
+	name?: string;
+	role?: string;
+	model?: string;
+	effort?: string;
+	/** Live tool name and its `i` intent only; never tool arguments. */
+	tool?: string;
+	intent?: string;
 }
 
 export interface RemoteTodo {
@@ -470,6 +479,7 @@ export type RemoteSessionResponse =
 			type: "delta";
 			sessionId: string;
 			seq: number;
+			before?: string;
 			blocks?: RemoteBlock[];
 			remove?: string[];
 			status?: RemoteInstanceStatus;
@@ -558,6 +568,7 @@ export interface RemoteDesktopHost {
 		action: RemoteSessionAction,
 		actor: RemoteActor,
 		authorization?: RemoteActionAuthorization,
+		onAccepted?: () => void,
 	): Promise<void>;
 	listQuotaResetOptions?(actor: RemoteActor): Promise<RemoteQuotaResetOption[]>;
 	redeemQuotaReset?(actor: RemoteActor, selectionId: string): Promise<{ ok: boolean; code: string }>;

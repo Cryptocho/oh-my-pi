@@ -525,7 +525,12 @@ export function projectRemoteMessages(options: {
 	taskResultMode?: "receipt";
 	/** Only emit blocks whose source message ID is selected; other messages still supply tool pairing. */
 	renderMessageIds?: ReadonlySet<string>;
-	onBlockProjected?: (block: RemoteBlock, source: AgentMessage, cacheable: boolean) => void;
+	onBlockProjected?: (
+		block: RemoteBlock,
+		source: AgentMessage,
+		cacheable: boolean,
+		attachmentSource?: AgentMessage,
+	) => void;
 	targetBlockId?: string;
 	before?: number;
 	beforeBlockId?: string;
@@ -552,6 +557,7 @@ export function projectRemoteMessages(options: {
 	const consumedToolResults = assistantToolResultIds(uncachedSafe);
 	const fullBlocks: RemoteBlock[] = [];
 	const blockSources = new WeakMap<RemoteBlock, AgentMessage>();
+	const attachmentSources = new WeakMap<RemoteBlock, AgentMessage>();
 	const cacheableBlocks = new WeakSet<RemoteBlock>();
 	const fullRewindPoints: RemoteRewindPoint[] = [];
 	const attachments = new Map<string, { mime: string; data: string }>();
@@ -587,11 +593,13 @@ export function projectRemoteMessages(options: {
 					preview: string;
 				}> = [];
 				let sourceImages: Array<{ mimeType: string; data: string }> = [];
+				let attachmentSource: AgentMessage | undefined;
 
 				if (segment.kind === "text" || segment.kind === "image") {
 					const projectedSegment = assistantSegmentMessage(message, segment.content);
 					text = segment.kind === "text" ? displayText(projectedSegment, new Map(), options.obfuscator) : "";
 					sourceImages = messageImages(projectedSegment);
+					if (sourceImages.length > 0) attachmentSource = original;
 					if (original) {
 						sourceMessages.push({
 							original,
@@ -614,6 +622,7 @@ export function projectRemoteMessages(options: {
 					if (resultMessage) {
 						const projectedResult = safeByOriginal.get(resultMessage) ?? resultMessage;
 						sourceImages = messageImages(projectedResult);
+						attachmentSource = resultMessage;
 						if (original) {
 							sourceMessages.push({
 								original,
@@ -680,6 +689,7 @@ export function projectRemoteMessages(options: {
 					...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
 				};
 				fullBlocks.push(block);
+				if (attachmentSource && blockAttachments.length > 0) attachmentSources.set(block, attachmentSource);
 				if (original) {
 					blockSources.set(block, original);
 					if (
@@ -782,6 +792,7 @@ export function projectRemoteMessages(options: {
 		};
 		fullBlocks.push(block);
 		if (original) {
+			if (blockAttachments.length > 0) attachmentSources.set(block, original);
 			blockSources.set(block, original);
 			if (message.role === "user" && blockAttachments.length === 0) cacheableBlocks.add(block);
 		}
@@ -804,7 +815,7 @@ export function projectRemoteMessages(options: {
 		: fullBlocks.slice(start, end);
 	for (const block of blocks) {
 		const source = blockSources.get(block);
-		if (source) options.onBlockProjected?.(block, source, cacheableBlocks.has(block));
+		if (source) options.onBlockProjected?.(block, source, cacheableBlocks.has(block), attachmentSources.get(block));
 	}
 	const visibleAttachmentIds = new Set(
 		blocks.flatMap(block => block.attachments?.map(attachment => attachment.attachmentId) ?? []),

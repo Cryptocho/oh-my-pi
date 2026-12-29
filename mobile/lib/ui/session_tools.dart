@@ -82,7 +82,7 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
           height: maxHeight,
           child: Column(
             children: [
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               Container(
                 width: 34,
                 height: 4,
@@ -92,7 +92,7 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 17, 16, 12),
+                padding: const EdgeInsets.fromLTRB(20, 2, 16, 4),
                 child: Row(
                   children: [
                     if (_showGoalMenu)
@@ -134,6 +134,10 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
                   textInputAction: TextInputAction.search,
                   decoration: InputDecoration(
                     hintText: '搜索命令或操作',
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 10,
+                    ),
                     prefixIcon: const Icon(Icons.search_rounded),
                     suffixIcon: _query.isEmpty
                         ? null
@@ -148,7 +152,7 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
                   ),
                 ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 4),
               Expanded(
                 child: visible.isEmpty
                     ? Center(
@@ -157,17 +161,22 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
                           style: const TextStyle(color: Mocha.muted),
                         ),
                       )
-                    : ListView.separated(
+                    : ListView.builder(
                         keyboardDismissBehavior:
                             ScrollViewKeyboardDismissBehavior.onDrag,
-                        padding: const EdgeInsets.fromLTRB(8, 2, 8, 16),
+                        padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
                         itemCount: visible.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 2),
                         itemBuilder: (context, index) {
                           final item = visible[index];
                           return ListTile(
                             key: ValueKey('session-command-${item.action}'),
                             enabled: item.enabled,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                            ),
+                            minTileHeight: kMinInteractiveDimension,
+                            minVerticalPadding: 5,
+                            horizontalTitleGap: 12,
                             minLeadingWidth: 26,
                             leading: Icon(
                               item.icon,

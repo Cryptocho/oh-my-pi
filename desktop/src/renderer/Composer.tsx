@@ -20,7 +20,7 @@ import { Questions } from "./Questions";
 import { AttachmentTray, FileSuggestions, type ComposerOpenFile } from "./ComposerAttachments";
 import { draftImagesToContent, fileReferenceToken, formatDraftMessage } from "./session";
 import type { DraftSnapshot, DraftStore, SessionCommandAPI, SessionConnection, SessionSnapshot } from "./session";
-import { type AtMentionRange, fileReferencePrefix, findAtMention } from "./composer-input";
+import { type AtMentionRange, fileReferencePrefix, findAtMention, moveInputHistory } from "./composer-input";
 import type { CommandDeckProps, DesktopCommand } from "./commands/catalog";
 import {
 	commandArguments,
@@ -788,16 +788,16 @@ export function Composer({
 			((up && input.selectionStart === 0) ||
 				(history.current && (up || down) && (input.selectionStart === 0 || input.selectionEnd === draft.length)))
 		) {
-			if (!history.current) {
-				const items = inputHistory(connection);
-				history.current = { items: [...items, draft], index: items.length };
-			}
-			const cursor = history.current;
-			cursor.index = Math.max(0, Math.min(cursor.items.length - 1, cursor.index + (up ? -1 : 1)));
-			const text = cursor.items[cursor.index]!;
+			const next = moveInputHistory(
+				history.current,
+				history.current ? [] : inputHistory(connection),
+				draft,
+				up ? -1 : 1,
+			);
 			event.preventDefault();
-			update(text);
-			requestAnimationFrame(() => input.setSelectionRange(up ? 0 : text.length, up ? 0 : text.length));
+			update(next.text);
+			history.current = next.cursor;
+			requestAnimationFrame(() => input.setSelectionRange(up ? 0 : next.text.length, up ? 0 : next.text.length));
 		}
 	}
 	const sendLabel = attachmentBusy

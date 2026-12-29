@@ -84,6 +84,7 @@ interface MemoryClaim {
 	attempt: number;
 	changes: MemoryChange[];
 	lastChangeId: number;
+	latestChangeId: number;
 }
 
 interface QueueRunner {
@@ -416,6 +417,9 @@ WHERE document_path = ? AND blocked = 0 AND attempts < ?
 				);
 				return undefined;
 			}
+			const latestChange = db
+				.prepare("SELECT MAX(id) AS id FROM memory_queue_changes WHERE document_path = ?")
+				.get(candidate.document_path) as { id: number | null };
 			const attempt = db
 				.prepare("SELECT attempts FROM memory_queue_documents WHERE document_path = ?")
 				.get(candidate.document_path) as { attempts: number };
@@ -425,6 +429,7 @@ WHERE document_path = ? AND blocked = 0 AND attempts < ?
 				cwd: candidate.cwd,
 				ownerToken,
 				attempt: attempt.attempts,
+				latestChangeId: latestChange.id ?? 0,
 				...takeChangeBatch(rows),
 			};
 		});
@@ -566,7 +571,7 @@ SELECT attempts,
 FROM memory_queue_documents d
 WHERE document_path = ? AND owner_token = ?
 `)
-				.get(claim.lastChangeId, claim.documentPath, claim.ownerToken) as {
+				.get(claim.latestChangeId, claim.documentPath, claim.ownerToken) as {
 				attempts: number;
 				has_new_changes: number;
 			} | null;

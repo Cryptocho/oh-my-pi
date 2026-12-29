@@ -142,7 +142,8 @@ export function applyFastModeOverride(
 	override: boolean | undefined,
 ): ServiceTier | undefined {
 	if (override === undefined) return tier;
-	if (!override) return tier === "priority" || tier === "ultrafast" ? undefined : tier;
+	if (tier === "ultrafast") return tier;
+	if (!override) return tier === "priority" ? undefined : tier;
 	return realizesServiceTierSetting("priority", model) ? "priority" : tier;
 }
 

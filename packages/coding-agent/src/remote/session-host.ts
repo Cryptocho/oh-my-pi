@@ -42,7 +42,7 @@ import type {
 } from "./protocol";
 import { projectRemoteMessages } from "./session-projection";
 
-export { remoteAgentSummary } from "./rpc-ui-projection";
+export { remoteAgentSummary, subscribeRemoteAgentProjectionChanges } from "./rpc-ui-projection";
 
 export interface RemoteSessionUi {
 	getAsk(): RemoteAsk | undefined;
@@ -68,7 +68,7 @@ export interface RemoteSessionUi {
 	onControlOpenChanged?: RemoteDesktopHost["onControlOpenChanged"];
 	subscribe?(listener: () => void): () => void;
 	createSession?(authorization?: RemoteActionAuthorization): Promise<string | undefined>;
-	resumeSession?(sessionPath: string): Promise<boolean>;
+	resumeSession?(sessionPath: string, canResume?: () => boolean): Promise<boolean>;
 	handleGoalAction?(action: RemoteGoalAction, context: RemoteGoalActionContext): Promise<void>;
 }
 
@@ -78,6 +78,7 @@ export interface RemoteGoalActionContext {
 	remoteSenderIdentityId: string;
 	remoteSenderIsOwner?: boolean;
 	onPromptQueued: (messages: readonly AgentMessage[]) => void;
+	onPromptAccepted?: () => void;
 }
 
 interface RemoteActorState {
@@ -322,13 +323,16 @@ interface RemoteBlockTextSource {
 	cold?: boolean;
 	cachedBlock?: RemoteBlock;
 	cacheable?: boolean;
+	attachmentMessage?: AgentMessage;
 }
 
 /** Adapt a real AgentSession to the controller's narrow, testable host contract. */
 export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSessionUi): RemoteDesktopHost {
 	let projectedSessionId = session.sessionManager.getSessionId();
 	let projectedBranchRevision = session.sessionManager.branchNavigationRevision ?? 0;
+	let projectionBranchRevision = projectedBranchRevision;
 	const attachments = new Map<string, { mime: string; data: string }>();
+	const attachmentSources = new Map<string, { blockId: string; source: RemoteBlockTextSource }>();
 	let cachedAttachmentBytes = 0;
 	const cacheAttachment = (id: string, image: { mime: string; data: string }): void => {
 		const size = base64ByteLength(image.data);
@@ -409,7 +413,13 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		typeof session.sessionManager.getLatestCompactionIndex === "function"
 			? session.sessionManager.getLatestCompactionIndex()
 			: entries.findLastIndex(entry => entry.type === "compaction");
-	const isSessionBusy = (): boolean => session.isStreaming || session.isRunActive || getAsk() !== undefined;
+	let resumeInProgress = false;
+	const isSessionBusy = (): boolean =>
+		session.isStreaming ||
+		session.isRunActive ||
+		session.isSessionTransitioning ||
+		session.hasAdmittedSubmission ||
+		getAsk() !== undefined;
 	const resumeCandidates = async (expectedSessionId: string) => {
 		if (session.sessionManager.getSessionId() !== expectedSessionId || isSessionBusy()) {
 			return undefined;
@@ -550,9 +560,11 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		if (sessionId !== projectedSessionId) {
 			projectedSessionId = sessionId;
 			attachments.clear();
+			attachmentSources.clear();
 			cachedAttachmentBytes = 0;
 			blockTextSources.clear();
 			clearCachedMessageProjections();
+			projectionBranchRevision = Math.max(projectionBranchRevision + 1, branchRevision);
 			projectedBranchRevision = branchRevision;
 			projectedResetStart = resetStart;
 			projectedBranchView = branch;
@@ -571,16 +583,38 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			branchViewReplaced &&
 			(projectedBranchView!.length !== branch.length ||
 				projectedBranchView!.some((entry, index) => entry !== branch[index]));
-		if (branchRevision !== projectedBranchRevision || resetStart !== projectedResetStart || branchChanged) {
+		const projectionEpochChanged = branchRevision !== projectedBranchRevision || resetStart !== projectedResetStart;
+		const branchAppendOnly =
+			branchViewReplaced &&
+			branch.length > projectedBranchView!.length &&
+			projectedBranchView!.every((entry, index) => entry === branch[index]);
+		if (projectionEpochChanged || branchChanged) {
+			if (projectionEpochChanged) {
+				projectionBranchRevision = Math.max(projectionBranchRevision + 1, branchRevision);
+			}
 			attachments.clear();
 			cachedAttachmentBytes = 0;
 			blockTextSources.clear();
 			clearCachedMessageProjections();
 			clearTransientMessages();
+			if (projectionEpochChanged || !branchAppendOnly) attachmentSources.clear();
 			projectedBranchRevision = branchRevision;
 			projectedResetStart = resetStart;
 		}
 		projectedBranchView = branch;
+	};
+	const rememberProjectionAttachments = (
+		blocks: readonly RemoteBlock[],
+		projectedAttachments: ReadonlyMap<string, { mime: string; data: string }>,
+	): void => {
+		for (const [id, image] of projectedAttachments) cacheAttachment(id, image);
+		for (const block of blocks) {
+			const source = blockTextSources.get(block.blockId);
+			if (!source || !block.attachments?.length) continue;
+			for (const attachment of block.attachments) {
+				attachmentSources.set(attachment.attachmentId, { blockId: block.blockId, source });
+			}
+		}
 	};
 	const observeStreamEvent = (event: AgentSessionEvent): void => {
 		const sessionId = session.sessionManager.getSessionId();
@@ -1143,8 +1177,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				taskResultMode: "receipt",
 				beforeBlockId: blockBefore,
 				limit,
-				onBlockProjected: (block, message, cacheable) => {
-					if (block.kind !== "user" && block.kind !== "assistant") return;
+				onBlockProjected: (block, message, cacheable, attachmentMessage) => {
+					if (block.kind !== "user" && block.kind !== "assistant" && !block.attachments?.length) return;
 					const messageId = messageIds.get(message);
 					if (!messageId) return;
 					sources.set(block.blockId, {
@@ -1153,6 +1187,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 						branchRevision,
 						cold: !liveMessages.includes(message),
 						cacheable,
+						...(attachmentMessage ? { attachmentMessage } : {}),
 					});
 				},
 			});
@@ -1176,10 +1211,11 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 
 	const recentTranscriptProjection = (limit: number) => {
 		const sessionId = session.sessionManager.getSessionId();
-		const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
+		const rawBranchRevision = session.sessionManager.branchNavigationRevision ?? 0;
 		const entries = branchView();
 		const resetStart = resetStartFor(entries);
-		syncProjectionBranch(sessionId, branchRevision, resetStart, entries);
+		syncProjectionBranch(sessionId, rawBranchRevision, resetStart, entries);
+		const branchRevision = projectionBranchRevision;
 		refreshRuntimeMessageGeneration(entries);
 		const start = Math.max(resetStart, entries.length - REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW);
 		const projection = coldHistoryPage(entries, start, entries.length, branchRevision, undefined, limit, true);
@@ -1205,7 +1241,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 							branchLength: entries.length,
 						})
 					: undefined;
-		for (const [id, image] of projection.attachments) cacheAttachment(id, image);
+		rememberProjectionAttachments(projection.blocks, projection.attachments);
 		return { ...projection, before, branchRevision };
 	};
 
@@ -1215,6 +1251,12 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			title: redact(agent.title),
 			...(agent.activity ? { activity: redact(agent.activity) } : {}),
 			result: agent.result ? redact(agent.result) : undefined,
+			...(agent.name ? { name: redact(agent.name) } : {}),
+			...(agent.role ? { role: redact(agent.role) } : {}),
+			...(agent.model ? { model: redact(agent.model) } : {}),
+			...(agent.effort ? { effort: redact(agent.effort) } : {}),
+			tool: agent.status === "running" && agent.tool ? redact(agent.tool) : undefined,
+			intent: agent.status === "running" && agent.intent ? redact(agent.intent) : undefined,
 		}));
 	};
 	const getTodos = (): RemoteTodo[] => {
@@ -1487,7 +1529,16 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	return {
 		getSessionId: () => session.sessionManager.getSessionId(),
 		getStatus,
-		getBranchRevision: () => session.sessionManager.branchNavigationRevision ?? 0,
+		getBranchRevision: () => {
+			const entries = branchView();
+			syncProjectionBranch(
+				session.sessionManager.getSessionId(),
+				session.sessionManager.branchNavigationRevision ?? 0,
+				resetStartFor(entries),
+				entries,
+			);
+			return projectionBranchRevision;
+		},
 		getAskId: () => ui.getAsk()?.askId,
 		getSnapshot: () => {
 			const projection = recentTranscriptProjection(REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW);
@@ -1495,7 +1546,10 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			return {
 				blocks: projection.blocks.map(block => ({
 					...block,
-					attachments: block.attachments?.filter(attachment => attachments.has(attachment.attachmentId)),
+					attachments: block.attachments?.filter(
+						attachment =>
+							attachments.has(attachment.attachmentId) || attachmentSources.has(attachment.attachmentId),
+					),
 				})),
 				branchRevision: projection.branchRevision,
 				queuedMessages: {
@@ -1537,11 +1591,12 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		getPrivateSnapshot: actor => privateProjection(actor),
 		getHistory: async (before, limit) => {
 			const currentSessionId = session.sessionManager.getSessionId();
-			const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
+			const rawBranchRevision = session.sessionManager.branchNavigationRevision ?? 0;
 			const pageLimit = Math.max(1, Math.min(50, limit));
 			const entries = branchView();
 			const resetStart = resetStartFor(entries);
-			syncProjectionBranch(currentSessionId, branchRevision, resetStart, entries);
+			syncProjectionBranch(currentSessionId, rawBranchRevision, resetStart, entries);
+			const branchRevision = projectionBranchRevision;
 			refreshRuntimeMessageGeneration(entries);
 			let cursor: RemoteHistoryCursor | undefined;
 			if (before !== undefined) {
@@ -1601,9 +1656,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 										branchLength: cursor.branchLength,
 									})
 								: undefined;
-					for (const [id, image] of page.attachments) {
-						cacheAttachment(id, image);
-					}
+					rememberProjectionAttachments(page.blocks, page.attachments);
 					return {
 						blocks: page.blocks,
 						rewindPoints: page.rewindPoints,
@@ -1627,10 +1680,11 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		},
 		getBlockText: (blockId, field) => {
 			const sessionId = session.sessionManager.getSessionId();
-			const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
+			const rawBranchRevision = session.sessionManager.branchNavigationRevision ?? 0;
 			const entries = branchView();
 			const resetStart = resetStartFor(entries);
-			syncProjectionBranch(sessionId, branchRevision, resetStart, entries);
+			syncProjectionBranch(sessionId, rawBranchRevision, resetStart, entries);
+			const branchRevision = projectionBranchRevision;
 			const source =
 				blockTextSources.get(blockId) ?? resolveBlockTextSource(blockId, branchRevision, entries, resetStart);
 			if (!source || source.branchRevision !== branchRevision) return undefined;
@@ -1653,7 +1707,33 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			return block[field];
 		},
 		getAttachment: async (attachmentId, offset, length) => {
-			const image = attachments.get(attachmentId);
+			const entries = branchView();
+			syncProjectionBranch(
+				session.sessionManager.getSessionId(),
+				session.sessionManager.branchNavigationRevision ?? 0,
+				resetStartFor(entries),
+				entries,
+			);
+			let image = attachments.get(attachmentId);
+			if (!image) {
+				const reference = attachmentSources.get(attachmentId);
+				if (!reference || reference.source.branchRevision !== projectionBranchRevision) return undefined;
+				const attachmentMessage = reference.source.attachmentMessage ?? reference.source.message;
+				const attachmentMessageId = reference.source.attachmentMessage
+					? reference.blockId
+					: reference.source.messageId;
+				const project = () =>
+					projectRemoteMessages({
+						sessionId: session.sessionManager.getSessionId(),
+						messages: [attachmentMessage],
+						messageIds: new Map([[attachmentMessage, attachmentMessageId]]),
+						taskResultMode: "receipt",
+						obfuscator: session.obfuscator,
+						targetBlockId: reference.blockId,
+					}).attachments.get(attachmentId);
+				image = reference.source.cold ? readColdTransiently(project) : project();
+				if (image) cacheAttachment(attachmentId, image);
+			}
 			if (!image || !Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length <= 0)
 				return undefined;
 			if (image.data.length % 4 !== 0) return undefined;
@@ -1671,6 +1751,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		getProjectFiles: (requestedPath, cursor, authorization) =>
 			listProjectFiles(session, requestedPath, cursor, authorization),
 		listResumeSessions: async expectedSessionId => {
+			if (resumeInProgress || !ui.resumeSession) return undefined;
 			const candidates = await resumeCandidates(expectedSessionId);
 			if (!candidates) return undefined;
 			const display = (value: string): string => truncateUtf8(redact(oneLine(sanitizeDisplayLine(value))), 512);
@@ -1682,11 +1763,18 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			}));
 		},
 		resumeSession: async (expectedSessionId, targetSessionId) => {
-			const candidates = await resumeCandidates(expectedSessionId);
-			if (!candidates || session.sessionManager.getSessionId() !== expectedSessionId) return false;
-			const selected = candidates.find(info => info.id === targetSessionId);
-			if (!selected || !ui.resumeSession || isSessionBusy()) return false;
-			return ui.resumeSession(selected.path);
+			if (resumeInProgress || !ui.resumeSession) return false;
+			resumeInProgress = true;
+			try {
+				const candidates = await resumeCandidates(expectedSessionId);
+				if (!candidates) return false;
+				const selected = candidates.find(info => info.id === targetSessionId);
+				const canResume = () => session.sessionManager.getSessionId() === expectedSessionId && !isSessionBusy();
+				if (!selected || !canResume()) return false;
+				return await ui.resumeSession(selected.path, canResume);
+			} finally {
+				resumeInProgress = false;
+			}
 		},
 		subscribe: listener => {
 			listeners.add(listener);
@@ -1702,7 +1790,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				unUi?.();
 			};
 		},
-		applyAction: async (action, actor, authorization) => {
+		applyAction: async (action, actor, authorization, onAccepted) => {
 			if (action.kind === "compact") {
 				startCompact(action, actor, authorization);
 				return;
@@ -1711,7 +1799,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				startRewind(action, actor, authorization);
 				return;
 			}
-			await applyRemoteAction(session, ui, getAsk, trackRemoteInput, action, actor, authorization);
+			await applyRemoteAction(session, ui, getAsk, trackRemoteInput, action, actor, authorization, onAccepted);
 			if (action.kind === "prompt_preset") notify();
 		},
 		listQuotaResetOptions: async actor => {
@@ -1914,6 +2002,7 @@ async function applyRemoteAction(
 	action: RemoteSessionAction,
 	actor: RemoteActor,
 	authorization?: RemoteActionAuthorization,
+	onAccepted?: () => void,
 ): Promise<void> {
 	if (authorization && !authorization.isAuthorized()) throw new Error("Remote control is no longer active.");
 	if (action.kind === "goal") {
@@ -1921,15 +2010,19 @@ async function applyRemoteAction(
 			throw new Error("电脑上的 OMP 版本不支持目标操作，请更新后重试。");
 		}
 		const remoteSender = sanitizeDisplayLine(actor.name);
+		const onPromptAccepted = () => {
+			if (!authorization.isAuthorized()) return;
+			onAccepted?.();
+		};
 		const context: RemoteGoalActionContext = {
 			isAuthorized: () => authorization.isAuthorized(),
 			...(remoteSender ? { remoteSender } : {}),
 			remoteSenderIdentityId: actor.identityId,
 			remoteSenderIsOwner: authorization.isOwner,
 			onPromptQueued: messages => trackRemoteInput(messages, authorization),
+			onPromptAccepted,
 		};
 		await ui.handleGoalAction(action, context);
-		if (!authorization.isAuthorized()) throw new Error("Remote control is no longer active.");
 		return;
 	}
 	if (action.kind === "global_fast") {
@@ -2024,6 +2117,10 @@ async function applyRemoteAction(
 	const onPromptQueued = authorization
 		? (messages: readonly AgentMessage[]) => trackRemoteInput(messages, authorization)
 		: undefined;
+	const onPromptAccepted = () => {
+		if (authorization && !authorization.isAuthorized()) return;
+		onAccepted?.();
+	};
 	const sender = sanitizeDisplayLine(actor.name);
 	const preparedFiles = action.files?.length
 		? await prepareRemoteFileMentions(session, action.files)
@@ -2040,6 +2137,7 @@ async function applyRemoteAction(
 		...(authorization?.isOwner !== undefined ? { remoteSenderIsOwner: authorization.isOwner } : {}),
 		...(preparedFiles.messages.length > 0 ? { prependMessages: preparedFiles.messages } : {}),
 		...(onPromptQueued ? { onPromptQueued } : {}),
+		...(authorization || onAccepted ? { onPromptAccepted } : {}),
 	};
 	const images = action.images?.map(image => toImage(image));
 	try {

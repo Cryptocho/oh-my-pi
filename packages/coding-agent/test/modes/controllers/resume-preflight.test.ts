@@ -156,6 +156,25 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 		}
 	});
 
+	it("lets a local resume supersede a remote resume still waiting in preflight", async () => {
+		const { ctx, switchSession } = createResumeContext();
+		const flushStarted = Promise.withResolvers<void>();
+		const flushGate = Promise.withResolvers<void>();
+		vi.spyOn(ctx.settings, "flush").mockImplementation(async () => {
+			flushStarted.resolve();
+			await flushGate.promise;
+		});
+		const selector = new SelectorController(ctx);
+		const remoteResume = selector.handleResumeSession("/tmp/remote.jsonl", undefined, () => true);
+		await flushStarted.promise;
+
+		expect(await selector.handleResumeSession("/tmp/local.jsonl", { settingsFlushed: true })).toBe(true);
+		flushGate.resolve();
+		expect(await remoteResume).toBe(false);
+		expect(switchSession).toHaveBeenCalledTimes(1);
+		expect(switchSession).toHaveBeenCalledWith("/tmp/local.jsonl", expect.any(Object));
+	});
+
 	it.each([false, true])(
 		"flushes unless already flushed (settingsFlushed=%p), then switches and applies the cwd",
 		async settingsFlushed => {

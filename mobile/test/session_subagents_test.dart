@@ -9,7 +9,12 @@ void main() {
     id: 'agent-1',
     title: 'MobileUI',
     status: 'running',
-    activity: '正在检查按钮的窄屏布局',
+    name: 'agent-1',
+    role: 'MobileUI',
+    model: 'sonnet',
+    effort: 'high',
+    tool: 'read',
+    intent: '检查窄屏布局',
   );
 
   testWidgets('the subagent strip hides when there are no active agents', (
@@ -61,16 +66,83 @@ void main() {
     );
 
     expect(find.text('1 个子 Agent 正在运行'), findsOneWidget);
-    expect(find.textContaining('正在检查按钮的窄屏布局'), findsNothing);
+    expect(find.textContaining('检查窄屏布局'), findsNothing);
 
     await tester.tap(find.text('1 个子 Agent 正在运行'));
     await tester.pumpAndSettle();
-    expect(find.text('MobileUI'), findsOneWidget);
-    expect(find.textContaining('正在检查按钮的窄屏布局'), findsOneWidget);
+    expect(find.text('agent-1'), findsOneWidget);
+    expect(find.textContaining('类型：MobileUI'), findsOneWidget);
+    expect(find.textContaining('sonnet · high'), findsOneWidget);
+    expect(find.textContaining('read · 检查窄屏布局'), findsOneWidget);
 
-    await tester.tap(find.text('MobileUI'));
+    await tester.tap(find.text('agent-1'));
     expect(opened, same(running));
   });
+
+  testWidgets(
+    'narrow rows distinguish same-role agents without exposing call args',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      const agents = [
+        RemoteAgent(
+          id: 'task-name-1',
+          title: 'task',
+          status: 'running',
+          role: 'task',
+          model: 'model-a',
+          effort: 'low',
+          tool: 'read',
+          intent: '读取长中文工作说明并核对内容',
+        ),
+        RemoteAgent(
+          id: 'task-name-2',
+          title: 'task',
+          status: 'running',
+          role: 'task',
+          model: 'model-b',
+          effort: 'high',
+          tool: 'grep',
+          intent: '搜索中文界面中的重复文案',
+        ),
+        RemoteAgent(
+          id: 'task-name-3',
+          title: 'task',
+          status: 'running',
+          role: 'task',
+          model: 'model-c',
+          effort: 'medium',
+          tool: 'edit',
+          intent: '整理多个相似子任务的结果',
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: const Scaffold(
+            body: SessionSubagents(
+              agents: agents,
+              expanded: true,
+              maxBodyHeight: 440,
+              onToggle: _noop,
+              onOpenAgent: _ignoreAgent,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('task-name-1'), findsOneWidget);
+      expect(find.text('task-name-2'), findsOneWidget);
+      expect(find.text('task-name-3'), findsOneWidget);
+      expect(find.textContaining('类型：task'), findsNWidgets(3));
+      expect(find.textContaining('grep · 搜索中文界面中的重复文案'), findsOneWidget);
+      expect(find.textContaining('private/secret'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('expanded list stays bounded above a narrow keyboard composer', (
     tester,

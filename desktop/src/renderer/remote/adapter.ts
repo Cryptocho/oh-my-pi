@@ -607,14 +607,25 @@ export class RemoteDataAdapter {
 		};
 		const branchRevision = typeof payload.branchRevision === "number" ? payload.branchRevision : undefined;
 		const previousBlocks = record.blocks;
+		const previousBefore = record.before;
 		const canPreservePrevious =
-			record.snapshot !== null && branchRevision !== undefined && record.branchRevision === branchRevision;
-		const allBlocks = canPreservePrevious ? mergeBlocks(previousBlocks, blocks) : blocks;
+			record.snapshot !== null &&
+			record.snapshot.status.sessionId === status.sessionId &&
+			branchRevision !== undefined &&
+			record.branchRevision === branchRevision;
+		const merged = canPreservePrevious
+			? mergeSnapshotBlocks(previousBlocks, record.projectionBlocks, blocks)
+			: { blocks, hasRetainedOlder: false };
+		const allBlocks = merged.blocks;
 		record.snapshot = snapshot;
 		record.blocks = allBlocks;
 		record.projectionBlocks = blocks;
 		record.branchRevision = branchRevision;
-		record.before = typeof payload.before === "string" ? payload.before : undefined;
+		record.before = merged.hasRetainedOlder
+			? previousBefore
+			: typeof payload.before === "string"
+				? payload.before
+				: undefined;
 		record.transcript.setLoadOlder(record.descriptor.id, record.before ? () => this.#loadOlder(record) : undefined);
 		this.#updateDescriptor(record, status);
 		const entries = allBlocks.map(transcriptEntry);
@@ -649,6 +660,8 @@ export class RemoteDataAdapter {
 			let next = current;
 			let changed = false;
 			let refreshProjection = false;
+			const previousProjectionIds = new Set(record.projectionBlocks.map(block => block.blockId));
+			const hadRetainedHistory = record.blocks.some(block => !previousProjectionIds.has(block.blockId));
 			if (isObject(payload.status)) {
 				const status = remoteStatus(payload.status);
 				if (status?.sessionId === record.tuple.sessionId) {
@@ -693,7 +706,12 @@ export class RemoteDataAdapter {
 					record.transcript.append(record.descriptor.id, entries);
 					this.#emitSession(record, { type: "transcript.append", entries });
 				}
-				if (rollingEviction && !record.before) refreshProjection = true;
+				if (rollingEviction && !record.before && typeof payload.before !== "string") refreshProjection = true;
+				changed = true;
+			}
+			if (typeof payload.before === "string" && !record.before && !hadRetainedHistory) {
+				record.before = payload.before;
+				record.transcript.setLoadOlder(record.descriptor.id, () => this.#loadOlder(record));
 				changed = true;
 			}
 			if (payload.ask !== undefined) {
@@ -777,6 +795,10 @@ export class RemoteDataAdapter {
 			this.#assertActive(record, generation);
 			if (!Array.isArray(response.blocks))
 				throw new RemoteAdapterError("Remote returned invalid history.", "invalid_history");
+			if (typeof response.branchRevision === "number" && record.branchRevision !== response.branchRevision) {
+				return false;
+			}
+			if (record.before !== before) return false;
 			const older = response.blocks.map(remoteBlock).filter(isDefined);
 			const known = new Set(record.blocks.map(block => block.blockId));
 			const page = older.filter(block => !known.has(block.blockId));
@@ -1347,6 +1369,32 @@ function mergeBlocks(existing: readonly RemoteBlock[], updates: readonly RemoteB
 	const blocks = new Map(existing.map(block => [block.blockId, block]));
 	for (const block of updates) blocks.set(block.blockId, block);
 	return [...blocks.values()];
+}
+
+function mergeSnapshotBlocks(
+	existing: readonly RemoteBlock[],
+	previousProjection: readonly RemoteBlock[],
+	incoming: readonly RemoteBlock[],
+): { blocks: RemoteBlock[]; hasRetainedOlder: boolean } {
+	const incomingIndex = new Map(incoming.map((block, index) => [block.blockId, index]));
+	const common = previousProjection.flatMap(block => {
+		const nextIndex = incomingIndex.get(block.blockId);
+		return nextIndex === undefined ? [] : [{ blockId: block.blockId, nextIndex }];
+	});
+	if (common.length === 0) return { blocks: [...incoming], hasRetainedOlder: false };
+	const first = common[0]!;
+	let previousNextIndex = -1;
+	for (const item of common) {
+		if (item.nextIndex <= previousNextIndex) {
+			return { blocks: [...incoming], hasRetainedOlder: false };
+		}
+		previousNextIndex = item.nextIndex;
+	}
+	const firstSharedIndex = existing.findIndex(block => block.blockId === first.blockId);
+	if (firstSharedIndex < 0) return { blocks: [...incoming], hasRetainedOlder: false };
+	const incomingIds = new Set(incoming.map(block => block.blockId));
+	const retained = existing.slice(0, firstSharedIndex).filter(block => !incomingIds.has(block.blockId));
+	return { blocks: [...retained, ...incoming], hasRetainedOlder: retained.length > 0 };
 }
 
 function isRollingProjectionEviction(

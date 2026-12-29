@@ -678,10 +678,11 @@ describe("RemoteDataAdapter", () => {
 					seq: 2,
 					remove: ["block-0"],
 					blocks: [{ blockId: "block-100", kind: "assistant", text: "Message 100" }],
+					before: "session-a:7:1",
 				},
 			},
 		});
-		expect(remote.calls.filter(call => call.method === "subscribe")).toHaveLength(2);
+		expect(remote.calls.filter(call => call.method === "subscribe")).toHaveLength(1);
 		expect(transcript.getMessageIds(connection.descriptor.id)).toContain("block-100");
 		await transcript.loadOlder(connection.descriptor.id);
 		expect(transcript.getMessageIds(connection.descriptor.id)).toContain("block-0");
@@ -692,6 +693,91 @@ describe("RemoteDataAdapter", () => {
 		});
 		expect(transcript.getMessage(connection.descriptor.id, "block-100")).toBeUndefined();
 		expect(transcript.getMessage(connection.descriptor.id, "block-0")?.message).toMatchObject({ blockId: "block-0" });
+		adapter.dispose();
+	});
+	it("keeps overlapping history ordered and replaces no-overlap or reset snapshots", async () => {
+		const tuple = { computerId: "computer-a", instanceId: "instance-a", sessionId: "session-a" };
+		let blocks: RemoteBlock[] = [
+			{ blockId: "a", kind: "user", text: "A" },
+			{ blockId: "b", kind: "assistant", text: "B" },
+			{ blockId: "c", kind: "user", text: "C" },
+			{ blockId: "d", kind: "assistant", text: "D" },
+		];
+		let branchRevision = 7;
+		let before: string | undefined = "cursor-a";
+		const remote = fakeBridge([instance(tuple.instanceId, tuple.sessionId)], sessionId => ({
+			...snapshot(sessionId),
+			blocks,
+			branchRevision,
+			before,
+		}));
+		const transcript = new TranscriptStore();
+		const adapter = new RemoteDataAdapter(remote.bridge, transcript);
+		await adapter.getDiscovery();
+		const connection = await adapter.openSession(tuple, transcript);
+		await connection.loadInitial();
+
+		blocks = [
+			{ blockId: "c", kind: "user", text: "C updated" },
+			{ blockId: "compaction", kind: "assistant", text: "Compaction summary" },
+			{ blockId: "d", kind: "assistant", text: "D" },
+			{ blockId: "e", kind: "user", text: "E" },
+			{ blockId: "f", kind: "assistant", text: "F" },
+		];
+		before = "cursor-b";
+		remote.emit({
+			event: "session",
+			data: { ...tuple, payload: { ...snapshot(tuple.sessionId), blocks, branchRevision, before, seq: 2 } },
+		});
+		expect(transcript.getMessageIds(connection.descriptor.id)).toEqual(["a", "b", "c", "compaction", "d", "e", "f"]);
+		expect(transcript.getMessage(connection.descriptor.id, "c")?.message).toMatchObject({ text: "C updated" });
+
+		blocks = [
+			{ blockId: "x", kind: "user", text: "X" },
+			{ blockId: "y", kind: "assistant", text: "Y" },
+		];
+		before = "cursor-c";
+		remote.emit({
+			event: "session",
+			data: { ...tuple, payload: { ...snapshot(tuple.sessionId), blocks, branchRevision, before, seq: 3 } },
+		});
+		expect(transcript.getMessageIds(connection.descriptor.id)).toEqual(["x", "y"]);
+
+		let resolveHistory: ((value: unknown) => void) | undefined;
+		const originalRequest = remote.bridge.request.bind(remote.bridge);
+		remote.bridge.request = async (method, params) => {
+			if (method === "history")
+				return new Promise(resolve => {
+					resolveHistory = resolve;
+				});
+			return originalRequest(method, params);
+		};
+		const pendingHistory = transcript.loadOlder(connection.descriptor.id);
+		blocks = [
+			{ blockId: "p", kind: "user", text: "P" },
+			{ blockId: "q", kind: "assistant", text: "Q" },
+		];
+		before = "cursor-d";
+		remote.emit({
+			event: "session",
+			data: { ...tuple, payload: { ...snapshot(tuple.sessionId), blocks, branchRevision, before, seq: 4 } },
+		});
+		resolveHistory?.({
+			blocks: [{ blockId: "stale-history", kind: "assistant", text: "Stale page" }],
+			branchRevision,
+		});
+		await pendingHistory;
+		expect(transcript.getMessageIds(connection.descriptor.id)).toEqual(["p", "q"]);
+
+		branchRevision++;
+		blocks = [{ blockId: "cleared", kind: "user", text: "After clear" }];
+		before = undefined;
+		remote.emit({
+			event: "session",
+			data: { ...tuple, payload: { ...snapshot(tuple.sessionId), blocks, branchRevision, before, seq: 5 } },
+		});
+		expect(transcript.getMessageIds(connection.descriptor.id)).toEqual(["cleared"]);
+		expect(transcript.hasOlder(connection.descriptor.id)).toBe(false);
 		adapter.dispose();
 	});
 });

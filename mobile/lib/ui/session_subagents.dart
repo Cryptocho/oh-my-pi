@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../remote/models.dart';
+import 'agent_summary.dart';
 import 'session_strip.dart';
 import 'theme.dart';
 
@@ -50,7 +51,6 @@ class SessionSubagents extends StatelessWidget {
         itemCount: agents.length,
         itemBuilder: (context, index) {
           final agent = agents[index];
-          final activity = agent.activity?.trim();
           return ListTile(
             dense: true,
             visualDensity: VisualDensity.compact,
@@ -58,17 +58,12 @@ class SessionSubagents extends StatelessWidget {
             contentPadding: const EdgeInsets.symmetric(horizontal: 14),
             leading: const Icon(Icons.circle, size: 8, color: Mocha.green),
             title: Text(
-              agent.title.isEmpty ? '子 Agent' : agent.title,
+              agent.displayName.isEmpty ? '子 Agent' : agent.displayName,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 12, color: Mocha.text),
             ),
-            subtitle: Text(
-              activity == null || activity.isEmpty ? '运行中' : '运行中 · $activity',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11, color: Mocha.muted),
-            ),
+            subtitle: AgentSummaryDetails(agent: agent),
             onTap: () => onOpenAgent(agent),
           );
         },

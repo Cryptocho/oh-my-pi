@@ -30,6 +30,9 @@ export class SessionMemory {
 	#memoryBackendTransition: Promise<void> = Promise.resolve();
 	/** Apply waiting behind the current transition; later requests join it. */
 	#queuedApply: Promise<void> | undefined;
+	/** Session resume temporarily defers backend starts until the switch commits. */
+	#transitionSuspensions = 0;
+	#deferredApply = false;
 	#observedBackend: string | undefined;
 	/** Dispatched setting changes still running. */
 	readonly #settingsChanges = new Set<Promise<void>>();
@@ -104,12 +107,34 @@ export class SessionMemory {
 	}
 
 	/**
+	 * Defer backend applies while a session switch is provisional. The returned
+	 * release reports whether an apply was requested and is safe to call once.
+	 */
+	suspendTransitions(): () => boolean {
+		this.#transitionSuspensions++;
+		let released = false;
+		return () => {
+			if (released) return false;
+			released = true;
+			this.#transitionSuspensions--;
+			if (this.#transitionSuspensions > 0) return false;
+			const apply = this.#deferredApply;
+			this.#deferredApply = false;
+			return apply;
+		};
+	}
+
+	/**
 	 * Apply the selected memory backend to runtime state, tools, and prompt.
 	 * Concurrent settings changes run in order and settle before the next turn;
 	 * requests arriving while an apply is still queued join it.
 	 */
 	async applyMemoryBackend(): Promise<void> {
 		if (this.#host.isDisposed()) return;
+		if (this.#transitionSuspensions > 0) {
+			this.#deferredApply = true;
+			return;
+		}
 		const queued = this.#queuedApply;
 		if (queued) {
 			return queued;

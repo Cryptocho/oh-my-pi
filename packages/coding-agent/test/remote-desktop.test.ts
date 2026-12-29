@@ -13,6 +13,7 @@ import type {
 	RemoteActor,
 	RemoteDesktopFrame,
 	RemoteDesktopHost,
+	RemoteAgent,
 	RemoteInstanceStatus,
 	RemoteSessionProjection,
 	RemoteSessionResponse,
@@ -47,6 +48,7 @@ function status(sessionId: string): RemoteInstanceStatus {
 function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "instance-1") {
 	let sessionId = "session-1";
 	let state: RemoteInstanceStatus["state"] = "idle";
+	let agents: RemoteAgent[] = [];
 	const listeners = new Set<() => void>();
 	const frames: RemoteDesktopFrame[] = [];
 	const actions: Array<{ action: unknown; actor: RemoteActor }> = [];
@@ -56,7 +58,7 @@ function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "ins
 	const host: RemoteDesktopHost = {
 		getSessionId: () => sessionId,
 		getStatus: () => ({ ...status(sessionId), state }),
-		getSnapshot: () => ({ blocks: [{ blockId: "b1", kind: "user", text: "visible" }], agents: [], todos: [] }),
+		getSnapshot: () => ({ blocks: [{ blockId: "b1", kind: "user", text: "visible" }], agents, todos: [] }),
 		subscribe: listener => {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -98,6 +100,7 @@ function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "ins
 		controlRequestStates,
 		setSessionId: (id: string) => (sessionId = id),
 		setState: (next: RemoteInstanceStatus["state"]) => (state = next),
+		setAgents: (next: RemoteAgent[]) => (agents = next),
 		emit: () => {
 			for (const listener of listeners) listener();
 		},
@@ -127,6 +130,53 @@ function acknowledgeRegistration(controller: RemoteDesktopController, frames: Re
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
 describe("remote desktop controller", () => {
+	test("sends live Agent Hub fields only when the agent projection changes", async () => {
+		const fixture = controllerFixture();
+		request(fixture.controller, owner, { type: "subscribe", id: "agent-sub", sessionId: "session-1" });
+		expect(response(fixture.frames, owner.connectionId, "snapshot")).toMatchObject({ agents: [] });
+
+		fixture.setAgents([
+			{
+				id: "task-name-2",
+				title: "task",
+				status: "running",
+				name: "task-name-2",
+				role: "task",
+				model: "model-x",
+				effort: "high",
+				tool: "read",
+				intent: "Inspect source",
+			},
+		]);
+		fixture.emit();
+		await new Promise(resolve => setTimeout(resolve, 60));
+		const liveDelta = response(fixture.frames, owner.connectionId, "delta");
+		expect(liveDelta?.type).toBe("delta");
+		if (liveDelta?.type !== "delta") throw new Error("Expected Agent Hub delta");
+		expect(liveDelta.agents).toEqual([
+			{
+				id: "task-name-2",
+				title: "task",
+				status: "running",
+				name: "task-name-2",
+				role: "task",
+				model: "model-x",
+				effort: "high",
+				tool: "read",
+				intent: "Inspect source",
+			},
+		]);
+
+		fixture.setState("working");
+		fixture.emit();
+		await new Promise(resolve => setTimeout(resolve, 60));
+		const statusDelta = response(fixture.frames, owner.connectionId, "delta");
+		expect(statusDelta?.type).toBe("delta");
+		if (statusDelta?.type !== "delta") throw new Error("Expected status delta");
+		expect(statusDelta.status?.state).toBe("working");
+		expect(statusDelta.agents).toBeUndefined();
+		fixture.controller.dispose();
+	});
 	test("keeps resume listing owner-only, pathless, paged, and refuses busy or stale switches", async () => {
 		const fixture = controllerFixture();
 		const candidates = Array.from({ length: 101 }, (_, index) => ({
@@ -2581,6 +2631,7 @@ describe("remote resume sessions", () => {
 		const storage = new FileSessionStorage();
 		let currentSessionId = "current-session";
 		let busy = false;
+		let busyDuringResume = false;
 		let resumedPath: string | undefined;
 		try {
 			await fs.mkdir(sessionsDir, { recursive: true });
@@ -2650,8 +2701,13 @@ describe("remote resume sessions", () => {
 				answerAsk: () => false,
 				getAgents: () => [],
 				getTodos: () => [],
-				resumeSession: async selectedPath => {
+				resumeSession: async (selectedPath, canResume) => {
 					resumedPath = selectedPath;
+					if (busyDuringResume) {
+						busy = true;
+						(session as { isStreaming: boolean }).isStreaming = busy;
+						return canResume?.() ?? true;
+					}
 					currentSessionId = "resume-newer";
 					return true;
 				},
@@ -2669,6 +2725,13 @@ describe("remote resume sessions", () => {
 			expect(resumedPath).toBe(newerPath);
 			expect(resumedPath).not.toBe(olderPath);
 
+			busyDuringResume = true;
+			expect(await host.resumeSession?.("resume-newer", "resume-older")).toBe(false);
+			expect(resumedPath).toBe(olderPath);
+			busyDuringResume = false;
+			busy = false;
+			(session as { isStreaming: boolean }).isStreaming = false;
+
 			busy = true;
 			(session as { isStreaming: boolean }).isStreaming = busy;
 			expect(await host.resumeSession?.("resume-newer", "resume-older")).toBe(false);
@@ -2676,7 +2739,7 @@ describe("remote resume sessions", () => {
 			busy = false;
 			(session as { isStreaming: boolean }).isStreaming = busy;
 			expect(await host.resumeSession?.("resume-newer", "resume-older")).toBe(false);
-			expect(resumedPath).toBe(newerPath);
+			expect(resumedPath).toBe(olderPath);
 		} finally {
 			await fs.rm(project, { recursive: true, force: true });
 		}
@@ -3456,7 +3519,28 @@ describe("remote session action adapter", () => {
 				answerCalls++;
 				return true;
 			},
-			getAgents: () => [],
+			getAgents: () => [
+				{
+					id: "scout-2",
+					title: "scout",
+					status: "running" as const,
+					name: "scout-2",
+					role: "scout",
+					model: `Model ${secret}`,
+					effort: "high",
+					tool: "read",
+					intent: `Inspect ${secret}`,
+				},
+				{
+					id: "scout-3",
+					title: "scout",
+					status: "idle" as const,
+					name: "scout-3",
+					role: "scout",
+					tool: "task",
+					intent: "stale intent",
+				},
+			],
 			getTodos: () => [
 				{ id: "todo", text: `Todo ${secret}`, phase: `Phase ${secret}`, status: "completed" as const },
 			],
@@ -3464,6 +3548,25 @@ describe("remote session action adapter", () => {
 		const host = createRemoteDesktopHost(session, ui);
 		const serialized = JSON.stringify({ status: host.getStatus(), snapshot: host.getSnapshot() });
 		expect(serialized).not.toContain(secret);
+		expect(host.getSnapshot().agents).toMatchObject([
+			{
+				id: "scout-2",
+				name: "scout-2",
+				role: "scout",
+				status: "running",
+				tool: "read",
+			},
+			{
+				id: "scout-3",
+				name: "scout-3",
+				role: "scout",
+				status: "idle",
+			},
+		]);
+		expect(host.getSnapshot().agents[0]?.intent).not.toContain(secret);
+		expect(host.getSnapshot().agents[0]?.model).not.toContain(secret);
+		expect(host.getSnapshot().agents[1]?.tool).toBeUndefined();
+		expect(host.getSnapshot().agents[1]?.intent).toBeUndefined();
 		expect(host.getSnapshot().todos).toMatchObject([{ status: "completed" }]);
 		expect(host.getSnapshot().goal).toMatchObject({
 			status: "active",

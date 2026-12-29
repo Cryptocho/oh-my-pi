@@ -66,7 +66,6 @@ describe("/fast targets the current model's service-tier family", () => {
 		return session;
 	}
 
-	const claude = bundled("anthropic", "claude-sonnet-4-5");
 	const gpt = bundled("openai", "gpt-5.2");
 	const free = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 	function tierModel(
@@ -83,6 +82,13 @@ describe("/fast targets the current model's service-tier family", () => {
 			...spec,
 		});
 	}
+	const claude = tierModel({
+		id: "claude-sonnet-4-5",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		compat: { firstPartyProvider: true },
+	});
 	const fireworks = tierModel({
 		id: "gpt-oss-120b",
 		api: "openai-completions",
@@ -106,8 +112,9 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(live.serviceTierByFamily).toEqual({ [family]: "priority" });
 		expect(live.isFastModeEnabled()).toBe(true);
 		expect(live.isFastModeActive()).toBe(true);
-		expect(live.toggleFastMode()).toBe(false);
+		expect(live.toggleFastMode()).toBe(true);
 		expect(live.serviceTierByFamily).toEqual({});
+		expect(live.isFastModeEnabled()).toBe(false);
 	});
 
 	it("keeps Anthropic priority enabled while an exact-model provider fallback makes it inactive", () => {
@@ -177,7 +184,7 @@ describe("/fast targets the current model's service-tier family", () => {
 		const session = createSession(codexModel(["priority"]));
 		expect(session.setUltrafastMode(true)).toBe(true);
 		expect(session.serviceTierByFamily).toEqual({ openai: "ultrafast" });
-		expect(session.isUltrafastModeEnabled()).toBe(true);
+		expect(session.isUltrafastModeEnabled()).toBe(false);
 		const model = session.model;
 		expect(model && session.effectiveServiceTier(model)).toBe("priority");
 		expect(session.isFastModeActive()).toBe(true);

@@ -951,4 +951,23 @@ describe("LocalRpcSession RPC wire projection", () => {
 			intent: "Inspect the entry point",
 		});
 	});
+
+	it("refreshes the sidebar title when a builtin renames the current session", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		const sessionId = fake.connection.descriptor.sessionId;
+		const titles: Array<string | undefined> = [];
+		fake.connection.subscribe(event => {
+			if (event.type === "snapshot" && event.snapshot.kind === "local")
+				titles.push(event.snapshot.state.sessionName);
+		});
+
+		fake.emit({ type: "session_info_update", sessionId, title: "已重命名" });
+		expect(fake.connection.descriptor.title).toBe("已重命名");
+		expect(fake.connection.getSnapshot()).toMatchObject({ kind: "local", state: { sessionName: "已重命名" } });
+		expect(titles.at(-1)).toBe("已重命名");
+
+		fake.emit({ type: "session_info_update", sessionId: "stale-session", title: "旧会话标题" });
+		expect(fake.connection.descriptor.title).toBe("已重命名");
+	});
 });

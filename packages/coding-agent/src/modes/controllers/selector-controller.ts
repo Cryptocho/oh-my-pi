@@ -331,6 +331,7 @@ export class SelectorController {
 	#agentHub: AgentHubHandle | undefined;
 	/** A history picker waiting for its loading notice's frame. */
 	#historyPickerOpening: Promise<void> | undefined;
+	#remoteResumeAttempt: { cancelled: boolean } | undefined;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -2446,7 +2447,14 @@ export class SelectorController {
 	async handleResumeSession(
 		sessionPath: string,
 		options?: ResumeSessionOptions & { settingsFlushed?: boolean },
+		canResume?: () => boolean,
 	): Promise<boolean> {
+		const remoteAttempt = canResume ? { cancelled: false } : undefined;
+		if (remoteAttempt) this.#remoteResumeAttempt = remoteAttempt;
+		else if (this.#remoteResumeAttempt) this.#remoteResumeAttempt.cancelled = true;
+		const canContinue = () =>
+			(!remoteAttempt || (this.#remoteResumeAttempt === remoteAttempt && !remoteAttempt.cancelled)) &&
+			(!canResume || canResume());
 		const previousCwd = this.ctx.sessionManager.getCwd();
 		// Flush pending settings writes before switching sessions so a save
 		// failure leaves the session, process project dir, and Settings in the
@@ -2465,6 +2473,8 @@ export class SelectorController {
 			(options?.followContinuation ? await findSessionContinuation(sessionPath) : undefined);
 		const target = await this.#relocateStranded(continuation?.session.path ?? sessionPath);
 		await this.ctx.prepareSessionSwitch();
+		if (!canContinue()) return false;
+		if (remoteAttempt && this.#remoteResumeAttempt === remoteAttempt) this.#remoteResumeAttempt = undefined;
 		// AgentSession owns the transaction. It restores the complete source state
 		// if applying the target project's cwd fails, including in-memory sessions.
 		let modelFallbackWarning: string | undefined;

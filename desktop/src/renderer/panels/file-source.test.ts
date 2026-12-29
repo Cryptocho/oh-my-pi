@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { addressedSelection, highlightedLines, sourcePages, sourceSelection } from "./file-source";
+import { addressedSelection, clampPageOffset, highlightedLines, sourcePages, sourceSelection } from "./file-source";
 
 test("可换行源码把嵌套的跨行高亮分开，不能将用户文字识别成标签", () => {
 	const lines = highlightedLines(
@@ -41,6 +41,18 @@ test("链接指定的行范围跨越分页点时，仍能一次引用整段", ()
 	const pages = sourcePages(`${"上下文\n".repeat(999)}甲\n乙\n丙\n后文`, 1, target);
 	const page = pages.find(item => item.first <= target.line && item.last >= target.line)!;
 	expect(addressedSelection(page, target)?.selectedText).toBe("甲\n乙\n丙");
+});
+
+test("从链接定位的中间页仍可向前翻到之前的源码页", () => {
+	const pages = sourcePages(`${"line\n".repeat(2100)}end`, 1, {
+		projectId: "a",
+		relativePath: "large.ts",
+		line: 1100,
+	});
+	const initial = pages.findIndex(page => page.last >= 1100);
+	const previousOffset = clampPageOffset(-1, initial, pages.length);
+	expect(initial).toBe(1);
+	expect(initial + previousOffset).toBe(0);
 });
 
 test("超长行必须明确截断，不能拆开 Unicode 字符、伪造完整摘录或影响后续行", () => {

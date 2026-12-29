@@ -43,7 +43,7 @@ function createRendererAPI(onSessionOpened: () => void): RendererAPI {
 		},
 		async getReport(sourceId: string, options: ReportRequest) {
 			if (sourceId !== "local") return remote.getReport(sourceId, options);
-			const descriptor = sessions.list().find(connection => connection.kind === "local");
+			const descriptor = sessions.list().find(connection => connection.kind === "local" && connection.connected);
 			const local = descriptor ? sessions.get(descriptor.id) : undefined;
 			if (!local?.getReport) throw new Error("本机会话尚未连接，无法读取本机报告。");
 			return local.getReport(options);
@@ -56,12 +56,17 @@ function createRendererAPI(onSessionOpened: () => void): RendererAPI {
 	};
 }
 
+interface StartupFailure {
+	message: string;
+	retry: () => void;
+}
+
 function App() {
 	const [route, setRoute] = useState<AppRoute>({ kind: "chat" });
-	const [startupError, setStartupError] = useState("");
+	const [startupFailure, setStartupFailure] = useState<StartupFailure | null>(null);
 	const [api] = useState(() =>
 		createRendererAPI(() => {
-			setStartupError("");
+			setStartupFailure(null);
 			setRoute({ kind: "chat" });
 		}),
 	);
@@ -76,24 +81,29 @@ function App() {
 		});
 	}, [api]);
 
+	const reportStartupFailure = useCallback((error: unknown, retry: () => void) => {
+		setStartupFailure({ message: error instanceof Error ? error.message : String(error), retry });
+	}, []);
+
 	const activateLocal = useCallback(
-		(connection: SessionConnection) => {
+		(connection: SessionConnection, retry: () => void) => {
 			const id = connection.descriptor.id;
-			setStartupError("");
+			setStartupFailure(null);
 			setRoute({ kind: "chat" });
 			void api.sessions.select(id).catch(error => {
-				setStartupError(error instanceof Error ? error.message : String(error));
+				reportStartupFailure(error, retry);
 			});
 			void connection.loadInitial().catch(error => {
-				setStartupError(error instanceof Error ? error.message : String(error));
+				reportStartupFailure(error, retry);
 				void api.sessions.close(id);
 			});
 		},
-		[api],
+		[api, reportStartupFailure],
 	);
 
 	const openLaunchProject = useCallback(async () => {
-		setStartupError("");
+		const retry = () => void openLaunchProject();
+		setStartupFailure(null);
 		try {
 			const launchProject = await api.projects.getLaunchProject();
 			if (!launchProject) return;
@@ -102,11 +112,11 @@ function App() {
 				launchProject,
 				recent ? { sessionId: recent.sessionId } : undefined,
 			);
-			activateLocal(connection);
+			activateLocal(connection, retry);
 		} catch (error) {
-			setStartupError(error instanceof Error ? error.message : String(error));
+			reportStartupFailure(error, retry);
 		}
-	}, [api, activateLocal]);
+	}, [api, activateLocal, reportStartupFailure]);
 
 	useEffect(() => {
 		void openLaunchProject();
@@ -114,38 +124,45 @@ function App() {
 
 	const openProject = useCallback(
 		async (project: ProjectRef) => {
+			const retry = () => void openProject(project);
+			setStartupFailure(null);
 			try {
-				activateLocal(await api.sessions.openLocal(project));
+				activateLocal(await api.sessions.openLocal(project), retry);
 			} catch (error) {
-				setStartupError(error instanceof Error ? error.message : String(error));
+				reportStartupFailure(error, retry);
 			}
 		},
-		[api, activateLocal],
+		[api, activateLocal, reportStartupFailure],
 	);
 
 	const openRequestedProject = useCallback(
 		async (project: ProjectRef) => {
-			const activeId = api.sessions.activeId();
-			const active = activeId ? api.sessions.get(activeId) : undefined;
-			const existing =
-				active?.descriptor.kind === "local" && active.descriptor.projectId === project.id
-					? active
-					: api.sessions
-							.list()
-							.map(descriptor => api.sessions.get(descriptor.id))
-							.find(
-								connection =>
-									connection?.descriptor.kind === "local" && connection.descriptor.projectId === project.id,
-							);
-			if (existing) {
-				setStartupError("");
-				await api.sessions.select(existing.descriptor.id);
-				setRoute({ kind: "chat" });
-				return;
+			const retry = () => void openRequestedProject(project);
+			setStartupFailure(null);
+			try {
+				const activeId = api.sessions.activeId();
+				const active = activeId ? api.sessions.get(activeId) : undefined;
+				const existing =
+					active?.descriptor.kind === "local" && active.descriptor.projectId === project.id
+						? active
+						: api.sessions
+								.list()
+								.map(descriptor => api.sessions.get(descriptor.id))
+								.find(
+									connection =>
+										connection?.descriptor.kind === "local" && connection.descriptor.projectId === project.id,
+								);
+				if (existing) {
+					await api.sessions.select(existing.descriptor.id);
+					setRoute({ kind: "chat" });
+					return;
+				}
+				await openProject(project);
+			} catch (error) {
+				reportStartupFailure(error, retry);
 			}
-			await openProject(project);
 		},
-		[api, openProject],
+		[api, openProject, reportStartupFailure],
 	);
 
 	useEffect(
@@ -157,13 +174,15 @@ function App() {
 	);
 
 	const openDirectory = useCallback(async () => {
+		const retry = () => void openDirectory();
+		setStartupFailure(null);
 		try {
 			const project = await api.projects.choose();
 			if (project) await openProject(project);
 		} catch (error) {
-			setStartupError(error instanceof Error ? error.message : String(error));
+			reportStartupFailure(error, retry);
 		}
-	}, [api, openProject]);
+	}, [api, openProject, reportStartupFailure]);
 
 	const newSession = useCallback(async () => {
 		const active = activeConnection;
@@ -176,26 +195,29 @@ function App() {
 
 	const openRecent = useCallback(
 		async (descriptor: SessionDescriptor) => {
+			const retry = () => void openRecent(descriptor);
+			setStartupFailure(null);
 			try {
-				activateLocal(await api.sessions.openRecent(descriptor));
+				activateLocal(await api.sessions.openRecent(descriptor), retry);
 			} catch (error) {
-				setStartupError(error instanceof Error ? error.message : String(error));
+				reportStartupFailure(error, retry);
 			}
 		},
-		[api, activateLocal],
+		[api, activateLocal, reportStartupFailure],
 	);
 
 	const selectSession = useCallback(
 		async (id: string) => {
-			setStartupError("");
+			const retry = () => void selectSession(id);
+			setStartupFailure(null);
 			try {
 				await api.sessions.select(id);
 				setRoute({ kind: "chat" });
 			} catch (error) {
-				setStartupError(error instanceof Error ? error.message : String(error));
+				reportStartupFailure(error, retry);
 			}
 		},
-		[api],
+		[api, reportStartupFailure],
 	);
 
 	const closeSession = useCallback(
@@ -216,8 +238,8 @@ function App() {
 			onOpenDirectory={openDirectory}
 			onOpenSession={openRecent}
 			onCloseSession={closeSession}
-			startupError={startupError}
-			onRetryStartup={() => void openLaunchProject()}
+			startupError={startupFailure?.message}
+			onRetryStartup={startupFailure?.retry}
 		/>
 	);
 }

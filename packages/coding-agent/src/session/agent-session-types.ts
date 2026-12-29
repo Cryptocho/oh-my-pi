@@ -538,6 +538,13 @@ export interface PromptOptions {
 	 */
 	onPromptAdmitted?: () => void;
 	/**
+	 * Called synchronously once this prompt is accepted for delivery: after a
+	 * successful queue insertion while a run is active, or after preflight and
+	 * a successful agent turn claim while idle. Not called for drops, preflight
+	 * refusals, or failed claims.
+	 */
+	onPromptAccepted?: () => void;
+	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
 	 * pushed (its hidden companions, then the prompt), so a caller can tell them
@@ -604,6 +611,8 @@ export interface FollowUpOptions {
 	remoteSenderIsOwner?: boolean;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Called synchronously once the follow-up is accepted on its queue. See {@link PromptOptions.onPromptAccepted}. */
+	onPromptAccepted?: PromptOptions["onPromptAccepted"];
 }
 
 /** Options for AgentSession.steer(). */
@@ -624,6 +633,8 @@ export interface SteerOptions {
 	remoteSenderIsOwner?: boolean;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Called synchronously once the steer is accepted on its queue. See {@link PromptOptions.onPromptAccepted}. */
+	onPromptAccepted?: PromptOptions["onPromptAccepted"];
 }
 
 /** Options for AgentSession.sendUserMessage(). */
@@ -642,6 +653,8 @@ export interface SendUserMessageOptions {
 	remoteSenderIsOwner?: boolean;
 	/** Called with queued messages so their owner can withdraw them before delivery. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Called synchronously once the message is accepted for delivery. See {@link PromptOptions.onPromptAccepted}. */
+	onPromptAccepted?: PromptOptions["onPromptAccepted"];
 }
 
 /** Result from cycleModel(). */
