@@ -56,6 +56,7 @@ void main() {
     'rolling snapshot eviction keeps messages and exposes the new older cursor',
     () async {
       final harness = _Harness();
+      final blocksView = harness.controller.blocks;
       try {
         await harness.controller.start();
         harness.client.emit(
@@ -92,7 +93,8 @@ void main() {
           },
         });
 
-        expect(harness.controller.blocks, hasLength(101));
+        expect(identical(blocksView, harness.controller.blocks), isTrue);
+        expect(blocksView, hasLength(101));
         expect(harness.controller.blocks.first.blockId, 'block-0');
         expect(harness.controller.blocks.last.blockId, 'block-100');
         expect(
@@ -107,6 +109,22 @@ void main() {
           'before': 'cursor-before-window',
           'limit': 50,
         });
+        final historyRequest = harness.client.requests['history']!;
+        harness.client.emit({
+          'v': 1,
+          'type': 'delivery',
+          'instanceId': harness.instance.instanceId,
+          'payload': {
+            'type': 'history',
+            'id': historyRequest['id'],
+            'sessionId': harness.instance.status.sessionId,
+            'branchRevision': 7,
+            'blocks': [_block('older', 'Message before the window')],
+          },
+        });
+        expect(identical(blocksView, harness.controller.blocks), isTrue);
+        expect(blocksView.first.blockId, 'older');
+        expect(blocksView, hasLength(102));
       } finally {
         harness.dispose();
       }

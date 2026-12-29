@@ -170,6 +170,7 @@ class _SessionPageState extends State<SessionPage> {
   String _lastComposerText = '';
   String? _transferProgress;
   int _cachedAttachmentBytes = 0;
+  int _attachmentGeneration = 0;
   bool _sending = false;
   bool _todosExpanded = false;
   bool _subagentsExpanded = false;
@@ -408,6 +409,7 @@ class _SessionPageState extends State<SessionPage> {
       _firstBlock = null;
       _openRuns.clear();
       _followLatest = true;
+      _attachmentGeneration++;
       _attachmentCache.clear();
       _attachmentLoads.clear();
       _cachedAttachmentBytes = 0;
@@ -462,6 +464,10 @@ class _SessionPageState extends State<SessionPage> {
   @override
   void dispose() {
     _imaginePendingTimer?.cancel();
+    _attachmentGeneration++;
+    _attachmentCache.clear();
+    _attachmentLoads.clear();
+    _cachedAttachmentBytes = 0;
     final route = _registeredRoute;
     if (route != null) {
       SessionPage.unregisterOpenRoute(
@@ -1098,12 +1104,14 @@ class _SessionPageState extends State<SessionPage> {
     if (existing != null) return existing;
 
     final targetSession = _session.sessionId;
+    final generation = _attachmentGeneration;
     late final Future<ImageDownload> load;
     load = _session
         .fetchAttachment(id)
         .then((data) {
           if (mounted &&
               _session.sessionId == targetSession &&
+              generation == _attachmentGeneration &&
               data.size <= 16 * 1024 * 1024) {
             while (_cachedAttachmentBytes + data.size > 16 * 1024 * 1024 &&
                 _attachmentCache.isNotEmpty) {

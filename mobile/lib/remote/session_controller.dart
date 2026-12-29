@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -63,8 +64,9 @@ class SessionController extends ChangeNotifier {
   bool controlOpenKnown = false;
   bool controlOpenPending = false;
   final List<RemoteBlock> _blocks = [];
-  final List<RemoteBlock> _projectionBlocks = [];
-  List<RemoteBlock> get blocks => List.unmodifiable(_blocks);
+  late final List<RemoteBlock> _blocksView = UnmodifiableListView(_blocks);
+  final List<String> _projectionBlockIds = [];
+  List<RemoteBlock> get blocks => _blocksView;
   final Map<String, String> actionStates = {};
   final Set<String> _confirmedActionIds = {};
   final Map<String, _ActionTransfers> _actionTransfers = {};
@@ -215,7 +217,7 @@ class SessionController extends ChangeNotifier {
     controlOpenKnown = false;
     controlOpenPending = false;
     _blocks.clear();
-    _projectionBlocks.clear();
+    _projectionBlockIds.clear();
     _blockTextLoads.clear();
     _transientExpiryTimer?.cancel();
     _transientExpiryTimer = null;
@@ -558,6 +560,7 @@ class SessionController extends ChangeNotifier {
     controlOpenKnown = false;
     controlOpenPending = false;
     _blocks.clear();
+    _projectionBlockIds.clear();
     _blockTextLoads.clear();
     _transientExpiryTimer?.cancel();
     _transientExpiryTimer = null;
@@ -664,30 +667,27 @@ class SessionController extends ChangeNotifier {
   }
 
   int? _snapshotOverlapStart(
-    List<RemoteBlock> previous,
+    List<String> previousIds,
     List<RemoteBlock> incoming,
   ) {
     final incomingIndices = <String, int>{
       for (var index = 0; index < incoming.length; index++)
         incoming[index].blockId: index,
     };
-    final shared = <(int, int)>[];
-    for (var index = 0; index < previous.length; index++) {
-      final incomingIndex = incomingIndices[previous[index].blockId];
-      if (incomingIndex != null) shared.add((index, incomingIndex));
-    }
-    if (shared.isEmpty) return null;
-    final first = shared.first;
+    int? firstIndex;
     var previousIncomingIndex = -1;
-    for (final pair in shared) {
-      if (pair.$2 <= previousIncomingIndex) return null;
-      previousIncomingIndex = pair.$2;
+    for (var index = 0; index < previousIds.length; index++) {
+      final incomingIndex = incomingIndices[previousIds[index]];
+      if (incomingIndex == null) continue;
+      if (incomingIndex <= previousIncomingIndex) return null;
+      firstIndex ??= index;
+      previousIncomingIndex = incomingIndex;
     }
-    return first.$1;
+    return firstIndex;
   }
 
   bool _isRollingProjectionEviction(
-    List<RemoteBlock> projected,
+    List<String> projected,
     Set<String> removed,
     List<RemoteBlock> updates,
   ) {
@@ -698,19 +698,18 @@ class SessionController extends ChangeNotifier {
     }
     var prefixLength = 0;
     while (prefixLength < projected.length &&
-        removed.contains(projected[prefixLength].blockId)) {
+        removed.contains(projected[prefixLength])) {
       prefixLength++;
     }
     if (prefixLength != removed.length) return false;
-    final projectedIds = projected.map((block) => block.blockId).toSet();
-    return updates.any((block) => !projectedIds.contains(block.blockId));
+    return updates.any((block) => !projected.contains(block.blockId));
   }
 
   void _applySnapshot(RemoteSnapshot next) {
     if (next.sessionId.isEmpty) return;
     final switchedSession = next.sessionId != sessionId;
     final previousBranchRevision = branchRevision;
-    final previousBlocks = List<RemoteBlock>.of(_blocks);
+    final previousBlocks = _blocks;
     final previousBefore = before;
     final previousRewindPoints = rewindPoints;
     final keepHistory =
@@ -757,39 +756,41 @@ class SessionController extends ChangeNotifier {
     controlRequests = next.controlRequests;
     final nextIds = next.blocks.map((block) => block.blockId).toSet();
     final overlapIndex = keepHistory
-        ? _snapshotOverlapStart(_projectionBlocks, next.blocks)
+        ? _snapshotOverlapStart(_projectionBlockIds, next.blocks)
         : null;
     final sharedBlockId = overlapIndex == null
         ? null
-        : _projectionBlocks[overlapIndex].blockId;
+        : _projectionBlockIds[overlapIndex];
     final sharedIndex = sharedBlockId == null
         ? -1
         : previousBlocks.indexWhere((block) => block.blockId == sharedBlockId);
-    final retainedOlder = sharedIndex < 0
-        ? const <RemoteBlock>[]
-        : previousBlocks
-              .take(sharedIndex)
-              .where((block) => !nextIds.contains(block.blockId))
-              .toList(growable: false);
-    final hasRetainedHistory = keepHistory && retainedOlder.isNotEmpty;
-    final previousById = keepHistory
-        ? {for (final block in previousBlocks) block.blockId: block}
-        : const <String, RemoteBlock>{};
+    final previousById = <String, RemoteBlock>{};
+    if (keepHistory) {
+      for (final block in previousBlocks) {
+        if (nextIds.contains(block.blockId)) previousById[block.blockId] = block;
+      }
+    }
     final nextBlocks = next.blocks.map((block) {
       final previous = previousById[block.blockId];
-      return previous == null
-          ? block
-          : _mergeIncomingBlockText(previous, block);
-    });
-    _blocks
+      return previous == null ? block : _mergeIncomingBlockText(previous, block);
+    }).toList(growable: false);
+    var retainedCount = 0;
+    final retainedIds = <String>{};
+    if (sharedIndex >= 0) {
+      for (var index = 0; index < sharedIndex; index++) {
+        final block = previousBlocks[index];
+        if (nextIds.contains(block.blockId)) continue;
+        _blocks[retainedCount++] = block;
+        retainedIds.add(block.blockId);
+      }
+    }
+    final hasRetainedHistory = keepHistory && retainedCount > 0;
+    _blocks.length = retainedCount;
+    _blocks.addAll(nextBlocks);
+    _projectionBlockIds
       ..clear()
-      ..addAll(retainedOlder)
-      ..addAll(nextBlocks);
-    _projectionBlocks
-      ..clear()
-      ..addAll(next.blocks);
+      ..addAll(next.blocks.map((block) => block.blockId));
     if (hasRetainedHistory) {
-      final retainedIds = retainedOlder.map((block) => block.blockId).toSet();
       final retainedPoints = previousRewindPoints.where(
         (point) => retainedIds.contains(point.blockId),
       );
@@ -834,12 +835,7 @@ class SessionController extends ChangeNotifier {
       return;
     }
     seq = nextSeq;
-    final previousProjectionIds = _projectionBlocks
-        .map((block) => block.blockId)
-        .toSet();
-    final hadRetainedHistory = _blocks.any(
-      (block) => !previousProjectionIds.contains(block.blockId),
-    );
+    final hadRetainedHistory = _blocks.length > _projectionBlockIds.length;
     if (payload['fastModeActive'] is bool) {
       fastModeActive.value = payload['fastModeActive']! as bool;
     }
@@ -861,7 +857,7 @@ class SessionController extends ChangeNotifier {
               .toList(growable: false)
         : const <RemoteBlock>[];
     final rollingEviction = _isRollingProjectionEviction(
-      _projectionBlocks,
+      _projectionBlockIds,
       removed,
       incomingBlocks,
     );
@@ -869,10 +865,8 @@ class SessionController extends ChangeNotifier {
       _blocks.removeWhere((block) => removed.contains(block.blockId));
     }
     for (final block in incomingBlocks) {
-      final index = _blocks.indexWhere(
-        (value) => value.blockId == block.blockId,
-      );
-      if (index == -1) {
+      final index = _blocks.indexWhere((value) => value.blockId == block.blockId);
+      if (index < 0) {
         _blocks.add(block);
         _hydrateBlockText(block);
       } else {
@@ -881,18 +875,14 @@ class SessionController extends ChangeNotifier {
         _hydrateBlockText(merged);
       }
     }
-    final projected = <String, RemoteBlock>{
-      for (final block in _projectionBlocks) block.blockId: block,
-    };
-    for (final blockId in removed) {
-      projected.remove(blockId);
-    }
+    final projected = <String>{..._projectionBlockIds};
+    projected.removeAll(removed);
     for (final block in incomingBlocks) {
-      projected[block.blockId] = block;
+      projected.add(block.blockId);
     }
-    _projectionBlocks
+    _projectionBlockIds
       ..clear()
-      ..addAll(projected.values);
+      ..addAll(projected);
     final nextBefore = payload['before'];
     if (nextBefore is String && before == null && !hadRetainedHistory) {
       before = nextBefore;
@@ -1152,15 +1142,17 @@ class SessionController extends ChangeNotifier {
         .whereType<Map>()
         .map((item) => RemoteBlock.fromJson(asJsonMap(item)))
         .toList();
-    final existing = _blocks.map((block) => block.blockId).toSet();
     final addedIds = <String>{};
     final added = older
         .where(
           (block) =>
-              !existing.contains(block.blockId) && addedIds.add(block.blockId),
+              !_blocks.any((existing) => existing.blockId == block.blockId) &&
+              addedIds.add(block.blockId),
         )
         .toList(growable: false);
-    _blocks.insertAll(0, added);
+    if (added.isNotEmpty) {
+      _blocks.insertAll(0, added);
+    }
     if (payload['rewindPoints'] is List) {
       final olderPoints = (payload['rewindPoints'] as List)
           .whereType<Map>()
@@ -2160,6 +2152,15 @@ class SessionController extends ChangeNotifier {
     _transientExpiryTimer?.cancel();
     _actionTransfers.clear();
     _blockTextLoads.clear();
+    for (final waiter in _blockTextWaiters) {
+      if (!waiter.isCompleted) waiter.complete();
+    }
+    _blockTextWaiters.clear();
+    _blocks.clear();
+    _projectionBlockIds.clear();
+    rewindPoints = const [];
+    transients = const [];
+    snapshot = null;
     app.removeListener(_onAppStateChanged);
     unawaited(_subscription?.cancel());
     unawaited(_connectionSubscription?.cancel());

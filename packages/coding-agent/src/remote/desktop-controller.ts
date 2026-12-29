@@ -569,7 +569,7 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 }
 
 function sameJson(left: unknown, right: unknown): boolean {
-	return JSON.stringify(left) === JSON.stringify(right);
+	return Bun.deepEquals(left, right);
 }
 
 function truncateUtf8(value: string, maxBytes: number): string {

@@ -1,7 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import type { DesktopBridge } from "../bridge";
 import { RendererSessionManager } from "./session-manager";
-import type { SessionConnection, SessionDescriptor, SessionEvent, SessionSnapshot, TranscriptStore } from "./session";
+import type {
+	SessionConnection,
+	SessionDescriptor,
+	SessionEvent,
+	SessionSnapshot,
+	TranscriptMessage,
+	TranscriptStore,
+} from "./session";
 import { TranscriptStore as SharedTranscriptStore } from "./session";
 
 const RECENT_KEY = "omp.desktop.recent-sessions.v1";
@@ -79,6 +86,37 @@ function connection(transcript: TranscriptStore, item: SessionDescriptor) {
 }
 
 describe("RendererSessionManager local history", () => {
+	it("removes older blocks without moving the visible transcript window", async () => {
+		const transcript = new SharedTranscriptStore();
+		const entries: TranscriptMessage[] = Array.from({ length: 250 }, (_, index): TranscriptMessage => {
+			const id = "message-" + index;
+			return { id, source: "remote", message: { blockId: id, kind: "user" as const, text: id }, status: "history" };
+		});
+		transcript.replace("remote-session", entries);
+		await transcript.loadOlder("remote-session");
+		const visibleBefore = transcript.getMessageIds("remote-session");
+		transcript.remove("remote-session", ["message-0"]);
+		expect(transcript.getMessageIds("remote-session")).toEqual(visibleBefore);
+		expect(transcript.getMessage("remote-session", "message-0")).toBeUndefined();
+	});
+
+	it("clears the older-history flag when local rows shrink to the visible window", async () => {
+		const transcript = new SharedTranscriptStore();
+		const entries: TranscriptMessage[] = Array.from({ length: 101 }, (_, index): TranscriptMessage => {
+			const id = "message-" + index;
+			return { id, source: "remote", message: { blockId: id, kind: "user" as const, text: id }, status: "history" };
+		});
+		transcript.replace("remote-session", entries);
+		expect(transcript.hasOlder("remote-session")).toBe(true);
+		let notifications = 0;
+		transcript.subscribeMessageIds("remote-session", () => notifications++);
+		transcript.remove("remote-session", ["message-0"]);
+		expect(transcript.getMessageIds("remote-session")).toHaveLength(100);
+		expect(transcript.hasOlder("remote-session")).toBe(false);
+		expect(notifications).toBe(1);
+		await expect(transcript.loadOlder("remote-session")).resolves.toBe(false);
+	});
+
 	it("keeps v1 recent records visible, archives by project and session, and restores across restarts", () => {
 		const storage = new MemoryStorage();
 		storage.setItem(
@@ -108,7 +146,11 @@ describe("RendererSessionManager local history", () => {
 		const archived = restarted.archived()[0];
 		if (!archived) throw new Error("archived record did not survive restart");
 		expect(restarted.restore(archived)).toBe(true);
-		expect(manager(storage).recent().map(item => [item.projectId, item.sessionId])).toEqual([
+		expect(
+			manager(storage)
+				.recent()
+				.map(item => [item.projectId, item.sessionId]),
+		).toEqual([
 			["project-a", "session-a"],
 			["project-a", "session-b"],
 			["project-b", "session-a"],
@@ -166,7 +208,10 @@ describe("RendererSessionManager local history", () => {
 
 	it("replaces a requested legacy row with the canonical RPC id instead of leaving a duplicate", async () => {
 		const storage = new MemoryStorage();
-		storage.setItem(RECENT_KEY, JSON.stringify([{ projectId: "project-a", sessionId: "legacy-id", title: "旧名称" }]));
+		storage.setItem(
+			RECENT_KEY,
+			JSON.stringify([{ projectId: "project-a", sessionId: "legacy-id", title: "旧名称" }]),
+		);
 		const sharedTranscript = new SharedTranscriptStore();
 		const sessions = manager(storage, sharedTranscript);
 		const live = connection(sharedTranscript, descriptor("project-a", "legacy-id", "当前会话"));

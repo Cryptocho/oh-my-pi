@@ -305,6 +305,16 @@ function base64ByteLength(data: string): number | undefined {
 	return size > 0 ? size : undefined;
 }
 
+function blockIdFromAttachmentId(sessionId: string, attachmentId: string): string | undefined {
+	const prefix = `${sessionId}:`;
+	if (!attachmentId.startsWith(prefix) || attachmentId.startsWith("attachment:")) return undefined;
+	const separator = attachmentId.lastIndexOf(":");
+	if (separator < prefix.length) return undefined;
+	const imageIndex = attachmentId.slice(separator + 1);
+	if (!/^(0|[1-9]\d*)$/.test(imageIndex)) return undefined;
+	return attachmentId.slice(prefix.length, separator);
+}
+
 function truncateUtf8(value: string, maxBytes: number): string {
 	let bytes = 0;
 	let result = "";
@@ -317,6 +327,12 @@ function truncateUtf8(value: string, maxBytes: number): string {
 	return result;
 }
 
+interface RemoteAttachmentLocator {
+	blockId: string;
+	messageId: string;
+	attachmentMessageId?: string;
+}
+
 interface RemoteBlockTextSource {
 	message: AgentMessage;
 	messageId: string;
@@ -325,6 +341,7 @@ interface RemoteBlockTextSource {
 	cachedBlock?: RemoteBlock;
 	cacheable?: boolean;
 	attachmentMessage?: AgentMessage;
+	attachmentMessageId?: string;
 }
 
 /** Adapt a real AgentSession to the controller's narrow, testable host contract. */
@@ -333,7 +350,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	let projectedBranchRevision = session.sessionManager.branchNavigationRevision ?? 0;
 	let projectionBranchRevision = projectedBranchRevision;
 	const attachments = new Map<string, { mime: string; data: string }>();
-	const attachmentSources = new Map<string, { blockId: string; source: RemoteBlockTextSource }>();
+	const attachmentSources = new Map<string, RemoteAttachmentLocator>();
 	let cachedAttachmentBytes = 0;
 	const cacheAttachment = (id: string, image: { mime: string; data: string }): void => {
 		const size = base64ByteLength(image.data);
@@ -560,8 +577,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	): void => {
 		if (sessionId !== projectedSessionId) {
 			projectedSessionId = sessionId;
-			attachments.clear();
 			attachmentSources.clear();
+			attachments.clear();
 			cachedAttachmentBytes = 0;
 			blockTextSources.clear();
 			clearCachedMessageProjections();
@@ -605,17 +622,9 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		projectedBranchView = branch;
 	};
 	const rememberProjectionAttachments = (
-		blocks: readonly RemoteBlock[],
 		projectedAttachments: ReadonlyMap<string, { mime: string; data: string }>,
 	): void => {
 		for (const [id, image] of projectedAttachments) cacheAttachment(id, image);
-		for (const block of blocks) {
-			const source = blockTextSources.get(block.blockId);
-			if (!source || !block.attachments?.length) continue;
-			for (const attachment of block.attachments) {
-				attachmentSources.set(attachment.attachmentId, { blockId: block.blockId, source });
-			}
-		}
 	};
 	const observeStreamEvent = (event: AgentSessionEvent): void => {
 		const sessionId = session.sessionManager.getSessionId();
@@ -1089,7 +1098,9 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 						(entry.type === "custom_message" || entry.type === "custom") &&
 						entry.customType === message.customType &&
 						Date.parse(entry.timestamp) === message.timestamp &&
-						(entry.type === "custom" || JSON.stringify(entry.content) === JSON.stringify(message.content)),
+						(entry.type === "custom" ||
+							entry.content === message.content ||
+							JSON.stringify(entry.content) === JSON.stringify(message.content)),
 				);
 				if (matchingIndex >= 0) {
 					const source = customEntries[matchingIndex]!;
@@ -1141,7 +1152,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 									candidate.role === "custom" &&
 									candidate.customType === message.customType &&
 									candidate.timestamp === message.timestamp &&
-									JSON.stringify(candidate.content) === JSON.stringify(message.content),
+									(candidate.content === message.content ||
+										JSON.stringify(candidate.content) === JSON.stringify(message.content)),
 							)
 						: undefined;
 				const stableId =
@@ -1170,10 +1182,10 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				messageEntryIds,
 				cachedMessages: session.obfuscator?.obfuscates() ? undefined : cachedMessageProjections,
 				renderMessageIds,
-				rewindPointForEntry: (entryId, blockId) => getPointHandle(sessionId, entryId, blockId),
 				streaming: includeLive && session.isStreaming,
 				runningToolCallIds: includeLive ? runningToolCallIds : undefined,
 				partialToolCallIds: includeLive ? projectedPartialToolCallIds : undefined,
+				rewindPointForEntry: (entryId, blockId) => getPointHandle(sessionId, entryId, blockId),
 				obfuscator: session.obfuscator,
 				taskResultMode: "receipt",
 				beforeBlockId: blockBefore,
@@ -1188,14 +1200,34 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 						branchRevision,
 						cold: !liveMessages.includes(message),
 						cacheable,
-						...(attachmentMessage ? { attachmentMessage } : {}),
+						...(attachmentMessage
+							? {
+									attachmentMessage,
+									attachmentMessageId:
+										sourceEntryIds.get(attachmentMessage) ?? messageIds.get(attachmentMessage),
+								}
+							: {}),
 					});
 				},
 			});
 			for (const block of projection.blocks) {
 				const source = sources.get(block.blockId);
 				if (source) {
-					blockTextSources.set(block.blockId, source);
+					if (block.attachments?.length) {
+						for (const attachment of block.attachments) {
+							if (
+								!attachment.attachmentId.startsWith("attachment:") &&
+								(source.attachmentMessage === undefined || source.attachmentMessage === source.message)
+							)
+								continue;
+							attachmentSources.set(attachment.attachmentId, {
+								blockId: block.blockId,
+								messageId: source.messageId,
+								...(source.attachmentMessageId ? { attachmentMessageId: source.attachmentMessageId } : {}),
+							});
+						}
+					}
+					if (!source.cold) blockTextSources.set(block.blockId, source);
 					if (source.cacheable && source.cold && !session.obfuscator?.obfuscates()) {
 						cacheProjectedMessage(
 							source.message,
@@ -1242,7 +1274,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 							branchLength: entries.length,
 						})
 					: undefined;
-		rememberProjectionAttachments(projection.blocks, projection.attachments);
+		rememberProjectionAttachments(projection.attachments);
 		return { ...projection, before, branchRevision };
 	};
 
@@ -1509,11 +1541,14 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		const entry = entries.find(
 			(candidate, index) =>
 				index >= resetStart &&
-				candidate.type === "message" &&
+				(candidate.type === "message" || candidate.type === "custom_message") &&
 				(blockId === candidate.id || blockId.startsWith(`${candidate.id}:`)),
 		);
 		if (entry?.type === "message") {
 			return { message: entry.message, messageId: entry.id, branchRevision, cold: true };
+		}
+		if (entry?.type === "custom_message") {
+			return { message: customMessageFromEntry(entry), messageId: entry.id, branchRevision, cold: true };
 		}
 		const match = /^m:(0|[1-9]\d*)(?::|$)/.exec(blockId);
 		if (match) {
@@ -1535,6 +1570,51 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		return undefined;
 	};
 
+	const messageForAttachmentEntry = (messageId: string): AgentMessage | undefined => {
+		const entry = session.sessionManager.getEntry(messageId);
+		if (entry?.type === "message") return entry.message;
+		if (entry?.type === "custom_message") return customMessageFromEntry(entry);
+		return session.messages.find(message => stableMessageIds.get(message) === messageId);
+	};
+	const projectAttachmentFromLocator = (
+		attachmentId: string,
+		locator: RemoteAttachmentLocator,
+	): { mime: string; data: string } | undefined =>
+		readColdTransiently(() => {
+			const attachmentMessageId = locator.attachmentMessageId ?? locator.messageId;
+			const attachmentMessage = messageForAttachmentEntry(attachmentMessageId);
+			if (!attachmentMessage) return undefined;
+			const wireMessageId = attachmentMessage.role === "toolResult" ? locator.blockId : attachmentMessageId;
+			return projectRemoteMessages({
+				sessionId: session.sessionManager.getSessionId(),
+				messages: [attachmentMessage],
+				messageIds: new Map([[attachmentMessage, wireMessageId]]),
+				taskResultMode: "receipt",
+				obfuscator: session.obfuscator,
+				targetBlockId: locator.blockId,
+			}).attachments.get(attachmentId);
+		});
+
+	const projectAttachmentFromSource = (
+		attachmentId: string,
+		blockId: string,
+		source: RemoteBlockTextSource,
+		branchRevision: number,
+	): { mime: string; data: string } | undefined => {
+		if (source.branchRevision !== branchRevision) return undefined;
+		const attachmentMessage = source.attachmentMessage ?? source.message;
+		const attachmentMessageId = attachmentMessage.role === "toolResult" ? blockId : source.messageId;
+		const project = () =>
+			projectRemoteMessages({
+				sessionId: session.sessionManager.getSessionId(),
+				messages: [attachmentMessage],
+				messageIds: new Map([[attachmentMessage, attachmentMessageId]]),
+				taskResultMode: "receipt",
+				obfuscator: session.obfuscator,
+				targetBlockId: blockId,
+			}).attachments.get(attachmentId);
+		return source.cold ? readColdTransiently(project) : project();
+	};
 	return {
 		getSessionId: () => session.sessionManager.getSessionId(),
 		getStatus,
@@ -1553,13 +1633,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			const projection = recentTranscriptProjection(REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW);
 			const queued = session.getQueuedMessages?.();
 			return {
-				blocks: projection.blocks.map(block => ({
-					...block,
-					attachments: block.attachments?.filter(
-						attachment =>
-							attachments.has(attachment.attachmentId) || attachmentSources.has(attachment.attachmentId),
-					),
-				})),
+				blocks: projection.blocks,
 				branchRevision: projection.branchRevision,
 				queuedMessages: {
 					steering: queued?.steering.map(redact) ?? [],
@@ -1665,7 +1739,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 										branchLength: cursor.branchLength,
 									})
 								: undefined;
-					rememberProjectionAttachments(page.blocks, page.attachments);
+					rememberProjectionAttachments(page.attachments);
 					return {
 						blocks: page.blocks,
 						rewindPoints: page.rewindPoints,
@@ -1725,22 +1799,17 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			);
 			let image = attachments.get(attachmentId);
 			if (!image) {
-				const reference = attachmentSources.get(attachmentId);
-				if (!reference || reference.source.branchRevision !== projectionBranchRevision) return undefined;
-				const attachmentMessage = reference.source.attachmentMessage ?? reference.source.message;
-				// Standalone tool-result projections use the containing block ID; direct images keep the original message ID.
-				const attachmentMessageId =
-					attachmentMessage.role === "toolResult" ? reference.blockId : reference.source.messageId;
-				const project = () =>
-					projectRemoteMessages({
-						sessionId: session.sessionManager.getSessionId(),
-						messages: [attachmentMessage],
-						messageIds: new Map([[attachmentMessage, attachmentMessageId]]),
-						taskResultMode: "receipt",
-						obfuscator: session.obfuscator,
-						targetBlockId: reference.blockId,
-					}).attachments.get(attachmentId);
-				image = reference.source.cold ? readColdTransiently(project) : project();
+				const currentSessionId = session.sessionManager.getSessionId();
+				const branchRevision = projectionBranchRevision;
+				const resetStart = resetStartFor(entries);
+				const locator = attachmentSources.get(attachmentId);
+				const blockId = blockIdFromAttachmentId(currentSessionId, attachmentId) ?? locator?.blockId;
+				if (locator) image = projectAttachmentFromLocator(attachmentId, locator);
+				if (!image && blockId) {
+					const source =
+						blockTextSources.get(blockId) ?? resolveBlockTextSource(blockId, branchRevision, entries, resetStart);
+					if (source) image = projectAttachmentFromSource(attachmentId, blockId, source, branchRevision);
+				}
 				if (image) cacheAttachment(attachmentId, image);
 			}
 			if (!image || !Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length <= 0)

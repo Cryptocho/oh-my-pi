@@ -319,6 +319,40 @@ export class TranscriptStore {
 		for (const entry of changedEntries) this.#notifyMessage(session, entry.id, entry);
 	}
 
+	remove(sessionId: SessionId, messageIds: readonly MessageId[]): void {
+		if (messageIds.length === 0) return;
+		const session = this.#sessions.get(sessionId);
+		if (!session) return;
+		const removed = new Set(messageIds);
+		const previousVisible = session.ids;
+		const previousVisibleStart = session.visibleStart;
+		const previousHasOlder = previousVisibleStart > 0 || session.hasOlder;
+		let visibleRemoved = 0;
+		let write = 0;
+		let changed = false;
+		for (let read = 0; read < session.allIds.length; read++) {
+			const id = session.allIds[read]!;
+			if (!removed.has(id)) {
+				session.allIds[write++] = id;
+				continue;
+			}
+			removed.delete(id);
+			if (read < previousVisibleStart) visibleRemoved++;
+			changed = true;
+			session.entries.delete(id);
+			this.#notifyMessage(session, id, undefined);
+		}
+		session.allIds.length = write;
+		if (!changed) return;
+		session.visibleStart = session.followingLatest
+			? Math.max(0, session.allIds.length - TRANSCRIPT_WINDOW_SIZE)
+			: Math.max(0, previousVisibleStart - visibleRemoved);
+		session.ids = this.#visibleIds(session);
+		session.hasOlder = session.loadOlder !== undefined || session.visibleStart > 0;
+		const hasOlderChanged = previousHasOlder !== (session.hasOlder || session.visibleStart > 0);
+		if (hasOlderChanged || !this.#sameIds(previousVisible, session.ids)) this.#notifyIds(session);
+	}
+
 	prepend(sessionId: SessionId, entries: readonly TranscriptMessage[], hasOlder: boolean): void {
 		const session = this.#session(sessionId);
 		const previousVisible = session.ids;
@@ -328,7 +362,7 @@ export class TranscriptStore {
 			session.entries.set(entry.id, entry);
 		}
 		if (added.length > 0) {
-			session.allIds = [...added, ...session.allIds];
+			session.allIds.unshift(...added);
 			session.visibleStart = Math.max(0, session.visibleStart - added.length);
 		}
 		session.ids = this.#visibleIds(session);

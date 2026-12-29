@@ -280,6 +280,7 @@ describe("RemoteDataAdapter", () => {
 					sessionId: tuple.sessionId,
 					seq: 2,
 					todos: [{ id: "todo-2", text: "Review result", status: "pending" }],
+					blocks: [{ blockId: "user-session-a", kind: "user", text: "Updated message." }],
 					fastModeActive: true,
 					globalFastModeEnabled: true,
 				},
@@ -290,6 +291,9 @@ describe("RemoteDataAdapter", () => {
 		if (updatedSnapshot?.kind === "remote") {
 			expect(updatedSnapshot.todos[0]?.id).toBe("todo-2");
 			expect(updatedSnapshot).toMatchObject({ fastModeActive: true, globalFastModeEnabled: true });
+			expect(transcript.getMessage(connection.descriptor.id, "user-session-a")?.message).toMatchObject({
+				text: "Updated message.",
+			});
 		}
 		await expect(connection.commands.runCommand("globalfast", "off")).resolves.toBe(acceptedMessage);
 		await connection.commands.runCommand("fast", "on");

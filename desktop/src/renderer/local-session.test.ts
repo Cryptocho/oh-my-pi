@@ -74,6 +74,7 @@ function createBridge(
 	slashAckOnly = false,
 	requestedSessionId = "session-local-1",
 	reportedSessionId = requestedSessionId,
+	initialHistory: AgentMessage[] = [{ role: "user", content: "Existing local history", timestamp: 1 }],
 ) {
 	const handlers = new Set<(frame: RpcDesktopFrame) => void>();
 	const sent: Array<RpcCommand | RpcExtensionUIResponse> = [];
@@ -86,11 +87,7 @@ function createBridge(
 	let globalFastModeRevision = 0;
 	let pageBusySent = false;
 	let agentPromptId: string | undefined;
-	const historyMessage: AgentMessage = {
-		role: "user",
-		content: "Existing local history",
-		timestamp: 1,
-	};
+	const historyMessages = initialHistory;
 
 	const emit = (frame: RpcDesktopFrame) => {
 		for (const handler of handlers) handler(frame);
@@ -289,10 +286,10 @@ function createBridge(
 							});
 							return;
 						}
-						respond(command, { messages: [historyMessage], totalMessages: 1 });
+						respond(command, { messages: historyMessages, totalMessages: historyMessages.length });
 						return;
 					case "get_messages":
-						respond(command, { messages: [historyMessage] });
+						respond(command, { messages: historyMessages });
 						return;
 					default:
 						respond(command);
@@ -970,6 +967,178 @@ describe("LocalRpcSession RPC wire projection", () => {
 			state: "complete",
 			toolName: "read",
 			intent: "Inspect the entry point",
+		});
+	});
+
+	it("keeps background tool updates attached after the startup result", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		const call = {
+			type: "toolCall" as const,
+			id: "background-call",
+			name: "bash",
+			arguments: { command: "long-running" },
+		};
+		const callMessage = assistantMessage(12, [call]);
+		fake.emit({ type: "message_start", messageId: "background-message", message: callMessage });
+		fake.emit({ type: "message_end", messageId: "background-message", message: callMessage });
+		fake.emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
+		fake.emit({
+			type: "tool_execution_end",
+			toolCallId: call.id,
+			toolName: call.name,
+			result: {
+				content: [{ type: "text", text: "Started background work" }],
+				details: { async: { state: "running", jobId: "job-1", type: "bash" } },
+			},
+			isError: false,
+		});
+		const startupResult: AgentMessage = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: "Started background work" }],
+			details: { async: { state: "running", jobId: "job-1", type: "bash" } },
+			isError: false,
+			timestamp: Date.now(),
+		};
+		fake.emit({ type: "message_end", messageId: "background-result", message: startupResult });
+		fake.emit({
+			type: "tool_execution_update",
+			toolCallId: call.id,
+			toolName: call.name,
+			args: call.arguments,
+			partialResult: {
+				content: [{ type: "text", text: "Half complete" }],
+				details: { async: { state: "running", jobId: "job-1", type: "bash" } },
+			},
+		});
+		const sessionId = fake.connection.descriptor.id;
+		expect(
+			fake.connection.transcript.getMessage(sessionId, "local:assistant:12")?.toolActivities?.[call.id],
+		).toMatchObject({
+			state: "running",
+			partialResult: { content: [{ text: "Half complete" }] },
+		});
+		fake.emit({
+			type: "tool_execution_update",
+			toolCallId: call.id,
+			toolName: call.name,
+			args: call.arguments,
+			partialResult: {
+				content: [{ type: "text", text: "All done" }],
+				details: { async: { state: "completed", jobId: "job-1", type: "bash" } },
+			},
+		});
+		expect(
+			fake.connection.transcript.getMessage(sessionId, "local:assistant:12")?.toolActivities?.[call.id],
+		).toMatchObject({
+			state: "complete",
+			partialResult: { content: [{ text: "All done" }] },
+		});
+	});
+
+	it("keeps a completed task row available for a later wake", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		const call = {
+			type: "toolCall" as const,
+			id: "wakeable-task",
+			name: "task",
+			arguments: { task: "review" },
+		};
+		const callMessage = assistantMessage(13, [call]);
+		fake.emit({ type: "message_start", messageId: "wakeable-task-message", message: callMessage });
+		fake.emit({ type: "message_end", messageId: "wakeable-task-message", message: callMessage });
+		fake.emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
+		const details = (state: string) => ({ async: { state, jobId: "task-1", type: "task" } });
+		fake.emit({
+			type: "tool_execution_end",
+			toolCallId: call.id,
+			toolName: call.name,
+			result: { content: [{ type: "text", text: "Started" }], details: details("running") },
+		});
+		const startupResult: AgentMessage = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: "Started" }],
+			details: details("running"),
+			isError: false,
+			timestamp: Date.now(),
+		};
+		fake.emit({ type: "message_end", messageId: "wakeable-task-result", message: startupResult });
+		const update = (state: string, text: string) =>
+			fake.emit({
+				type: "tool_execution_update",
+				toolCallId: call.id,
+				toolName: call.name,
+				args: call.arguments,
+				partialResult: { content: [{ type: "text", text }], details: details(state) },
+			});
+		const sessionId = fake.connection.descriptor.id;
+		update("completed", "First run complete");
+		expect(
+			fake.connection.transcript.getMessage(sessionId, "local:assistant:13")?.toolActivities?.[call.id],
+		).toMatchObject({
+			state: "complete",
+		});
+		update("running", "Woken again");
+		expect(
+			fake.connection.transcript.getMessage(sessionId, "local:assistant:13")?.toolActivities?.[call.id],
+		).toMatchObject({
+			state: "running",
+			partialResult: { content: [{ text: "Woken again" }] },
+		});
+		update("completed", "Second run complete");
+		expect(
+			fake.connection.transcript.getMessage(sessionId, "local:assistant:13")?.toolActivities?.[call.id],
+		).toMatchObject({
+			state: "complete",
+			partialResult: { content: [{ text: "Second run complete" }] },
+		});
+	});
+
+	it("keeps completed task rows through history pruning for later wake updates", async () => {
+		const call = {
+			type: "toolCall" as const,
+			id: "historical-task",
+			name: "task",
+			arguments: { task: "review" },
+		};
+		const callMessage = assistantMessage(14, [call]);
+		const taskResult: AgentMessage = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: "Finished; available for wake" }],
+			details: { async: { state: "completed", jobId: "task-2", type: "task" } },
+			isError: false,
+			timestamp: 15,
+		};
+		const fake = createBridge(false, false, false, false, "session-local-1", "session-local-1", [
+			callMessage,
+			taskResult,
+		]);
+		await fake.connection.loadInitial();
+		const sessionId = fake.connection.descriptor.id;
+		const emitUpdate = (state: string, text: string) =>
+			fake.emit({
+				type: "tool_execution_update",
+				toolCallId: call.id,
+				toolName: call.name,
+				args: call.arguments,
+				partialResult: {
+					content: [{ type: "text", text }],
+					details: { async: { state, jobId: "task-2", type: "task" } },
+				},
+			});
+		emitUpdate("running", "Awake after resume");
+		expect(
+			fake.connection.transcript.getMessage(sessionId, "local:assistant:14")?.toolActivities?.[call.id],
+		).toMatchObject({
+			state: "running",
+			partialResult: { content: [{ text: "Awake after resume" }] },
 		});
 	});
 

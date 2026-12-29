@@ -660,8 +660,7 @@ export class RemoteDataAdapter {
 			let next = current;
 			let changed = false;
 			let refreshProjection = false;
-			const previousProjectionIds = new Set(record.projectionBlocks.map(block => block.blockId));
-			const hadRetainedHistory = record.blocks.some(block => !previousProjectionIds.has(block.blockId));
+			const hadRetainedHistory = record.blocks.length > record.projectionBlocks.length;
 			if (isObject(payload.status)) {
 				const status = remoteStatus(payload.status);
 				if (status?.sessionId === record.tuple.sessionId) {
@@ -690,22 +689,28 @@ export class RemoteDataAdapter {
 				for (const id of removeSet) projected.delete(id);
 				for (const block of updatedBlocks) projected.set(block.blockId, block);
 				record.projectionBlocks = [...projected.values()];
-				const blocks = rollingEviction
-					? mergeBlocks(record.blocks, updatedBlocks)
-					: mergeBlocks(
-							record.blocks.filter(block => !removeSet.has(block.blockId)),
-							updatedBlocks,
-						);
-				record.blocks = blocks;
+				if (removed.length > 0 && !rollingEviction) {
+					let write = 0;
+					for (const block of record.blocks) {
+						if (removeSet.has(block.blockId)) continue;
+						record.blocks[write++] = block;
+					}
+					record.blocks.length = write;
+				}
+				for (const block of updatedBlocks) {
+					const index = record.blocks.findIndex(existing => existing.blockId === block.blockId);
+					if (index < 0) {
+						record.blocks.push(block);
+					} else {
+						record.blocks[index] = block;
+					}
+				}
 				const entries = updatedBlocks.map(transcriptEntry);
 				if (removed.length > 0 && !rollingEviction) {
-					const allEntries = blocks.map(transcriptEntry);
-					record.transcript.replace(record.descriptor.id, allEntries, Boolean(record.before));
-					this.#emitSession(record, { type: "transcript.reset", entries: allEntries });
-				} else {
-					record.transcript.append(record.descriptor.id, entries);
-					this.#emitSession(record, { type: "transcript.append", entries });
+					record.transcript.remove(record.descriptor.id, removed);
 				}
+				record.transcript.append(record.descriptor.id, entries);
+				this.#emitSession(record, { type: "transcript.append", entries });
 				if (rollingEviction && !record.before && typeof payload.before !== "string") refreshProjection = true;
 				changed = true;
 			}
@@ -800,9 +805,11 @@ export class RemoteDataAdapter {
 			}
 			if (record.before !== before) return false;
 			const older = response.blocks.map(remoteBlock).filter(isDefined);
-			const known = new Set(record.blocks.map(block => block.blockId));
-			const page = older.filter(block => !known.has(block.blockId));
-			record.blocks = [...page, ...record.blocks];
+			const pageIds = new Set<string>();
+			const page = older.filter(
+				block => !record.transcript.getMessage(record.descriptor.id, block.blockId) && pageIds.add(block.blockId),
+			);
+			if (page.length > 0) record.blocks.unshift(...page);
 			const nextBefore = typeof response.before === "string" ? response.before : undefined;
 			record.before = nextBefore === before ? undefined : nextBefore;
 			record.transcript.setLoadOlder(
@@ -1363,12 +1370,6 @@ function computeComputers(instances: readonly RemoteInstanceInfo[]): RemoteCompu
 		});
 	}
 	return [...result.values()].sort((left, right) => left.computerId.localeCompare(right.computerId));
-}
-
-function mergeBlocks(existing: readonly RemoteBlock[], updates: readonly RemoteBlock[]): RemoteBlock[] {
-	const blocks = new Map(existing.map(block => [block.blockId, block]));
-	for (const block of updates) blocks.set(block.blockId, block);
-	return [...blocks.values()];
 }
 
 function mergeSnapshotBlocks(

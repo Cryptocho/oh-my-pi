@@ -33,7 +33,6 @@ import type {
 	SessionConnection,
 	SessionDescriptor,
 	SessionEvent,
-	SessionId,
 	SessionSnapshot,
 	TranscriptMessage,
 	TranscriptStore,
@@ -139,6 +138,24 @@ function isAssistantEntry(
 	return (
 		entry !== undefined && entry.source === "local" && "role" in entry.message && entry.message.role === "assistant"
 	);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asyncJobState(value: unknown): string | undefined {
+	if (!isRecord(value) || !isRecord(value.details)) return undefined;
+	const async = value.details.async;
+	if (!isRecord(async) || typeof async.jobId !== "string") return undefined;
+	return typeof async.state === "string" ? async.state : undefined;
+}
+
+function asyncJobType(value: unknown): string | undefined {
+	if (!isRecord(value) || !isRecord(value.details)) return undefined;
+	const async = value.details.async;
+	if (!isRecord(async) || typeof async.jobId !== "string") return undefined;
+	return typeof async.type === "string" ? async.type : undefined;
 }
 
 function isMessageLifecycleFrame(frame: RpcDesktopFrame): frame is MessageLifecycleFrame {
@@ -292,6 +309,12 @@ export class LocalRpcSession implements SessionConnection {
 		this.#failPendingSlashCommands(new Error("Session closed"));
 		this.transcript.clear(this.descriptor.id);
 		this.#snapshot = null;
+		this.#messageIds.clear();
+		this.#messageBoundaryById.clear();
+		this.#responseBoundaries.clear();
+		this.#toolRows.clear();
+		this.#bufferedFrames = [];
+		this.#asks.clear();
 		this.#listeners.clear();
 		if (this.#connectionId) await this.bridge.local.stop(this.#connectionId);
 	}
@@ -367,10 +390,10 @@ export class LocalRpcSession implements SessionConnection {
 					messageId = this.#rememberMessageId(item.frame.messageId, item.frame.message);
 				} else if (item.frame.type === "message_end") {
 					messageId ??= messageIdentity(item.frame.message, item.frame.messageId);
-					this.#messageIds.set(item.frame.messageId, messageId);
 				}
 				const pageBoundary = messageId === undefined ? undefined : this.#messageBoundaryById.get(messageId);
 				if (pageBoundary !== undefined && item.sequence <= pageBoundary) {
+					if (item.frame.type === "message_end") this.#messageIds.delete(item.frame.messageId);
 					continue;
 				}
 				this.#applyMessageFrame(item.frame);
@@ -379,6 +402,9 @@ export class LocalRpcSession implements SessionConnection {
 			if (this.#coveredByInitialSnapshot(item.frame, item.sequence)) continue;
 			this.#applyFrame(item.frame);
 		}
+		this.#pruneCompletedToolRows(messages);
+		this.#messageBoundaryById.clear();
+		this.#responseBoundaries.clear();
 		return this.#snapshot ?? snapshot;
 	}
 
@@ -464,6 +490,7 @@ export class LocalRpcSession implements SessionConnection {
 		this.#loading = true;
 		this.#responseBoundaries.clear();
 		let loaded = false;
+		let historyMessages: AgentMessage[] | undefined;
 		try {
 			const [state, desktopStatus, subagents, messages] = await Promise.all([
 				this.#data<RpcSessionState>({ type: "get_state" }),
@@ -472,6 +499,7 @@ export class LocalRpcSession implements SessionConnection {
 				this.#loadMessageHistory(),
 			]);
 			if (this.#closed) return;
+			historyMessages = messages;
 			this.#replaceTranscriptHistory(messages, state);
 			this.descriptor.sessionId = state.sessionId;
 			this.descriptor.title = state.sessionName || this.project.label;
@@ -510,6 +538,9 @@ export class LocalRpcSession implements SessionConnection {
 				}
 				if (!this.#loading) this.#replaceSnapshot({ sessionSwitching: false });
 			}
+			if (historyMessages) this.#pruneCompletedToolRows(historyMessages);
+			this.#messageBoundaryById.clear();
+			this.#responseBoundaries.clear();
 		}
 	}
 
@@ -768,7 +799,6 @@ export class LocalRpcSession implements SessionConnection {
 			}
 			case "message_end": {
 				const id = this.#messageIds.get(frame.messageId) ?? messageIdentity(frame.message, frame.messageId);
-				this.#messageIds.set(frame.messageId, id);
 				const entry: TranscriptMessage = {
 					id,
 					source: "local",
@@ -777,6 +807,14 @@ export class LocalRpcSession implements SessionConnection {
 				};
 				this.#registerToolRows(id, entry.message);
 				this.transcript.update(this.descriptor.id, entry);
+				if (
+					frame.message.role === "toolResult" &&
+					asyncJobState(frame.message) !== "running" &&
+					asyncJobType(frame.message) !== "task"
+				) {
+					this.#toolRows.delete(frame.message.toolCallId);
+				}
+				this.#messageIds.delete(frame.messageId);
 				return;
 			}
 			case "message_update":
@@ -893,6 +931,18 @@ export class LocalRpcSession implements SessionConnection {
 		return id;
 	}
 
+	#pruneCompletedToolRows(messages: readonly AgentMessage[]): void {
+		for (const message of messages) {
+			if (
+				message.role === "toolResult" &&
+				asyncJobState(message) !== "running" &&
+				asyncJobType(message) !== "task"
+			) {
+				this.#toolRows.delete(message.toolCallId);
+			}
+		}
+	}
+
 	#registerToolRows(messageId: string, message: AgentMessage | RemoteBlock): void {
 		if (!("role" in message) || message.role !== "assistant") return;
 		for (const block of message.content) {
@@ -906,6 +956,17 @@ export class LocalRpcSession implements SessionConnection {
 			{ type: "tool_execution_start" | "tool_execution_update" | "tool_execution_end" }
 		>,
 	): void {
+		const asyncState =
+			frame.type === "tool_execution_end"
+				? asyncJobState(frame.result)
+				: frame.type === "tool_execution_update"
+					? asyncJobState(frame.partialResult)
+					: undefined;
+		const isTerminalAsyncUpdate =
+			frame.type === "tool_execution_update" &&
+			asyncState !== undefined &&
+			asyncState !== "running" &&
+			asyncJobType(frame.partialResult) !== "task";
 		const messageId = this.#toolRows.get(frame.toolCallId);
 		const current = messageId ? this.transcript.getMessage(this.descriptor.id, messageId) : undefined;
 		const matchingCall = isAssistantEntry(current)
@@ -926,7 +987,16 @@ export class LocalRpcSession implements SessionConnection {
 				});
 			} else if (others.length !== tools.length) this.#replaceSnapshot({ activeTools: others });
 		}
-		if (!isAssistantEntry(current)) return;
+		if (!isAssistantEntry(current)) {
+			if (
+				(frame.type === "tool_execution_end" &&
+					asyncState !== "running" &&
+					asyncJobType(frame.result) !== "task") ||
+				isTerminalAsyncUpdate
+			)
+				this.#toolRows.delete(frame.toolCallId);
+			return;
+		}
 		const previous = current.toolActivities?.[frame.toolCallId];
 		let activity: ToolActivity;
 		if (frame.type === "tool_execution_start") {
@@ -944,7 +1014,12 @@ export class LocalRpcSession implements SessionConnection {
 				args: previous?.args ?? frame.args,
 				intent: previous?.intent ?? callIntent,
 				partialResult: frame.partialResult,
-				state: "running",
+				state:
+					asyncState === "completed"
+						? "complete"
+						: asyncState !== undefined && asyncState !== "running"
+							? "error"
+							: "running",
 			};
 		} else {
 			activity = {
@@ -953,7 +1028,7 @@ export class LocalRpcSession implements SessionConnection {
 				args: previous?.args ?? callArgs,
 				intent: previous?.intent ?? callIntent,
 				partialResult: frame.result,
-				state: frame.isError === true ? "error" : "complete",
+				state: asyncState === "running" ? "running" : frame.isError === true ? "error" : "complete",
 			};
 		}
 		this.transcript.update(this.descriptor.id, {
@@ -963,6 +1038,11 @@ export class LocalRpcSession implements SessionConnection {
 			toolCallFinalContentIndex: undefined,
 			toolActivities: { ...current.toolActivities, [frame.toolCallId]: activity },
 		});
+		if (
+			(frame.type === "tool_execution_end" && asyncState !== "running" && asyncJobType(frame.result) !== "task") ||
+			isTerminalAsyncUpdate
+		)
+			this.#toolRows.delete(frame.toolCallId);
 	}
 
 	#handleUIRequest(request: RpcExtensionUIRequest): void {
