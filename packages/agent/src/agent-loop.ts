@@ -67,6 +67,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { isExcludedFromContext } from "./message-context";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
+import missingIntentReminder from "./prompts/missing-intent-reminder.md" with { type: "text" };
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
@@ -3271,6 +3272,8 @@ interface PreparedToolCall {
 	tool: AgentTool<any> | undefined;
 	/** Validated (possibly hook-revised) execution args; raw args when validation failed. */
 	args: Record<string, unknown>;
+	/** A required harness intent was absent, so the next model call needs a reminder. */
+	missingRequiredIntent?: boolean;
 	/**
 	 * Passive context returned by `beforeToolCall`. Committed after the batch
 	 * settles only when the call's final result is not an error, so a call the
@@ -3541,6 +3544,15 @@ async function prepareToolCallDispatch(
 					// intent function must never break tool execution
 				}
 			}
+			if (
+				!intent &&
+				!ownsIntent &&
+				tool &&
+				resolveIntentMode(tool.intent) === "require" &&
+				Bun.env.PI_NO_INTENT !== "1"
+			) {
+				entry.missingRequiredIntent = true;
+			}
 		}
 		const validate = (args: Record<string, unknown>): Record<string, unknown> | undefined => {
 			try {
@@ -3771,6 +3783,7 @@ async function executeToolCalls(
 			toolResultMessage: undefined as ToolResultMessage | undefined,
 			resultEmitted: false,
 			validationErrorMessage: prepared.validationErrorMessage,
+			missingRequiredIntent: prepared.missingRequiredIntent === true,
 			blocked: prepared.blocked === true,
 			blockReason: prepared.blockReason,
 			prepareError: prepared.prepareError,
@@ -4349,6 +4362,7 @@ async function executeToolCalls(
 			contextPieces.push(sanitizeToolText?.(text) ?? text);
 		}
 	}
+	if (records.some(record => record.missingRequiredIntent)) contextPieces.push(missingIntentReminder.trim());
 	const additionalContext = joinAdditionalContext(contextPieces);
 	return {
 		toolResults: emittedToolResults,

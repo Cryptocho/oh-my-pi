@@ -939,6 +939,103 @@ describe("agentLoop with AgentMessage", () => {
 		const traced = assistants(messages)[0].content.find(content => content.type === "toolCall");
 		expect(traced?.type === "toolCall" ? traced.intent : undefined).toBe(expected);
 	});
+	it("reminds the model in Chinese after a required intent is missing without changing tool output", async () => {
+		const executed: unknown[] = [];
+		const previousNoIntent = Bun.env.PI_NO_INTENT;
+		const echo = tool({
+			name: "echo",
+			parameters: valueSchema,
+			async execute(_toolCallId, params) {
+				executed.push(params);
+				return { content: [{ type: "text", text: `ok:${params.value}` }] };
+			},
+		});
+		delete Bun.env.PI_NO_INTENT;
+		try {
+			const { messages, mock } = await runLoop({
+				tools: [echo],
+				intentTracing: true,
+				convertToLlm: developerConverter,
+				responses: [
+					{
+						content: [
+							call("echo", { value: "first" }, "tool-1"),
+							call("echo", { value: "second", [INTENT_FIELD]: "   " }, "tool-2"),
+						],
+					},
+					DONE,
+				],
+			});
+
+			const nextRequest = mock.calls[1].context.messages as AgentMessage[];
+			const reminders = nextRequest.filter(message => message.role === "developer");
+			expect(reminders).toHaveLength(1);
+			expect(textOf(reminders[0])).toContain("中文");
+			expect(textOf(reminders[0])).toContain(INTENT_FIELD);
+			expect(executed).toEqual([{ value: "first" }, { value: "second" }]);
+			expect(toolResults(messages).map(toolResultText)).toEqual(["ok:first", "ok:second"]);
+			expect(toolResults(messages).every(result => !result.isError)).toBe(true);
+		} finally {
+			if (previousNoIntent === undefined) delete Bun.env.PI_NO_INTENT;
+			else Bun.env.PI_NO_INTENT = previousNoIntent;
+		}
+	});
+	it("does not remind when tracing is disabled or `i` is not a required harness field", async () => {
+		const ownedIntentSchema = type({ value: "string", [INTENT_FIELD]: "string" });
+		const cases: Array<{
+			label: string;
+			tool: AgentTool;
+			args?: Record<string, unknown>;
+			intentTracing?: boolean;
+			disableIntent?: boolean;
+		}> = [
+			{ label: "tracing disabled", tool: echoTool(), intentTracing: false },
+			{ label: "PI_NO_INTENT", tool: echoTool(), intentTracing: true, disableIntent: true },
+			{
+				label: "provided intent",
+				tool: echoTool(),
+				intentTracing: true,
+				args: { value: "x", [INTENT_FIELD]: "Read a value" },
+			},
+			{ label: "optional intent", tool: echoTool([], { intent: "optional" }), intentTracing: true },
+			{ label: "omitted intent", tool: echoTool([], { intent: "omit" }), intentTracing: true },
+			{
+				label: "derived intent",
+				tool: echoTool([], { intent: () => "Reading a value" }),
+				intentTracing: true,
+			},
+			{
+				label: "tool-owned intent",
+				tool: tool({
+					name: "echo",
+					parameters: ownedIntentSchema,
+					async execute(_toolCallId, params) {
+						return { content: [{ type: "text", text: `owned:${params[INTENT_FIELD]}` }] };
+					},
+				}),
+				intentTracing: true,
+				args: { value: "x", [INTENT_FIELD]: "owned value" },
+			},
+		];
+		const previousNoIntent = Bun.env.PI_NO_INTENT;
+		try {
+			for (const entry of cases) {
+				if (entry.disableIntent) Bun.env.PI_NO_INTENT = "1";
+				else if (previousNoIntent === undefined) delete Bun.env.PI_NO_INTENT;
+				else Bun.env.PI_NO_INTENT = previousNoIntent;
+				const { mock } = await runLoop({
+					tools: [entry.tool],
+					intentTracing: entry.intentTracing,
+					convertToLlm: developerConverter,
+					responses: [{ content: [call("echo", entry.args ?? { value: "x" }, "tool-1")] }, DONE],
+				});
+				expect(mock.calls[1].context.messages.some(message => message.role === "developer")).toBe(false);
+			}
+		} finally {
+			if (previousNoIntent === undefined) delete Bun.env.PI_NO_INTENT;
+			else Bun.env.PI_NO_INTENT = previousNoIntent;
+		}
+	});
 	it("starts every call of a batch before any finishes and records results in call order", async () => {
 		const values = ["a", "b", "c"];
 		const gates = new Map(values.map(value => [value, Promise.withResolvers<void>()]));
