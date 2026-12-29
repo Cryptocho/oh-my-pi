@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -126,7 +127,8 @@ void main() {
         'timeSpentMs': 3723000,
         'cost': 1.32,
       });
-      expect(find.text('模型 · high'), findsOneWidget);
+      expect(find.text('模型'), findsOneWidget);
+      expect(find.textContaining('high'), findsOneWidget);
       expect(find.bySemanticsLabel('模型：provider/模型 · high'), findsOneWidget);
       expect(find.text('26%'), findsOneWidget);
       expect(find.bySemanticsLabel('上下文：32640 / 128000'), findsOneWidget);
@@ -217,6 +219,48 @@ void main() {
     },
   );
 
+  testWidgets('model and effort fit the phone status without a third row', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 3;
+    tester.view.physicalSize = const Size(1080, 1920);
+    addTearDown(tester.view.reset);
+    const fields = {
+      'model': 'provider/deepseek-v4.1-flash',
+      'effort': 'max',
+      'contextUsed': 5120,
+      'contextLimit': 128000,
+      'tokenRate': 135.4,
+      'timeSpentMs': 49000,
+      'sessionTokens': 387910,
+      'gitBranch': 'Hoslow/dev',
+      'sessionCost': 0.01,
+    };
+    for (final working in [false, true]) {
+      await showBand(tester, fields, onInterrupt: working ? () {} : null);
+      final rows = <double>{};
+      for (final value in [
+        'max',
+        'deepseek-v4.1-flash',
+        '4%',
+        '135.4 tok/s',
+        '49s',
+        '387.91K',
+        'Hoslow/dev',
+        '0.01',
+      ]) {
+        final text = find.descendant(
+          of: find.textContaining(value),
+          matching: find.byType(RichText),
+        );
+        final paragraph = tester.renderObject<RenderParagraph>(text);
+        expect(paragraph.didExceedMaxLines, isFalse, reason: value);
+        rows.add(tester.getCenter(text).dy);
+      }
+      expect(rows, hasLength(2));
+    }
+  });
+
   testWidgets('busy and idle status fit 360 and 420 logical pixels', (
     tester,
   ) async {
@@ -258,7 +302,8 @@ void main() {
           state == 'working' ? findsOneWidget : findsNothing,
         );
         final rowMetrics = [
-          'a-very-long-model-name · high',
+          'a-very-long-model-name',
+          ' · high',
           '26%',
           '81.3 tok/s',
           '1h 2m',
@@ -360,20 +405,37 @@ void main() {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(320, 640);
     addTearDown(tester.view.reset);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     var stopped = false;
+    final model = '很长的中文模型名称' * 8;
     await showBand(tester, {
-      'model': '很长的中文模型名称' * 8,
-      'inputTokens': 32400,
-      'outputTokens': 10800,
-      'cacheRead': 1234567,
-      'cacheWrite': 1234,
+      'model': 'provider/$model',
+      'effort': 'xhigh',
+      'sessionTokens': 47280000,
+      'subagentTokens': 12470000,
       'gitBranch': 'feature/很长的中文分支名',
     }, onInterrupt: () => stopped = true);
     final stop = find.text('停止');
     final center = tester.getCenter(stop);
     final branch = find.text('feature/很长的中文分支名');
     final before = tester.getTopLeft(branch).dx;
-    await tester.drag(find.text('1.28M'), const Offset(-180, 0));
+    final name = find.textContaining(model);
+    final effort = find.textContaining('xhigh');
+    final tokens = find.text('34.81M (+12.47M)');
+    expect(
+      tester.renderObject<RenderParagraph>(name).didExceedMaxLines,
+      isTrue,
+    );
+    expect(tester.getCenter(name).dy, tester.getCenter(effort).dy);
+    for (final text in [effort, tokens]) {
+      expect(
+        tester.renderObject<RenderParagraph>(text).didExceedMaxLines,
+        isFalse,
+      );
+      expect(tester.getRect(text).right, lessThan(tester.getRect(stop).left));
+    }
+    await tester.drag(tokens, const Offset(-180, 0));
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(branch).dx, before);
     expect(tester.getCenter(stop), center);
@@ -417,7 +479,7 @@ void main() {
       'OmpTitle',
     );
     expect(find.text('5.55K'), findsOneWidget);
-    for (final value in ['模型 · high', '45.2 tok/s', '5.55K', 'lts', '停止']) {
+    for (final value in ['模型', ' · high', '45.2 tok/s', '5.55K', 'lts', '停止']) {
       expect(
         tester.widget<Text>(find.text(value)).style?.fontFamily,
         'OmpTitle',

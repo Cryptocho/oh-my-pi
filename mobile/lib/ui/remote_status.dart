@@ -124,14 +124,14 @@ class RemoteStatusBand extends StatelessWidget {
         (1 - rate) * 100,
       _ => null,
     };
-    final primary = [
+    final metrics = [
       if (model != null || effort != null)
         _Metric(
           RemoteGlyphs.model,
           Mocha.blue,
-          [model?.split('/').last, effort].nonNulls.join(' · '),
+          model?.split('/').last ?? effort!,
           '模型：${[model, effort].nonNulls.join(' · ')}',
-          maxWidth: 136,
+          suffix: model != null && effort != null ? ' · $effort' : null,
         ),
       if (used != null)
         _Metric(
@@ -156,8 +156,6 @@ class RemoteStatusBand extends StatelessWidget {
           _duration(elapsed),
           '${status.timeSpentMs == null ? '本轮用时' : '累计用时'}：${elapsed ~/ 1000} 秒',
         ),
-    ];
-    final secondary = [
       if (status.sessionTokens != null ||
           tokenCounts.any((count) => count != null))
         _Metric(
@@ -174,7 +172,6 @@ class RemoteStatusBand extends StatelessWidget {
           gitDirty ? Mocha.yellow : Mocha.green,
           branch,
           'Git 分支：$branch',
-          maxWidth: 136,
           colorValue: true,
         ),
       if (status.gitStatus?.unstaged case final count? when count > 0)
@@ -210,7 +207,7 @@ class RemoteStatusBand extends StatelessWidget {
       if (status.subagentCount case final count? when count > 0)
         _Metric(RemoteGlyphs.agents, Mocha.blue, '$count', '子 Agent：$count'),
     ];
-    if (primary.isEmpty && secondary.isEmpty && onInterrupt == null) {
+    if (metrics.isEmpty && onInterrupt == null) {
       return const SizedBox.shrink();
     }
     return ColoredBox(
@@ -222,14 +219,11 @@ class RemoteStatusBand extends StatelessWidget {
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 5),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (final line in [primary, secondary])
-                      if (line.isNotEmpty)
-                        Wrap(spacing: 5, runSpacing: 1, children: line),
-                  ],
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: metrics,
                 ),
               ),
             ),
@@ -257,7 +251,7 @@ class _Metric extends StatelessWidget {
     this.color,
     this.value,
     this.label, {
-    this.maxWidth = double.infinity,
+    this.suffix,
     this.colorValue = false,
     this.textGlyph,
   });
@@ -266,43 +260,48 @@ class _Metric extends StatelessWidget {
   final Color color;
   final String value;
   final String label;
-  final double maxWidth;
+  final String? suffix;
   final bool colorValue;
   final String? textGlyph;
 
   @override
-  Widget build(BuildContext context) => Tooltip(
-    message: label,
-    excludeFromSemantics: true,
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      spacing: 2,
-      children: [
-        if (icon != null) Icon(icon!, size: 12, color: color),
-        if (textGlyph case final glyph?)
-          ExcludeSemantics(
-            child: Text(
-              glyph,
-              style: terminalTypeface.copyWith(fontSize: 12, color: color),
+  Widget build(BuildContext context) {
+    final style = terminalTypeface.copyWith(
+      fontSize: 11,
+      height: 1.4,
+      color: colorValue ? color : Mocha.text,
+    );
+    return Tooltip(
+      message: label,
+      excludeFromSemantics: true,
+      child: Semantics(
+        label: label,
+        excludeSemantics: true,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) Icon(icon!, size: 12, color: color),
+            if (textGlyph case final glyph?)
+              Text(
+                glyph,
+                style: terminalTypeface.copyWith(fontSize: 12, color: color),
+              ),
+            if (icon != null || textGlyph != null) const SizedBox(width: 2),
+            // Only the value can shrink; keep the effort beside the model.
+            Flexible(
+              child: Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style,
+              ),
             ),
-          ),
-        ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: maxWidth),
-          child: Text(
-            value,
-            semanticsLabel: label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: terminalTypeface.copyWith(
-              fontSize: 11,
-              height: 1.6,
-              color: colorValue ? color : Mocha.text,
-            ),
-          ),
+            if (suffix case final suffix?) Text(suffix, style: style),
+          ],
         ),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 }
 
 Color _modelDialColor(double health) {
