@@ -289,10 +289,29 @@ interface ReadRowCacheEntry {
 	 */
 	meta: CacheRowMeta | null;
 	entry: CacheEntry<Api> | null;
+	/** Conservative in-memory weight for the model array retained by `entry`. */
+	payloadBytes: number;
 }
 
 const READ_ROW_CACHE_MAX = 64;
-const readRowCache = new LRUCache<string, ReadRowCacheEntry>({ max: READ_ROW_CACHE_MAX });
+/**
+ * Model snapshots vary wildly in size (one custom provider can exceed several
+ * MiB). Keep the familiar entry-count guard, but also budget by a conservative
+ * estimate of the parsed object graph so a few large catalogs cannot pin the
+ * same memory as dozens of small ones.
+ */
+const MODEL_CACHE_MEMO_MAX_BYTES = 16 * 1024 * 1024;
+const MODEL_CACHE_MEMO_BYTES_PER_JSON_CODE_UNIT = 4;
+
+function estimatedPayloadBytes(serialized: string): number {
+	return serialized.length * MODEL_CACHE_MEMO_BYTES_PER_JSON_CODE_UNIT;
+}
+
+const readRowCache = new LRUCache<string, ReadRowCacheEntry>({
+	max: READ_ROW_CACHE_MAX,
+	maxSize: MODEL_CACHE_MEMO_MAX_BYTES,
+	sizeCalculation: entry => Math.max(1, entry.payloadBytes),
+});
 
 /**
  * Parsed `models` payloads by `models_hash`, shared across database files: a
@@ -301,7 +320,18 @@ const readRowCache = new LRUCache<string, ReadRowCacheEntry>({ max: READ_ROW_CAC
  * row identity in the registry carry over. Rows are shared and must not be
  * mutated, as with `readRowCache`.
  */
-const parsedPayloads = new LRUCache<string, Model<Api>[]>({ max: READ_ROW_CACHE_MAX });
+interface ParsedPayload {
+	models: Model<Api>[];
+	payloadBytes: number;
+}
+
+const parsedPayloadBytesByModels = new WeakMap<object, number>();
+
+const parsedPayloads = new LRUCache<string, ParsedPayload>({
+	max: READ_ROW_CACHE_MAX,
+	maxSize: MODEL_CACHE_MEMO_MAX_BYTES,
+	sizeCalculation: payload => payload.payloadBytes,
+});
 
 function readCacheKey(resolvedPath: string, providerId: string): string {
 	return `${resolvedPath} ${providerId}`;
@@ -927,19 +957,43 @@ function isMaterializedModel(value: unknown): value is PersistedModel<Api> {
 
 type CompatCopy = () => Record<string, unknown>;
 
+interface PreparedCompatCopy {
+	copy: CompatCopy;
+	/** Estimated additional retained object/array storage created by this copy. */
+	payloadBytes: number;
+}
+
+/** Estimate the containers cloneJsonTree duplicates; JSON strings/primitives are immutable and shared. */
+function estimatedJsonCloneContainerBytes(value: unknown): number {
+	if (Array.isArray(value)) {
+		let bytes = 32 + value.length * 8;
+		for (const child of value) bytes += estimatedJsonCloneContainerBytes(child);
+		return bytes;
+	}
+	if (value === null || typeof value !== "object") return 0;
+	let bytes = 64;
+	for (const key of Object.keys(value)) {
+		bytes += 16 + estimatedJsonCloneContainerBytes((value as Record<string, unknown>)[key]);
+	}
+	return bytes;
+}
+
 /** Resolved compat is mostly primitive flags. Find the mutable fields once per anchor. */
-function prepareCompatCopy(anchor: Record<string, unknown>): CompatCopy {
+function prepareCompatCopy(anchor: Record<string, unknown>): PreparedCompatCopy {
 	const nested: string[] = [];
 	for (const key in anchor) {
 		if (!Object.hasOwn(anchor, key)) continue;
 		const value = anchor[key];
 		if (value !== null && typeof value === "object") nested.push(key);
 	}
-	return () => {
-		const copy = { ...anchor };
-		// Even "__proto__" is already an own data property of the spread.
-		for (const key of nested) copy[key] = cloneJsonTree(anchor[key]);
-		return copy;
+	return {
+		payloadBytes: estimatedJsonCloneContainerBytes(anchor),
+		copy: () => {
+			const copy = { ...anchor };
+			// Even "__proto__" is already an own data property of the spread.
+			for (const key of nested) copy[key] = cloneJsonTree(anchor[key]);
+			return copy;
+		},
 	};
 }
 
@@ -947,7 +1001,8 @@ function parseMaterializedModels<TApi extends Api>(serialized: string, policy: s
 	try {
 		const parsed: unknown = JSON.parse(serialized);
 		if (!Array.isArray(parsed)) return null;
-		let copies: CompatCopy[] | undefined;
+		let payloadBytes = estimatedPayloadBytes(serialized);
+		let copies: PreparedCompatCopy[] | undefined;
 		for (let i = 0; i < parsed.length; i++) {
 			const model = parsed[i];
 			const ref = model?.compat;
@@ -958,7 +1013,8 @@ function parseMaterializedModels<TApi extends Api>(serialized: string, policy: s
 				copies ??= [];
 				const copy = (copies[ref] ??= prepareCompatCopy(compat));
 				copies[i] = copy; // Backward references can themselves be referenced.
-				model.compat = copy();
+				model.compat = copy.copy();
+				payloadBytes += copy.payloadBytes;
 			}
 			if (!isMaterializedModel(model)) return null;
 			// JSON.parse owns these rows; restore the optional value in place rather
@@ -966,7 +1022,9 @@ function parseMaterializedModels<TApi extends Api>(serialized: string, policy: s
 			const restoring: { supportsComputerUseConfig?: boolean | null } = model;
 			if (restoring.supportsComputerUseConfig === null) restoring.supportsComputerUseConfig = undefined;
 		}
-		return parsed as Model<TApi>[];
+		const models = parsed as Model<TApi>[];
+		parsedPayloadBytesByModels.set(models, payloadBytes);
+		return models;
 	} catch {
 		return null;
 	}
@@ -985,9 +1043,14 @@ function payloadKey(serialized: string, hash: string, policy: string): string {
 function parsePayload<TApi extends Api>(serialized: string, hash: string, policy: string): Model<TApi>[] | null {
 	const key = payloadKey(serialized, hash, policy);
 	const cached = parsedPayloads.get(key);
-	if (cached !== undefined) return cached as Model<TApi>[];
+	if (cached !== undefined) return cached.models as Model<TApi>[];
 	const models = parseMaterializedModels<TApi>(serialized, policy);
-	if (models !== null) parsedPayloads.set(key, models as Model<Api>[]);
+	if (models !== null) {
+		parsedPayloads.set(key, {
+			models: models as Model<Api>[],
+			payloadBytes: parsedPayloadBytesByModels.get(models) ?? estimatedPayloadBytes(serialized),
+		});
+	}
 	return models;
 }
 
@@ -1086,12 +1149,24 @@ function rememberRow<TApi extends Api>(
 	use: CacheRead = "shared",
 ): CacheEntry<TApi> | null {
 	const previous = row?.models === null ? (cached?.entry as CacheEntry<TApi> | null | undefined) : undefined;
+	const fallbackPayloadBytes =
+		row?.models === null
+			? (cached?.payloadBytes ?? 0)
+			: row?.models === undefined
+				? 0
+				: estimatedPayloadBytes(row.models);
 	const entry =
 		row?.models === null && previous && cached?.meta && cacheRowsEqual(cached.meta, row)
 			? withFreshness(withRowState(previous, row), ttlMs, now)
 			: parseCacheRow(db, providerId, row, ttlMs, now, previous?.models);
+	const payloadBytes = entry ? (parsedPayloadBytesByModels.get(entry.models) ?? fallbackPayloadBytes) : 0;
 	if (row) row.models = null; // Never pin the serialized payload in the memo.
-	readRowCache.set(key, { generation, meta: entry ? row : null, entry: entry as CacheEntry<Api> | null });
+	readRowCache.set(key, {
+		generation,
+		meta: entry ? row : null,
+		entry: entry as CacheEntry<Api> | null,
+		payloadBytes,
+	});
 	return forReader(entry, use);
 }
 
@@ -1149,7 +1224,7 @@ export function readModelCaches<TApi extends Api>(
 				stmt.finalize();
 			}
 			for (const { key } of pending.values()) {
-				readRowCache.set(key, { generation, meta: null, entry: null });
+				readRowCache.set(key, { generation, meta: null, entry: null, payloadBytes: 0 });
 			}
 			return entries;
 		});

@@ -859,6 +859,29 @@ describe("Spotlight session scope", () => {
 			workers.mockRestore();
 		}
 	});
+
+	it("shares dashboard builds for arbitrary query strings with the same supported view", async () => {
+		await writeCut("main.jsonl");
+		await syncAllSessions({ workers: 1 });
+
+		const RealWorker = globalThis.Worker;
+		let builds = 0;
+		const workers = vi.spyOn(globalThis, "Worker").mockImplementation((...args) => {
+			builds++;
+			return new RealWorker(...args);
+		});
+		try {
+			const responses = await Promise.all([
+				spotlightRoute("range=not-a-range&agent=not-a-scope"),
+				spotlightRoute("range=24h&agent=all"),
+			]);
+			expect(responses.map(response => response.status)).toEqual([200, 200]);
+			expect(builds).toBe(1);
+			expect(await responses[0].text()).toBe(await responses[1].text());
+		} finally {
+			workers.mockRestore();
+		}
+	});
 });
 
 describe("Spotlight ingest", () => {

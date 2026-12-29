@@ -656,15 +656,16 @@ class ReplyTracker {
 	}
 }
 
-/** Rebuild the cursor state of `bytes` (a transcript prefix): the last service tier, the awaited replies and the Spotlight state. */
-function scanPrefixState(
-	bytes: Uint8Array,
+/** Rebuilds cursor state from a prefix without retaining its bytes. */
+async function scanPrefixState(
+	handle: fs.FileHandle,
+	end: number,
 	spotlight: SpotlightCollector,
 	replies: ReplyTracker,
 	inherited: InheritedPrefix,
-): ServiceTierByFamily | undefined {
+): Promise<ServiceTierByFamily | undefined> {
 	let currentServiceTier: ServiceTierByFamily | undefined;
-	visitSessionEntriesLenient(bytes, entry => {
+	await visitFileEntries(handle, 0, end, entry => {
 		replies.visit(entry);
 		const inheritedEntry = inherited.visit(entry);
 		if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
@@ -678,6 +679,35 @@ const TAN_FORK_BOUNDARY = "tan-fork-boundary";
 const TAN_FORK_BOUNDARY_BYTES = new TextEncoder().encode(TAN_FORK_BOUNDARY);
 const INHERITED_THROUGH_BYTES = new TextEncoder().encode("inheritedThroughEntryId");
 
+/** Tracks the last copied-prefix marker while scanning entries from disk. */
+class InheritedPrefixMarker {
+	#marker: string | undefined;
+	#markerFound = false;
+	#previous: string | undefined;
+	#legacy: string | undefined;
+
+	visit(entry: SessionEntry): void {
+		if (entry.type === "session") {
+			const through = "inheritedThroughEntryId" in entry ? entry.inheritedThroughEntryId : undefined;
+			if (typeof through === "string") this.#marker = through;
+			return;
+		}
+		if (entry.type === "custom" && "customType" in entry && entry.customType === TAN_FORK_BOUNDARY) {
+			this.#legacy = this.#previous;
+			return;
+		}
+		if ("id" in entry && typeof entry.id === "string") {
+			this.#previous = entry.id;
+			if (entry.id === this.#marker) this.#markerFound = true;
+		}
+	}
+
+	finish(): string | undefined {
+		if (this.#marker === undefined) return this.#legacy;
+		return this.#markerFound ? this.#marker : undefined;
+	}
+}
+
 /**
  * The last entry of a reset fork's inherited prefix: the header's `SessionHeader.inheritedThroughEntryId`,
  * else, for a `/tan` clone written before that marker, the entry before its last `tan-fork-boundary` (the
@@ -689,30 +719,11 @@ const INHERITED_THROUGH_BYTES = new TextEncoder().encode("inheritedThroughEntryI
  * prefix then fails open, as coding-agent's `inheritedMarkerWithin` does, instead of suppressing every row
  * of the session. Session files are written atomically, so a full read holds the marked entry if it exists.
  */
-function inheritedPrefixEnd(bytes: Uint8Array): string | undefined {
-	const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	if (text.indexOf(INHERITED_THROUGH_BYTES) < 0 && text.indexOf(TAN_FORK_BOUNDARY_BYTES) < 0) return undefined;
-	let marker: string | undefined;
-	let markerFound = false;
-	let previous: string | undefined;
-	let legacy: string | undefined;
-	visitSessionEntriesLenient(bytes, entry => {
-		if (entry.type === "session") {
-			const through = "inheritedThroughEntryId" in entry ? entry.inheritedThroughEntryId : undefined;
-			if (typeof through === "string") marker = through;
-			return;
-		}
-		if (entry.type === "custom" && "customType" in entry && entry.customType === TAN_FORK_BOUNDARY) {
-			legacy = previous;
-			return;
-		}
-		if ("id" in entry && typeof entry.id === "string") {
-			previous = entry.id;
-			if (entry.id === marker) markerFound = true;
-		}
-	});
-	if (marker === undefined) return legacy;
-	return markerFound ? marker : undefined;
+async function inheritedPrefixEnd(handle: fs.FileHandle, size: number): Promise<string | undefined> {
+	if (!(await fileContainsAny(handle, size, [INHERITED_THROUGH_BYTES, TAN_FORK_BOUNDARY_BYTES]))) return undefined;
+	const marker = new InheritedPrefixMarker();
+	await visitFileEntries(handle, 0, size, entry => marker.visit(entry));
+	return marker.finish();
 }
 
 /** A transcript's header identity, and whether it is a reset fork ({@link readResetFork}). */
@@ -742,9 +753,12 @@ export async function readResetFork(sessionPath: string): Promise<ResetForkHeade
 			"parentSession" in header && typeof header.parentSession === "string" ? header.parentSession : undefined;
 		let resetFork = "inheritedThroughEntryId" in header && typeof header.inheritedThroughEntryId === "string";
 		if (!resetFork && parentSession !== undefined) {
-			const bytes = await Bun.file(sessionPath).bytes();
-			resetFork =
-				Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).indexOf(TAN_FORK_BOUNDARY_BYTES) >= 0;
+			const handle = await fs.open(sessionPath, "r");
+			try {
+				resetFork = await fileContainsAny(handle, (await handle.stat()).size, [TAN_FORK_BOUNDARY_BYTES]);
+			} finally {
+				await handle.close();
+			}
 		}
 		return { id, parentSession, resetFork };
 	} catch {
@@ -806,10 +820,125 @@ export interface ParseSessionResult {
 }
 
 const CHECKPOINT_BYTES = 256;
+/** File-read chunk size; a longer JSONL line is read once into its own buffer after finding its delimiter. */
+const PARSER_READ_CHUNK_BYTES = 1024 * 1024;
+
+/**
+ * Visits every complete JSONL line in `start..end` without holding the whole
+ * transcript tail. A line crossing read chunks retains only its byte range;
+ * once terminated, it is read once into a single buffer. This preserves the
+ * lenient whole-buffer reader's final-line rule without joining every fragment.
+ */
+async function visitFileEntries(
+	handle: fs.FileHandle,
+	start: number,
+	end: number,
+	visit: (entry: SessionEntry) => void,
+): Promise<number> {
+	if (start >= end) return 0;
+	let position = start;
+	let read = 0;
+	let lineStart = start;
+	let lineLength = 0;
+	let finalLine: Uint8Array | undefined;
+	const buffer = new Uint8Array(Math.min(PARSER_READ_CHUNK_BYTES, end - start));
+
+	while (position < end) {
+		const result = await handle.read(buffer, 0, Math.min(buffer.length, end - position), position);
+		if (result.bytesRead === 0) break;
+		const chunkStart = position;
+		position += result.bytesRead;
+		const bytes = buffer.subarray(0, result.bytesRead);
+		let cursor = 0;
+		while (cursor < bytes.length) {
+			const newline = bytes.indexOf(LF, cursor);
+			if (newline < 0) {
+				const tail = bytes.subarray(cursor);
+				finalLine = position >= end && lineLength === 0 ? tail : undefined;
+				lineLength += tail.length;
+				break;
+			}
+			const segment = bytes.subarray(cursor, newline);
+			const completeLineLength = lineLength + segment.length;
+			let line: Uint8Array<ArrayBufferLike> = segment;
+			if (lineLength > 0) {
+				const complete = await readExactRange(handle, lineStart, completeLineLength + 1);
+				// The file may have shrunk or been rewritten since the scan. Don't advance past a line whose
+				// terminator can no longer be read from the source.
+				if (!complete || complete.at(-1) !== LF) return read;
+				line = complete.subarray(0, complete.length - 1);
+			}
+			const entry = parseJsonLine(line, 0, line.length);
+			if (entry) visit(entry);
+			read += completeLineLength + 1;
+			lineStart = chunkStart + newline + 1;
+			lineLength = 0;
+			finalLine = undefined;
+			cursor = newline + 1;
+		}
+	}
+
+	if (lineLength > 0) {
+		const line = finalLine ?? (await readExactRange(handle, lineStart, lineLength));
+		if (!line) return read;
+		const entry = parseJsonLine(line, 0, line.length);
+		if (entry) {
+			visit(entry);
+			read += lineLength;
+		}
+	}
+	return read;
+}
+
+/** Reads one completed line into a single buffer, retrying short positional reads. */
+async function readExactRange(handle: fs.FileHandle, start: number, length: number): Promise<Uint8Array | undefined> {
+	if (length <= 0) return new Uint8Array(0);
+	const bytes = new Uint8Array(length);
+	let read = 0;
+	while (read < length) {
+		const result = await handle.read(bytes, read, length - read, start + read);
+		if (result.bytesRead === 0) return undefined;
+		read += result.bytesRead;
+	}
+	return bytes;
+}
+
+/** Searches raw bytes in bounded reads, preserving overlaps for marker text split across read boundaries. */
+async function fileContainsAny(handle: fs.FileHandle, size: number, patterns: readonly Uint8Array[]): Promise<boolean> {
+	if (size <= 0 || patterns.length === 0) return false;
+	const overlapSize = Math.max(...patterns.map(pattern => pattern.length)) - 1;
+	let overlap = new Uint8Array(0);
+	const buffer = new Uint8Array(Math.min(PARSER_READ_CHUNK_BYTES, size));
+	for (let position = 0; position < size;) {
+		const result = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position);
+		if (result.bytesRead === 0) break;
+		position += result.bytesRead;
+		const bytes = buffer.subarray(0, result.bytesRead);
+		const view = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+		if (patterns.some(pattern => view.indexOf(pattern) !== -1)) return true;
+		if (overlap.length > 0 && bytes.length > 0) {
+			const head = bytes.subarray(0, Math.min(bytes.length, overlapSize));
+			const boundary = new Uint8Array(overlap.length + head.length);
+			boundary.set(overlap);
+			boundary.set(head, overlap.length);
+			const edge = Buffer.from(boundary.buffer, boundary.byteOffset, boundary.byteLength);
+			if (patterns.some(pattern => edge.indexOf(pattern) !== -1)) return true;
+		}
+		const tailLength = Math.min(overlapSize, overlap.length + bytes.length);
+		const tailFromBytes = Math.min(bytes.length, tailLength);
+		const tailFromOverlap = tailLength - tailFromBytes;
+		const tail = new Uint8Array(tailLength);
+		if (tailFromOverlap > 0) tail.set(overlap.subarray(overlap.length - tailFromOverlap), 0);
+		if (tailFromBytes > 0) tail.set(bytes.subarray(bytes.length - tailFromBytes), tailFromOverlap);
+		overlap = tail;
+	}
+	return false;
+}
 
 async function readCheckpoint(handle: fs.FileHandle, end: number): Promise<Uint8Array> {
-	// Positional reads keep the descriptor at zero for Bun.file(fd)'s subsequent tail read.
+	// Positional reads leave the descriptor's file position untouched.
 	const start = Math.max(0, end - CHECKPOINT_BYTES);
+	if (end <= start) return new Uint8Array(0);
 	const bytes = new Uint8Array(end - start);
 	let read = 0;
 	while (read < bytes.length) {
@@ -836,7 +965,6 @@ export async function parseSessionFile(
 	state?: SessionParserState,
 	replay = false,
 ): Promise<ParseSessionResult> {
-	let bytes: Uint8Array;
 	let start = fromOffset;
 	let reset = false;
 	let currentServiceTier: ServiceTierByFamily | undefined;
@@ -942,7 +1070,6 @@ export async function parseSessionFile(
 		const handle = await fs.open(sessionPath, "r");
 		try {
 			info = await handle.stat();
-			const file = Bun.file(handle.fd);
 			let resume = state?.version === 1 && state.offset === fromOffset;
 			if (resume && state) {
 				reset =
@@ -959,25 +1086,19 @@ export async function parseSessionFile(
 			if (fromOffset > info.size) reset = true;
 			if (replay) resume = false;
 			start = reset || replay ? 0 : Math.max(0, fromOffset);
-			const readStart = resume ? start : 0;
-			bytes = await file.slice(readStart, info.size).bytes();
 			if (resume) {
 				currentServiceTier = state?.serviceTier ?? undefined;
 				spotlight = new SpotlightCollector(sessionPath, folder, state?.spotlight ?? emptySpotlightState());
 				replies = new ReplyTracker(state?.pendingReplies);
 			} else {
 				const prefix = new SpotlightCollector(sessionPath, folder, emptySpotlightState(), false);
-				inherited = new InheritedPrefix(inheritedPrefixEnd(bytes));
-				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, replies, inherited);
+				inherited = new InheritedPrefix(await inheritedPrefixEnd(handle, info.size));
+				currentServiceTier = await scanPrefixState(handle, start, prefix, replies, inherited);
 				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
 			}
-			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
+			read = await visitFileEntries(handle, start, info.size, visit);
 			const newOffset = start + read;
-			const checkpointStart = Math.max(0, newOffset - CHECKPOINT_BYTES);
-			const previous =
-				checkpointStart >= readStart
-					? bytes.subarray(checkpointStart - readStart, newOffset - readStart)
-					: await readCheckpoint(handle, newOffset);
+			const previous = await readCheckpoint(handle, newOffset);
 			checkpoint = Bun.hash(previous).toString(16);
 		} finally {
 			await handle.close();

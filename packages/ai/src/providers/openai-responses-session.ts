@@ -143,11 +143,16 @@ export class StandardResponsesWebSocketSession {
 								response.status !== "failed" &&
 								typeof response.id === "string"
 							) {
-								const items = Array.isArray(response.output) ? response.output : outputItems;
-								const replayable = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
-									cloneJsonTree(items as unknown as Array<Record<string, unknown>>),
+								const responseOutput = Array.isArray(response.output) ? response.output : undefined;
+								const items = responseOutput ?? outputItems;
+								if (responseOutput) outputItems.length = 0;
+								const sanitized = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
+									items as unknown as Array<Record<string, unknown>>,
 									{ supportsImageDetailOriginal: options.supportsImageDetailOriginal },
 								);
+								// Detach nested item data from the public terminal event. Sanitize
+								// first so malformed or output-only fields never get deep-cloned.
+								const replayable = sanitized ? cloneJsonTree(sanitized) : undefined;
 								if (replayable && replayable.length === items.length) {
 									this.#lastResponseId = response.id;
 									this.#lastRequest = cloneJsonTree(request);

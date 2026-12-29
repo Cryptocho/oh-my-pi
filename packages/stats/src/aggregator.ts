@@ -280,7 +280,7 @@ const INGEST_TIERS_MS = [24 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000];
  */
 async function orderForIngest(files: string[]): Promise<string[]> {
 	const now = Date.now();
-	const ranked: { file: string; tier: number; born: number; index: number }[] = [];
+	const ranked: [file: string, tier: number, born: number][] = [];
 	for (let start = 0; start < files.length; start += SYNC_METADATA_FILES) {
 		const batch = files.slice(start, start + SYNC_METADATA_FILES);
 		const stats = await Promise.all(batch.map(file => fs.promises.stat(file).catch(() => null)));
@@ -288,16 +288,18 @@ async function orderForIngest(files: string[]): Promise<string[]> {
 			const stat = stats[i];
 			const age = stat ? now - stat.mtimeMs : Number.POSITIVE_INFINITY;
 			const tier = INGEST_TIERS_MS.findIndex(limit => age <= limit);
-			ranked.push({
-				file: batch[i],
-				tier: tier === -1 ? INGEST_TIERS_MS.length : tier,
-				born: stat ? stat.birthtimeMs || stat.ctimeMs : 0,
-				index: start + i,
-			});
+			ranked.push([
+				batch[i],
+				tier === -1 ? INGEST_TIERS_MS.length : tier,
+				stat ? stat.birthtimeMs || stat.ctimeMs : 0,
+			]);
 		}
 	}
-	ranked.sort((a, b) => a.tier - b.tier || a.born - b.born || a.index - b.index);
-	return ranked.map(entry => entry.file);
+	// Modern JS sort is stable, so equal birth times keep the discovery order. Reuse the caller's file array for the
+	// sorted paths instead of allocating another O(session count) array while the ranking records are still alive.
+	ranked.sort((a, b) => a[1] - b[1] || a[2] - b[2]);
+	for (let index = 0; index < ranked.length; index++) files[index] = ranked[index][0];
+	return files;
 }
 
 async function syncAllSessionsLocked(

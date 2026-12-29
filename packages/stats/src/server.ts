@@ -189,6 +189,9 @@ let closeHandler: (() => void) | undefined;
 /** Longest a Spotlight build serves later requests of its data version: its time range moves with the clock. */
 const SPOTLIGHT_VIEW_TTL_MS = 60_000;
 
+/** Values exposed by the dashboard's range selector. Unknown API values use the same default as the aggregator. */
+const SPOTLIGHT_RANGES = new Set(["1h", "24h", "2d", "3d", "7d", "30d", "90d", "all"]);
+
 /** Spotlight payloads (JSON) of one live data version by `range\0agent`, with when each was requested. */
 let spotlightViews: { version: number; views: Map<string, { at: number; json: Promise<string> }> } | null = null;
 
@@ -207,13 +210,23 @@ function spotlightView(range: string | null, agent: string | null): Promise<stri
 	const version = statsLive().status().version;
 	if (spotlightViews?.version !== version) spotlightViews = { version, views: new Map() };
 	const views = spotlightViews.views;
-	const key = `${range ?? ""}\0${agent ?? ""}`;
+	// The route is a local HTTP endpoint, so callers can supply arbitrary query strings even though the UI only
+	// offers eight ranges and three scopes. Normalize to the aggregator's semantic inputs before caching so those
+	// strings cannot accumulate distinct copies of the same dashboard within one live-data version.
+	const normalizedRange = range?.trim().toLowerCase() ?? "24h";
+	const cacheRange = SPOTLIGHT_RANGES.has(normalizedRange) ? normalizedRange : "24h";
+	const cacheAgent = agent === "main" || agent === "subagent" ? agent : "all";
+	const key = `${cacheRange}\0${cacheAgent}`;
+	const now = Date.now();
+	for (const [staleKey, entry] of views) {
+		if (now - entry.at >= SPOTLIGHT_VIEW_TTL_MS) views.delete(staleKey);
+	}
 	const cached = views.get(key);
-	if (cached && Date.now() - cached.at < SPOTLIGHT_VIEW_TTL_MS) return cached.json;
+	if (cached) return cached.json;
 	const { signal } = spotlightBuilds;
-	const json = spotlightQueue.then(() => buildSpotlightDashboardJson(range, agent, signal));
+	const json = spotlightQueue.then(() => buildSpotlightDashboardJson(cacheRange, cacheAgent, signal));
 	spotlightQueue = json.catch(() => {});
-	const entry = { at: Date.now(), json };
+	const entry = { at: now, json };
 	views.set(key, entry);
 	// A failed build is not reused.
 	json.catch(() => {

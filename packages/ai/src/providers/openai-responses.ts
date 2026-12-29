@@ -1583,12 +1583,12 @@ const streamOpenAIResponsesOnce = (
 				reportProviderLatch(options, model, "encrypted-reasoning");
 			}
 			output.providerPayload = historyPayload;
-			const replayableResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
-				cloneJsonTree(nativeOutputItems),
-				{
-					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
-				},
-			);
+			const sanitizedResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(nativeOutputItems, {
+				supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+			});
+			// Keep the replay baseline private from the provider payload while
+			// avoiding a full clone of items the sanitizer will discard.
+			const replayableResponseItems = sanitizedResponseItems ? cloneJsonTree(sanitizedResponseItems) : undefined;
 			/** The params this turn sent, minus trailing scaffolding items, as the next turn's baseline. */
 			const sentParamsSnapshot = () =>
 				cloneJsonTree(

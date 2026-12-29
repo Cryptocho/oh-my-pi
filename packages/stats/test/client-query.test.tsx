@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { getSessionTrace } from "../src/client/api";
 import { LiveProvider } from "../src/client/data/live";
 import { type QueryResult, useQuery } from "../src/client/data/query";
-import { inflightRequest, loadQuery, releaseQuery } from "../src/client/data/query-store";
+import { cachedEntry, inflightRequest, loadQuery, releaseQuery } from "../src/client/data/query-store";
 import type { SessionTrace } from "../src/client/types";
 
 type FetchInput = string | URL | Request;
@@ -79,6 +79,27 @@ describe("query store shared requests", () => {
 		releaseQuery(key, second);
 		expect(signals[0].aborted).toBe(true);
 		expect(inflightRequest(key)).toBeUndefined();
+	});
+
+	it("bounds retained request-detail payloads by estimated bytes as well as count", async () => {
+		const keys = Array.from({ length: 3 }, () => JSON.stringify(["request", freshKey()]));
+		for (const key of keys) {
+			await loadQuery(key, 1, async () => ({ body: "x".repeat(3 * 1024 * 1024) })).promise;
+		}
+
+		expect(cachedEntry(keys[0])).toBeUndefined();
+		expect(cachedEntry(keys[1])).toBeDefined();
+		expect(cachedEntry(keys[2])).toBeDefined();
+	});
+
+	it("counts dense null slots in the byte budget for cached detail payloads", async () => {
+		const keys = Array.from({ length: 2 }, () => JSON.stringify(["request", freshKey()]));
+		for (const key of keys) {
+			await loadQuery(key, 1, async () => ({ args: Array(1_100_000).fill(null) })).promise;
+		}
+
+		expect(cachedEntry(keys[0])).toBeUndefined();
+		expect(cachedEntry(keys[1])).toBeDefined();
 	});
 });
 

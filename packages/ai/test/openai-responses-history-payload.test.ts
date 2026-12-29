@@ -26,6 +26,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import {
 	createOpenAIResponsesHistoryPayload as historyPayload,
+	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	sanitizeOpenAIResponsesHistoryItemsForReplay,
 	syncOpenAIResponsesHistoryTexts,
 } from "@oh-my-pi/pi-ai/utils";
@@ -334,6 +335,55 @@ function selfHostedTurn(
 }
 
 describe("OpenAI responses history payload", () => {
+	it("sanitizes replay candidates without mutating the source snapshot", () => {
+		const native = {
+			type: "message",
+			id: "msg_1",
+			role: "assistant",
+			status: "completed",
+			created_by: "server",
+			content: [{ type: "output_text", text: "Visible answer" }],
+		};
+		const source = [native];
+		const before = JSON.parse(JSON.stringify(source));
+
+		const replayable = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(source);
+
+		expect(source).toEqual(before);
+		expect(replayable?.[0]).not.toBe(native);
+		expect(replayable?.[0]).toMatchObject({
+			type: "message",
+			role: "assistant",
+			content: [{ type: "output_text", text: "Visible answer" }],
+		});
+		expect(replayable?.[0]).not.toHaveProperty("id");
+		expect(replayable?.[0]).not.toHaveProperty("status");
+		expect(replayable?.[0]).not.toHaveProperty("created_by");
+	});
+
+	it("does not memoize large function-call arguments on public history items", () => {
+		const args = JSON.stringify({ payload: "x".repeat(1_000_000) });
+		const item: Record<string, unknown> = {
+			type: "function_call",
+			id: "item_1",
+			call_id: "call_1",
+			name: "write",
+			arguments: args,
+		};
+		const keys = Reflect.ownKeys(item);
+
+		const replayable = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay([item]);
+
+		expect(Reflect.ownKeys(item)).toEqual(keys);
+		expect(replayable?.[0]).not.toBe(item);
+		item.arguments = "{}";
+		expect(Reflect.ownKeys(item)).toEqual(keys);
+		expect(sanitizeOpenAIResponsesAssistantHistoryItemsForReplay([item])?.[0]).toMatchObject({
+			type: "function_call",
+			arguments: "{}",
+		});
+	});
+
 	it("replays frozen native computer calls without writing to stored history", async () => {
 		const computer = Object.freeze({
 			type: "computer_call",

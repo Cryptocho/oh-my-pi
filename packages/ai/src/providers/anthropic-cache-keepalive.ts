@@ -73,7 +73,9 @@ export function claudeCacheKeepaliveHeldUntil(sessionId: string, requestId: stri
 
 /** Record user or agent activity for a session; touches continue while it is recent. */
 export function noteClaudeCacheActivity(sessionId: string): void {
-	lastActivity.set(sessionId, Date.now());
+	// Activity before a keepalive record is armed is irrelevant: arming itself
+	// starts a fresh activity window. Avoid retaining every session ever seen.
+	if (senders.has(sessionId)) lastActivity.set(sessionId, Date.now());
 }
 
 /** Start renewing `requestId`'s record for its session, replacing the session's previous record. */
@@ -93,6 +95,7 @@ export function armClaudeCacheKeepalive(sessionId: string, requestId: string, to
 	};
 	sender.timer.unref();
 	senders.set(sessionId, sender);
+	lastActivity.set(sessionId, now);
 	logger.debug("anthropic cache keepalive: armed", { requestId });
 }
 
@@ -108,9 +111,11 @@ export function settleClaudeCacheKeepalive(sessionId: string, requestId: string)
 /** Stop a session's touches (its record lapses on its own). */
 export function stopClaudeCacheKeepalive(sessionId: string): void {
 	const sender = senders.get(sessionId);
-	if (!sender) return;
-	clearInterval(sender.timer);
-	senders.delete(sessionId);
+	if (sender) {
+		clearInterval(sender.timer);
+		senders.delete(sessionId);
+	}
+	lastActivity.delete(sessionId);
 }
 
 /** Test hook: stops every sender and forgets activity and refusals. */

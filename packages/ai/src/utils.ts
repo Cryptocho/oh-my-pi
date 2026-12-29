@@ -613,12 +613,7 @@ export function dropMalformedOpenAIResponsesToolCalls<
 	return kept;
 }
 
-/**
- * Replay history is immutable and re-sanitized on every request, so each item
- * remembers the replay `arguments` derived from its stored value instead of
- * re-parsing every historical call (large write/edit payloads) per request.
- * Frozen/sealed caller-owned items are never mutated; they re-parse instead.
- */
+/** Replay-argument memo stays on a private sanitized item, not public history. */
 const kReplayArguments = Symbol("openaiResponses.replayArguments");
 
 interface FunctionCallReplayItem extends Record<string, unknown> {
@@ -674,7 +669,12 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 		(item.type === "computer_call" || item.type === "video_metadata_call" || item.type === "video_read_call") &&
 		typeof item.id === "string";
 	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(item, preserveItemId ? "copy" : "drop-id");
-	if (item.type === "function_call") sanitizedItem.arguments = replayFunctionCallArguments(item);
+	// Cache the replay form on our private sanitized copy, never on the
+	// caller-owned native history item. Otherwise editing its arguments later
+	// leaves the old (possibly large) string retained by a hidden symbol.
+	if (item.type === "function_call") {
+		sanitizedItem.arguments = replayFunctionCallArguments(sanitizedItem as FunctionCallReplayItem);
+	}
 	// Responses may omit `execution` on a client `video_read_call`, while replay requires it.
 	if (
 		(item.type === "video_read_call" || item.type === "video_metadata_call") &&

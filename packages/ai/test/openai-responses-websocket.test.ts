@@ -402,6 +402,23 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(f.counts()).toEqual({ ws: 3, upgrades: 1, http: 0 });
 	});
 
+	it("keeps caller mutations to returned native history out of the private chain baseline", async () => {
+		const f = endpoint(script("FIRST", "NEXT"));
+		const first = await f.simple();
+		const unmodified = structuredClone(first);
+		const items = (first.providerPayload as { items?: Array<Record<string, unknown>> }).items;
+		const content = items?.[0]?.content;
+		if (!Array.isArray(content) || !content[0] || typeof content[0] !== "object") {
+			throw new Error("expected native message content");
+		}
+		(content[0] as Record<string, unknown>).text = "caller mutation";
+
+		await f.simple({}, f.next(unmodified));
+
+		expect(f.chain()).toEqual(["full:1", "resp_1:1"]);
+		expect(f.requests[1]?.body.input).toMatchObject([{ role: "user", content: [{ text: "Next" }] }]);
+	});
+
 	it.each([
 		["function", false],
 		["custom", false],

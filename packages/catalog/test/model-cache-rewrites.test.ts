@@ -134,6 +134,53 @@ const policyRows = () =>
 	).map(row => row.policy);
 
 describe("model cache write churn", () => {
+	it("keeps multi-megabyte model payloads readable", () => {
+		const large = model("large");
+		large.name = `large-${"x".repeat(5 * 1024 * 1024)}`;
+		writeModelCache(P, 1_000, [large], true, "fp", dbPath);
+
+		expect(readModelCache(P, TTL_MS, () => 1_000, dbPath)?.models[0]?.name).toBe(large.name);
+		expect(readModelCache(P, TTL_MS, () => 1_000, dbPath)?.models[0]?.name).toBe(large.name);
+	});
+
+	it("batch re-reads rows evicted by expanded compat payload weights", () => {
+		const providers = Array.from({ length: 10 }, (_, index) => `expanded-${index}`);
+		const extraBody = {
+			rules: Array.from({ length: 1_500 }, (_, index) => ({
+				name: `rule-${index}`,
+				options: { enabled: true },
+			})),
+		};
+		for (const provider of providers) {
+			const models = Array.from({ length: 6 }, (_, index) => model(`${provider}-${index}`, provider));
+			for (const item of models) item.compat.extraBody = extraBody;
+			writeModelCache(provider, 1_000, models, true, "fp", dbPath);
+		}
+
+		const retained = retainModelCacheConnection(dbPath);
+		try {
+			const first = readModelCaches<"openai-completions">(providers, TTL_MS, () => 1_000, dbPath);
+			expect([...first.keys()].sort()).toEqual(providers);
+			for (const provider of providers) expect(first.get(provider)?.models).toHaveLength(6);
+			const firstModels = first.get(providers[0]!)!.models;
+			const compatA = firstModels[0]!.compat.extraBody;
+			const compatB = firstModels[1]!.compat.extraBody;
+			if (!compatA || !compatB) throw new Error("expected expanded compat records");
+			expect(compatA).not.toBe(compatB);
+			const rulesA = compatA.rules;
+			const rulesB = compatB.rules;
+			if (!Array.isArray(rulesA) || !Array.isArray(rulesB)) throw new Error("expected expanded compat rules");
+			expect(rulesA).not.toBe(rulesB);
+			first.clear();
+
+			const reread = readModelCaches<"openai-completions">(providers, TTL_MS, () => 1_000, dbPath);
+			expect([...reread.keys()].sort()).toEqual(providers);
+			for (const provider of providers) expect(reread.get(provider)?.models).toHaveLength(6);
+		} finally {
+			retained[Symbol.dispose]();
+		}
+	});
+
 	it("advances freshness of an unchanged refresh without rewriting the payload row", () => {
 		const before = payloadWrites();
 		write(1_000, ["a", "b"]);

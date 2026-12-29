@@ -12,7 +12,10 @@ export interface CacheEntry {
 
 interface CacheBucket {
 	entries: Map<string, CacheEntry>;
+	sizes: Map<string, number>;
 	limit: number;
+	maxBytes: number;
+	bytes: number;
 }
 
 export interface Inflight {
@@ -36,11 +39,13 @@ export interface QueryFetchContext {
  */
 export type QueryFetcher<T> = (context: QueryFetchContext, previous: T | undefined) => Promise<T>;
 
-const defaultBucket: CacheBucket = { entries: new Map(), limit: 128 };
+const MIB = 1024 * 1024;
+
+const defaultBucket: CacheBucket = { entries: new Map(), sizes: new Map(), limit: 128, maxBytes: 16 * MIB, bytes: 0 };
 /** Full session traces: MBs each, at most a few worth keeping. */
-const traceBucket: CacheBucket = { entries: new Map(), limit: 4 };
+const traceBucket: CacheBucket = { entries: new Map(), sizes: new Map(), limit: 4, maxBytes: 32 * MIB, bytes: 0 };
 /** Request detail payloads (full prompts and responses). */
-const requestBucket: CacheBucket = { entries: new Map(), limit: 16 };
+const requestBucket: CacheBucket = { entries: new Map(), sizes: new Map(), limit: 16, maxBytes: 16 * MIB, bytes: 0 };
 
 const inflight = new Map<string, Inflight>();
 
@@ -60,13 +65,43 @@ export function inflightRequest(key: string): Inflight | undefined {
 }
 
 function remember(key: string, entry: CacheEntry): void {
-	const { entries, limit } = bucketFor(key);
+	const bucket = bucketFor(key);
+	const { entries, sizes, limit, maxBytes } = bucket;
+	const previousSize = sizes.get(key);
+	if (previousSize !== undefined) bucket.bytes -= previousSize;
 	entries.delete(key);
+	const size = estimatedDataBytes(entry.data);
 	entries.set(key, entry);
-	if (entries.size > limit) {
+	sizes.set(key, size);
+	bucket.bytes += size;
+	// Keep one current response even when it alone exceeds the estimate budget so its page can still render.
+	while (entries.size > 1 && (entries.size > limit || bucket.bytes > maxBytes)) {
 		const oldest = entries.keys().next().value;
-		if (oldest !== undefined) entries.delete(oldest);
+		if (oldest === undefined) break;
+		bucket.bytes -= sizes.get(oldest) ?? 0;
+		sizes.delete(oldest);
+		entries.delete(oldest);
 	}
+}
+
+/** Approximate retained bytes of the JSON-shaped API payload without serializing another full-size copy. */
+function estimatedDataBytes(value: unknown, seen = new WeakSet<object>()): number {
+	if (typeof value === "string") return value.length * 2;
+	if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") return 8;
+	if (typeof value !== "object" || value === null) return 0;
+	if (seen.has(value)) return 0;
+	seen.add(value);
+	if (Array.isArray(value)) {
+		// Dense arrays retain a pointer-sized slot even when every item is null or another primitive.
+		let bytes = 24 + value.length * 8;
+		for (const item of value) bytes += estimatedDataBytes(item, seen);
+		return bytes;
+	}
+	let bytes = 64;
+	for (const [key, item] of Object.entries(value)) {
+		bytes += key.length * 2 + 8 + estimatedDataBytes(item, seen);
+	}
+	return bytes;
 }
 
 /**

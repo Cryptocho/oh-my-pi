@@ -339,6 +339,30 @@ describe("stats sync deduplicates forked-session entries", () => {
 		expect(prompt?.model).toBe("gpt-5.4");
 	});
 
+	it("preserves a legacy tan boundary in a parentless persistCopy header", async () => {
+		const parentFile = await writeParent([USER, CALLING, APPROVAL]);
+		// Older persistCopy kept the tan boundary in copied entries but wrote a fresh header without parentSession.
+		const forkFile = await writeFork({}, [
+			USER,
+			ZEROED,
+			APPROVAL,
+			{
+				type: "custom",
+				id: "bound001",
+				parentId: "appr01ab",
+				timestamp: TS,
+				customType: "tan-fork-boundary",
+				data: "fork0000",
+			},
+			OWN("bound001"),
+		]);
+
+		await syncAllSessions({ workers: 1, files: [forkFile, parentFile] });
+
+		expectSplitOwnership(parentFile, forkFile);
+		expect(await copiedRowOwners()).toEqual({ prompt: [parentFile], call: [parentFile], approval: [parentFile] });
+	});
+
 	it.each([
 		{ name: "its requests, prompts and tool calls", approval: false, apart: false },
 		{ name: "its tool approvals too", approval: true, apart: false },

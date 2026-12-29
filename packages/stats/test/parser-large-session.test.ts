@@ -51,14 +51,47 @@ async function writeLargeSessionFile(): Promise<string> {
 	return sessionFile;
 }
 
+async function writeLargeToolResult(size: number): Promise<{ file: string; header: string }> {
+	const dir = path.join(getSessionsDir(), "--tmp--large-session");
+	await fs.mkdir(dir, { recursive: true });
+	const file = path.join(dir, "large-tool-result.jsonl");
+	const header = `${JSON.stringify({ type: "session", id: "large-result", timestamp: new Date().toISOString(), cwd: "/tmp" })}\n`;
+	const result = `${JSON.stringify({
+		type: "message",
+		id: "result-entry",
+		parentId: null,
+		timestamp: new Date().toISOString(),
+		message: {
+			role: "toolResult",
+			toolCallId: "call",
+			content: [{ type: "text", text: "x".repeat(size) }],
+		},
+	})}\n`;
+	await fs.writeFile(file, header + result);
+	return { file, header };
+}
+
 describe("large session parsing", () => {
-	it("parses a JSONL chunk with more entries than the JavaScript argument limit", async () => {
+	it("parses large JSONL with bounded reads and an exact cursor", async () => {
 		const dir = path.join(getSessionsDir(), "--tmp--large-session");
 		await fs.mkdir(dir, { recursive: true });
 		const sessionFile = path.join(dir, "large.jsonl");
 		const entry = `${JSON.stringify({ type: "session", id: "s", timestamp: "2026-06-28T00:00:00.000Z", cwd: "/tmp" })}\n`;
 		const entryCount = 700_000;
 		await fs.writeFile(sessionFile, entry.repeat(entryCount));
+		const realHandle = await fs.open(sessionFile, "r");
+		const realRead = realHandle.read.bind(realHandle);
+		let bytesRead = 0;
+		const trackedHandle = {
+			stat: () => realHandle.stat(),
+			read: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+				const result = await realRead(buffer, offset, length, position);
+				bytesRead += result.bytesRead;
+				return result;
+			},
+			close: () => realHandle.close(),
+		} as unknown as fs.FileHandle;
+		vi.spyOn(fs, "open").mockResolvedValue(trackedHandle);
 
 		const result = await parseSessionFile(sessionFile);
 
@@ -68,6 +101,11 @@ describe("large session parsing", () => {
 		expect(result.stats).toEqual([]);
 		expect(result.userStats).toEqual([]);
 		expect(result.userLinks).toEqual([]);
+		const fileSize = (await fs.stat(sessionFile)).size;
+		// The bounded marker pre-scan plus parse each read the file once; only chunk-edge lines and the checkpoint
+		// add a small amount. Keeping this explicit protects legacy tan-boundary detection from a whole-file buffer.
+		expect(bytesRead).toBeGreaterThan(fileSize * 2);
+		expect(bytesRead).toBeLessThan(fileSize * 2 + 32 * 1024);
 	});
 
 	it("parses multi-megabyte JSONL without entering Bun.JSONL.parseChunk", async () => {
@@ -80,5 +118,52 @@ describe("large session parsing", () => {
 
 		expect(result.stats).toHaveLength(256);
 		expect(result.newOffset).toBeGreaterThan(4 * 1024 * 1024);
+	});
+
+	it("retries short reads while parsing one JSONL line across several chunks", async () => {
+		const { file } = await writeLargeToolResult(2 * 1024 * 1024);
+		const realHandle = await fs.open(file, "r");
+		const realRead = realHandle.read.bind(realHandle);
+		let reads = 0;
+		const shortReadHandle = {
+			stat: () => realHandle.stat(),
+			read: (buffer: Uint8Array, offset: number, length: number, position: number) => {
+				reads++;
+				return realRead(buffer, offset, Math.min(length, 128 * 1024), position);
+			},
+			close: () => realHandle.close(),
+		} as unknown as fs.FileHandle;
+		vi.spyOn(fs, "open").mockResolvedValue(shortReadHandle);
+
+		const result = await parseSessionFile(file);
+
+		expect(reads).toBeGreaterThan(20);
+		expect(result.newOffset).toBe((await fs.stat(file)).size);
+		expect(result.toolResults).toMatchObject([{ toolCallId: "call", resultChars: 2 * 1024 * 1024 }]);
+	});
+
+	it("does not advance the cursor when a split line is truncated before its single-buffer reread", async () => {
+		const { file, header } = await writeLargeToolResult(2 * 1024 * 1024);
+		const realHandle = await fs.open(file, "r");
+		const realRead = realHandle.read.bind(realHandle);
+		let truncated = false;
+		const changingHandle = {
+			stat: () => realHandle.stat(),
+			read: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+				if (!truncated && length > 1024 * 1024) {
+					truncated = true;
+					await fs.truncate(file, Buffer.byteLength(header));
+				}
+				return realRead(buffer, offset, length, position);
+			},
+			close: () => realHandle.close(),
+		} as unknown as fs.FileHandle;
+		vi.spyOn(fs, "open").mockResolvedValue(changingHandle);
+
+		const result = await parseSessionFile(file);
+
+		expect(truncated).toBe(true);
+		expect(result.newOffset).toBe(Buffer.byteLength(header));
+		expect(result.toolResults).toEqual([]);
 	});
 });

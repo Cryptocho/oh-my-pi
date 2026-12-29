@@ -2815,10 +2815,13 @@ class CodexStreamProcessor {
 				// the request, so the append baseline takes ownership of it.
 				state.lastRequest = runtime.requestBodyForState;
 				const nativeOutputItems = runtime.finalizeNativeOutputItems();
-				const replayableResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
-					cloneJsonTree(nativeOutputItems),
-					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal, keepItemStatus: true },
-				);
+				const sanitizedResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(nativeOutputItems, {
+					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+					keepItemStatus: true,
+				});
+				// The public history payload shares `nativeOutputItems`; detach only
+				// replayable output so caller mutations cannot alter the chain baseline.
+				const replayableResponseItems = sanitizedResponseItems ? cloneJsonTree(sanitizedResponseItems) : undefined;
 				if (responseId && replayableResponseItems && replayableResponseItems.length === nativeOutputItems.length) {
 					state.lastResponseId = responseId;
 					state.lastResponseItems = replayableResponseItems;
