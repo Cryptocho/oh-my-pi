@@ -87,6 +87,8 @@ export type AnnotationOverlayDraft =
 			annotations: { fileIndex: number; sourceIndex: number; annotation: CodeReviewAnnotation }[];
 			editor?: {
 				fileIndex: number;
+				/** Stable file identity; absent only on drafts saved by older versions. */
+				fileIdentity?: { path: string; occurrence: number };
 				sourceIndex: number;
 				scope: "file" | "line";
 				editingAnnotationIndex?: number;

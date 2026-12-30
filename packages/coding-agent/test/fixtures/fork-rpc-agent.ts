@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
@@ -10,7 +10,12 @@ import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/prelu
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	cfgCompactionAsyncEnabled,
+	cfgCompactionMethodOrder,
+	cfgCompactionThresholdTokens,
+	cfgExtendedContext,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgSttEnabled } from "@oh-my-pi/pi-coding-agent/stt/settings";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -23,8 +28,20 @@ if (!root || root.startsWith("-")) throw new Error("fork-rpc-agent: expected the
 const defaultOn = new Set((process.argv[3] ?? "").split(",").filter(Boolean));
 process.chdir(root);
 const cwd = process.cwd();
+const sessionModel = buildModel({
+	provider: "anthropic",
+	id: "claude-sonnet-4-5",
+	name: "Claude Sonnet test model",
+	api: "anthropic-messages",
+	baseUrl: "https://api.anthropic.com",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 8192,
+});
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
-authStorage.keys.setRuntime("anthropic", "test-key");
+authStorage.keys.setRuntime(sessionModel.provider, "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const askHtml =
 	'<form><p>Where?</p><label><input type="radio" name="target" value="staging" checked> staging</label><label><input type="radio" name="target" value="prod"> prod</label></form>';
@@ -72,26 +89,42 @@ const side = createMockModel({
 });
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: {
+		model: defaultOn.has("text-only") ? { ...sessionModel, input: ["text"] } : sessionModel,
+		systemPrompt: ["Test"],
+		tools: [],
+	},
 	streamFn: mock.stream,
 });
 // Config values, not overrides, so the slash commands can turn them off again.
-const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
+const settings = Settings.isolated({
+	...(defaultOn.has("compaction") ? {} : { "compaction.enabled": false }),
+	"goal.continuationModes": ["rpc"],
+});
 if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
+// `compaction` compacts at half of the session model's 200K window, with a summary it can prepare in the background.
+if (defaultOn.has("compaction")) {
+	cfgCompactionThresholdTokens.set(settings, 100_000);
+	cfgCompactionMethodOrder.set(settings, ["soft"]);
+}
+if (defaultOn.has("compaction-sync")) cfgCompactionAsyncEnabled.set(settings, false);
+if (defaultOn.has("compaction-no-method")) cfgCompactionMethodOrder.set(settings, []);
+// The session model of `compaction-images` cannot read the images this method archives history into.
+if (defaultOn.has("compaction-images")) cfgCompactionMethodOrder.set(settings, ["snapcompact"]);
 if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
 if (defaultOn.has("stt")) cfgSttEnabled.set(settings, true);
 if (defaultOn.has("offline")) cfgOffline.set(settings, true);
 // `stt-session-model` adds a speech-to-text model from the session's own provider and makes it the dictation role.
 if (defaultOn.has("stt-session-model")) {
 	const sttModel = {
-		...getBundledModel("anthropic", "claude-sonnet-4-5")!,
+		...sessionModel,
 		id: "test-dictation",
 		api: "openai-transcriptions" as const,
 		kind: "stt" as const,
 	};
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	modelRegistry.getAvailable = (...args) => [...getAvailable(...args), sttModel];
-	settings.setModelRole("dictation", "anthropic/test-dictation");
+	settings.setModelRole("dictation", `${sessionModel.provider}/test-dictation`);
 }
 // Like a session with eval, the computer prelude loads while `computer.enabled` is on.
 const computerPrelude: EvalPreludeDefinition = {

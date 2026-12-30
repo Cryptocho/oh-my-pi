@@ -97,6 +97,7 @@ import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
+import type { CompactionBoundaries } from "../session/context-usage";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
@@ -701,6 +702,8 @@ export interface ExecutorOptions {
 	 * and the agent's transcript places it.
 	 */
 	rootSessionId?: string;
+	/** `instanceKey` of the top-level session the agent ends with (`AgentRef.ownerKey`). */
+	ownerKey?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/**
@@ -1959,6 +1962,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Shallow copy of the last emitted progress: a snapshot that differs from it only in `durationMs` is dropped.
 	// Sound because every progress field is replaced, never mutated in place, and only when its value changes.
 	let lastEmittedProgress: AgentProgress | undefined;
+	let compactionBoundaries: CompactionBoundaries | null | undefined;
 
 	// Recompute progress.recentOutput from the capped tail. Deferred: text_delta
 	// appends only extend the tail and mark it dirty; the (up to 8KB) split/filter
@@ -2001,6 +2005,21 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// Keep the current preview when it is unchanged, so its identity marks a change.
 		if (!progress.streaming || !sameFields(progress.streaming, next)) progress.streaming = next;
 	};
+	/**
+	 * Reads the session's current threshold at the emit boundary, following model and settings changes.
+	 * Do not publish a switched-to model's positions until its identity matches progress.
+	 */
+	const refreshCompactionBoundaries = (): boolean => {
+		const model = activeSession?.model;
+		if (!activeSession || !model || formatModelStringWithRouting(model) !== progress.resolvedModelIdentity) {
+			return false;
+		}
+		const current = compactionBoundaries;
+		const next = activeSession.compactionBoundaries;
+		if (current === next || (current && next && sameFields(current, next))) return false;
+		compactionBoundaries = next;
+		return true;
+	};
 	/** What the model now produces, other than a call it is writing; undefined once nothing streams. */
 	const setStreaming = (state: AgentStreaming | undefined) => {
 		streamingCall = undefined;
@@ -2038,6 +2057,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const emitProgressNow = (force = false) => {
 		refreshRecentOutput();
 		refreshStreamingCall();
+		const boundariesChanged = refreshCompactionBoundaries();
 		const now = Date.now();
 		lastProgressCheckMs = now;
 		// The registry's liveness follows the agent's work, not the published cadence: a reasoning
@@ -2045,7 +2065,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
 		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
-		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
+		if (
+			!force &&
+			!boundariesChanged &&
+			now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS &&
+			!progressChangedSinceEmit()
+		) {
+			return;
+		}
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };
 		onProgress?.({ ...progress });
@@ -2058,6 +2085,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			detached: args.detached,
 			assignment,
 			progress: { ...progress },
+			compactionBoundaries,
 			sessionFile: args.sessionFile,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
@@ -6054,6 +6082,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentSessionKey: options.parentSessionKey,
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,
+					ownerKey: options.ownerKey,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,

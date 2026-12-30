@@ -161,5 +161,8 @@ export async function getOrFetchMrDiff(options: MrDiffLookupOptions): Promise<Vi
 		fetchRevision: () => fetchMrDiffRevision(options),
 		fetchFresh: () => fetchMrDiffFresh(options),
 	});
-	return { ...lookup, payload: { unified: lookup.rendered, files: lookup.payload.files } };
+	// Old live MR cache rows may have file offsets split at bare CRs.
+	// Rebuild their file index from the raw patch using current rules.
+	const files = lookup.status === "fresh" ? parsePrUnifiedDiff(lookup.rendered).files : lookup.payload.files;
+	return { ...lookup, payload: { unified: lookup.rendered, files } };
 }

@@ -356,3 +356,103 @@ panelSuite({
 		return { view: () => <AnnotationReview model={model} />, steps };
 	},
 });
+
+it("restores diff notes and an open edit by file path and occurrence", () => {
+	const row = {
+		kind: "added" as const,
+		raw: "+ changed",
+		content: " changed",
+		newLine: 1,
+		hunkHeader: H,
+	};
+	const { model } = mountReview(
+		{
+			kind: "diff",
+			mode: "review",
+			files: [diffFile("repeat.ts", H, [row]), diffFile("repeat.ts", H, [row], { occurrence: 2 })],
+		},
+		80,
+	);
+
+	model.restoreDraft({
+		kind: "diff",
+		annotations: [
+			{
+				fileIndex: 0,
+				sourceIndex: 99,
+				annotation: {
+					path: "removed.ts",
+					occurrence: 1,
+					scope: "line",
+					hunkHeader: H,
+					rawLine: "+ gone",
+					note: "drop",
+				},
+			},
+			{
+				fileIndex: 0,
+				sourceIndex: 0,
+				annotation: {
+					path: "repeat.ts",
+					occurrence: 2,
+					scope: "line",
+					hunkHeader: H,
+					rawLine: "+ changed",
+					note: "keep",
+				},
+			},
+		],
+		editor: { fileIndex: 0, sourceIndex: 0, scope: "line", editingAnnotationIndex: 1, text: "draft" },
+	});
+
+	expect(model.notes).toHaveLength(1);
+	expect(model.notes[0]).toMatchObject({ fileIndex: 1, sourceIndex: 0, annotation: { note: "keep" } });
+	expect(model.fileIndex).toBe(1);
+	expect(model.editingIndex).toBe(0);
+	expect(model.annotating).toBe(true);
+	expect(model.draft.text).toBe("draft");
+});
+
+it("restores an unfinished diff editor after the file list is reindexed", () => {
+	const row = {
+		kind: "added" as const,
+		raw: "+ changed",
+		content: " changed",
+		newLine: 1,
+		hunkHeader: H,
+	};
+	const old = mountReview(
+		{
+			kind: "diff",
+			mode: "review",
+			files: [
+				diffFile("src/one.ts", H, [row]),
+				diffFile("src/phantom.ts", H, [row]),
+				diffFile("src/two.ts", H, [row]),
+			],
+		},
+		80,
+	).model;
+	old.fileIndex = 2;
+	old.sourceIndex = 0;
+	old.annotating = true;
+	old.scope = "line";
+	old.draft = { text: "unfinished", cursor: "unfinished".length };
+	const draft = old.getDraft();
+	expect(draft).toMatchObject({
+		kind: "diff",
+		editor: { fileIndex: 2, fileIdentity: { path: "src/two.ts", occurrence: 1 } },
+	});
+
+	const current = mountReview(
+		{
+			kind: "diff",
+			mode: "review",
+			files: [diffFile("src/one.ts", H, [row]), diffFile("src/two.ts", H, [row])],
+		},
+		80,
+	).model;
+	current.restoreDraft(draft);
+	expect(current.fileIndex).toBe(1);
+	expect(current.draft.text).toBe("unfinished");
+});

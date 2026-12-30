@@ -16,6 +16,7 @@ import {
 import type { Settings } from "../config/settings";
 import agentCreationArchitectPrompt from "../prompts/system/agent-creation-architect.md" with { type: "text" };
 import agentCreationUserPrompt from "../prompts/system/agent-creation-user.md" with { type: "text" };
+import { AgentRegistry } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import { refreshAgentDiscovery } from "../task";
 import { discoverAgents } from "../task/discovery";
@@ -139,6 +140,10 @@ export function createAgentsHubDeps(
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
+				// Private registry, id, and subagent depth keep this temporary session from replacing host Main or its lifecycle.
+				agentRegistry: new AgentRegistry(),
+				agentId: "AgentGenerator",
+				taskDepth: 1,
 				// A helper for the host session: the host keeps the process-wide effects and provider toggles.
 				bindProcessState: false,
 			});

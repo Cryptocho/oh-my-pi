@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, useSessionHarness, userMessage } from "../../helpers/agent-session-8";
+import { appendTrimmableTurn, useSessionHarness } from "../../helpers/agent-session-8";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 describe("auto-compaction row", () => {
@@ -15,16 +15,7 @@ describe("auto-compaction row", () => {
 	it("is painted before cold-resume maintenance starts shaking", async () => {
 		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: twoHoursAgo });
-		sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId: "tc-1",
-			toolName: "bash",
-			content: [{ type: "text", text: "old noisy log line ".repeat(600) }],
-			isError: false,
-			timestamp: twoHoursAgo + 1_000,
-		});
-		sessionManager.appendMessage(assistantMessage("done with old task", { timestamp: twoHoursAgo + 2_000 }));
+		appendTrimmableTurn(sessionManager, twoHoursAgo);
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
@@ -32,6 +23,7 @@ describe("auto-compaction row", () => {
 				"compaction.idleMethodOrder": ["shake"],
 				"compaction.idleThresholdTokens": 500,
 				"compaction.idleTimeoutSeconds": 300,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);

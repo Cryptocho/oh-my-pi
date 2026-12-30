@@ -189,6 +189,66 @@ describe("idle compaction gate", () => {
 		).toEqual({ shouldRun: false, reason: "no-eligible-methods" });
 	});
 
+	it("treats a switched-to warm prefix as cold only when uncached turns cross the compaction trigger", () => {
+		const switched = {
+			...resume,
+			modelSwitched: true,
+			compactionTriggerTokens: 100,
+			promptCacheStatus: warm,
+		};
+		expect(evaluateIdleCompactionGate({ ...switched, contextTokens: 199 })).toEqual({
+			shouldRun: false,
+			reason: "cache-warm",
+		});
+		expect(evaluateIdleCompactionGate({ ...switched, contextTokens: 200 })).toMatchObject({
+			shouldRun: true,
+			methods: ["shake"],
+			coldReason: "model-switch",
+			contextTokens: 200,
+			thresholdTokens: 100,
+		});
+	});
+
+	it("drops shake and spotlight when a trim would not pay off, planning it only after cheaper checks", () => {
+		const asked: number[] = [];
+		const settingsWithFallback: CompactionSettings = {
+			...settings,
+			idleMethodOrder: ["spotlight", "shake", "smolscan"],
+		};
+		const trimPaysOff = (tokens: number) => {
+			asked.push(tokens);
+			return false;
+		};
+		expect(
+			evaluateIdleCompactionGate({
+				...resume,
+				spotlightAvailable: true,
+				settings: settingsWithFallback,
+				trimPaysOff,
+			}),
+		).toMatchObject({ shouldRun: true, methods: ["smolscan"] });
+		expect(asked).toEqual([resume.contextTokens]);
+		expect(
+			evaluateIdleCompactionGate({
+				...resume,
+				contextTokens: 99,
+				spotlightAvailable: true,
+				settings: settingsWithFallback,
+				trimPaysOff,
+			}),
+		).toEqual({ shouldRun: false, reason: "below-threshold" });
+		expect(asked).toEqual([resume.contextTokens]);
+
+		expect(
+			evaluateIdleCompactionGate({
+				...resume,
+				spotlightAvailable: true,
+				settings: { ...settings, idleMethodOrder: ["spotlight", "shake"] },
+				trimPaysOff: () => false,
+			}),
+		).toEqual({ shouldRun: false, reason: "low-savings" });
+	});
+
 	const modelSwitch: PromptCacheStatus = { ...warm, state: "cold", reason: { kind: "model", from: "old", to: "new" } };
 	for (const promptCacheStatus of [modelSwitch, undefined]) {
 		it(`${promptCacheStatus ? "a stale model cache mismatch" : "an unknown cache status"} alone requires a full idle interval`, () => {

@@ -23,6 +23,26 @@ const DIFF = `diff --git a/src/value.ts b/src/value.ts
 +export const value = 2;
 `;
 
+const LEGACY_SPLIT_DIFF = `diff --git a/src/one.ts b/src/one.ts
+--- a/src/one.ts
++++ b/src/one.ts
+@@ -1 +1 @@
+-old
++new\rdiff --git a/src/phantom.ts b/src/phantom.ts
+diff --git a/src/two.ts b/src/two.ts
+--- a/src/two.ts
++++ b/src/two.ts
+@@ -1 +1 @@
+-old
++new
+diff --git a/src/three.ts b/src/three.ts
+--- a/src/three.ts
++++ b/src/three.ts
+@@ -1 +1 @@
+-old
++new
+`;
+
 describe("annotation drafts", () => {
 	it("keeps a closed diff draft without its parsed snapshot, restores it, and drops it once sent for review", async () => {
 		using tempDir = TempDir.createSync("pi-annotation-drafts-");
@@ -47,7 +67,10 @@ describe("annotation drafts", () => {
 		const restoreDraft = vi.fn();
 		const second = await openAnnotationDraft(session, { kind: "diff", target });
 		second.restore(overlay(restoreDraft));
-		expect(restoreDraft).toHaveBeenCalledWith(state);
+		expect(restoreDraft).toHaveBeenCalledWith({
+			...state,
+			editor: { ...state.editor, fileIdentity: { path: "src/value.ts", occurrence: 1 } },
+		});
 		await second.close({ action: "review" });
 		expect(await loadAnnotationDrafts(session)).toEqual([]);
 	});
@@ -60,5 +83,53 @@ describe("annotation drafts", () => {
 		const file = path.join(tempDir.path(), "annotation-drafts", "s1", `draft-${key}.json`);
 		await Bun.write(file, JSON.stringify({ key, updatedAt: 1, source, state: null }));
 		expect(await loadAnnotationDrafts(session)).toEqual([]);
+	});
+
+	it("migrates an unfinished editor from a legacy file index to its path", async () => {
+		using tempDir = TempDir.createSync("pi-annotation-drafts-");
+		const session = sessionIn(tempDir);
+		const target = createResolvedReviewTarget("uncommitted", "Uncommitted changes", LEGACY_SPLIT_DIFF, "No changes");
+		const state: AnnotationOverlayDraft = {
+			kind: "diff",
+			annotations: [
+				{
+					fileIndex: 2,
+					sourceIndex: 0,
+					annotation: {
+						path: "src/two.ts",
+						occurrence: 1,
+						scope: "line",
+						hunkHeader: "@@ -1 +1 @@",
+						rawLine: "+new",
+						note: "saved",
+					},
+				},
+			],
+			editor: { fileIndex: 2, sourceIndex: 0, scope: "line", text: "unfinished" },
+		};
+		const overlay = { getDraft: () => state } as unknown as AnnotationReviewModel;
+
+		const opened = await openAnnotationDraft(session, { kind: "diff", target });
+		opened.restore(overlay);
+		await opened.close(undefined);
+
+		const [loaded] = await loadAnnotationDrafts(session);
+		expect(loaded?.state).toMatchObject({
+			kind: "diff",
+			annotations: [{ fileIndex: 2, annotation: { path: "src/two.ts", note: "saved" } }],
+			editor: {
+				fileIndex: 2,
+				fileIdentity: { path: "src/two.ts", occurrence: 1 },
+				text: "unfinished",
+			},
+		});
+		expect(loaded?.source.kind).toBe("diff");
+		if (loaded?.source.kind === "diff") {
+			expect(loaded.source.target.snapshot.files.map(file => file.path)).toEqual([
+				"src/one.ts",
+				"src/two.ts",
+				"src/three.ts",
+			]);
+		}
 	});
 });

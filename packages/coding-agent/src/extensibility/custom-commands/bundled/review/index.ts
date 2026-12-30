@@ -8,6 +8,7 @@ import { findScopedSettings } from "../../../../config/settings";
 import type { CustomCommand, CustomCommandAPI } from "../../../../extensibility/custom-commands/types";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
 import { searchSelect } from "../../../../extensibility/extensions/search-select";
+import { type ParsedPrUrl, parsePrUrl } from "../../../../internal-urls/issue-pr-protocol";
 import { parseMrUrl } from "../../../../internal-urls/mr-protocol";
 import { parseInternalUrl } from "../../../../internal-urls/parse";
 import reviewCustomRequestTemplate from "../../../../prompts/review-custom-request.md" with { type: "text" };
@@ -69,8 +70,6 @@ const GITHUB_REF_PATTERN = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/;
 const CHANGE_NUMBER_PATTERN = /^([#!])([1-9]\d*)$/;
 /** `.`, `..`, `~` (alone or followed by a separator), an absolute path, or a drive path. */
 const DIR_ARG_PATTERN = /^(?:\.{1,2}(?:[\\/]|$)|~(?:[\\/]|$)|[\\/]|[A-Za-z]:[\\/])/;
-const PR_SCHEME_PATTERN =
-	/^pr:\/\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/([1-9]\d*)(?:\/diff(?:\/(?:all|[1-9]\d*))?)?(?:\?at=\d+)?$/;
 const PR_REF_TEXT_PATTERN =
 	/https:\/\/github\.com\/[^\s<>"']+|pr:\/\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[^\s<>"']+|https:\/\/[^\s<>"'/]+\/[^\s<>"']*\/-\/merge_requests\/[^\s<>"']+|mr:\/\/[^\s<>"']+/g;
 
@@ -105,13 +104,54 @@ function parseGithubPrUrl(text: string): ReviewPrRef | undefined {
 	return { forge: "github", repo: `${owner}/${repo}`, number, raw: text, kind: "github-url" };
 }
 
-function parsePrSchemeRef(text: string): ReviewPrRef | undefined {
-	const match = PR_SCHEME_PATTERN.exec(text);
-	if (!match) return undefined;
-	const [, owner, repo, numberPart] = match;
-	const number = parsePositivePrNumber(numberPart);
-	if (number === undefined) return undefined;
-	return { forge: "github", repo: `${owner}/${repo}`, number, raw: text, kind: "pr-url" };
+function parsePrScheme(text: string): ParsedPrUrl | undefined {
+	if (!text.startsWith("pr://")) return undefined;
+	try {
+		return parsePrUrl(parseInternalUrl(text));
+	} catch {
+		return undefined;
+	}
+}
+
+interface ShortPrRef {
+	kind: "short-pr-url";
+	number: number;
+	raw: string;
+}
+
+type ParsedReviewRef = ReviewPrRef | ShortPrRef;
+
+function parsePrSchemeRef(text: string): ParsedReviewRef | undefined {
+	const parsed = parsePrScheme(text);
+	if (!parsed || parsed.kind === "list") return undefined;
+	if (!parsed.repo) return { kind: "short-pr-url", number: parsed.number, raw: text };
+	return { forge: "github", repo: parsed.repo, number: parsed.number, raw: text, kind: "pr-url" };
+}
+
+function parseReviewTarget(text: string): ParsedReviewRef | undefined {
+	const candidate = stripTrailingPrRefPunctuation(text);
+	return (
+		parseGithubPrUrl(candidate) ??
+		parsePrSchemeRef(candidate) ??
+		parseGithubRef(candidate) ??
+		parseGitlabMrUrl(candidate) ??
+		parseMrSchemeRef(candidate)
+	);
+}
+
+export function parseReviewPrRef(text: string): ReviewPrRef | undefined {
+	const parsed = parseReviewTarget(text);
+	return parsed?.kind === "short-pr-url" ? undefined : parsed;
+}
+
+function parseCheckoutChange(text: string): { prefix: string; number: number } | undefined {
+	const match = CHANGE_NUMBER_PATTERN.exec(text);
+	if (match) {
+		const number = parsePositivePrNumber(match[2]);
+		return number === undefined ? undefined : { prefix: match[1]!, number };
+	}
+	const parsed = parseReviewTarget(text);
+	return parsed?.kind === "short-pr-url" ? { prefix: "#", number: parsed.number } : undefined;
 }
 
 /** GitHub `owner/repo#N` shorthand. */
@@ -154,17 +194,6 @@ function parseMrSchemeRef(text: string): ReviewPrRef | undefined {
 	}
 }
 
-export function parseReviewPrRef(text: string): ReviewPrRef | undefined {
-	const candidate = stripTrailingPrRefPunctuation(text);
-	return (
-		parseGithubPrUrl(candidate) ??
-		parsePrSchemeRef(candidate) ??
-		parseGithubRef(candidate) ??
-		parseGitlabMrUrl(candidate) ??
-		parseMrSchemeRef(candidate)
-	);
-}
-
 /** `PR owner/repo#N` for GitHub, `MR host/group/project!N` for GitLab. */
 export function formatReviewRefLabel(ref: ReviewPrRef): string {
 	return ref.forge === "gitlab" ? `MR ${ref.repo}!${ref.number}` : `PR ${ref.repo}#${ref.number}`;
@@ -173,9 +202,10 @@ export function formatReviewRefLabel(ref: ReviewPrRef): string {
 /**
  * A leading path that is an existing directory names the checkout; any other
  * leading path (`./src/auth.ts …`) stays instruction text. Only the next
- * argument may be a `#N`/`!N` number or `owner/repo#N`, so prose citing a
- * related PR keeps its meaning; full URLs and `pr://`/`mr://` still match
- * anywhere. Throws when a number cannot be resolved.
+ * argument may be a `#N`/`!N`/`pr://N` number or `owner/repo#N`, so prose
+ * citing a related PR keeps its meaning; URLs and `pr://`/`mr://` refs that
+ * name a repository still match anywhere. Throws when a number cannot be
+ * resolved.
  */
 export async function resolveReviewRequest(args: string[], sessionCwd: string): Promise<ReviewRequest> {
 	const rest = [...args];
@@ -189,28 +219,44 @@ export async function resolveReviewRequest(args: string[], sessionCwd: string): 
 		}
 	}
 	let prRef: ReviewPrRef | undefined;
-	const numberMatch = rest[0] !== undefined ? CHANGE_NUMBER_PATTERN.exec(rest[0]) : null;
-	const number = numberMatch ? parsePositivePrNumber(numberMatch[2]) : undefined;
-	if (numberMatch && number !== undefined) {
-		rest.shift();
-		try {
-			prRef =
-				numberMatch[1] === "!"
-					? mrNumberRef(await glab.resolveDefaultGitlabProjectMemoized(cwd), number)
-					: prNumberRef(await gh.resolveDefaultRepoMemoized(cwd), number);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			throw new Error(`Cannot resolve ${numberMatch[0]} in ${pickerText(shortenPath(cwd))}: ${message}`);
-		}
+	const change = rest[0] !== undefined ? parseCheckoutChange(rest[0]) : undefined;
+	if (change) {
+		const label = pickerText(rest.shift()!);
+		prRef = await resolveCheckoutRef(cwd, label, async () =>
+			change.prefix === "!"
+				? mrNumberRef(await glab.resolveDefaultGitlabProjectMemoized(cwd), change.number)
+				: prNumberRef(await gh.resolveDefaultRepoMemoized(cwd), change.number),
+		);
 	} else {
-		// `owner/repo#N` counts only first; URL and scheme refs count anywhere.
-		const index = rest.findIndex((arg, i) => {
-			const ref = parseReviewPrRef(arg);
-			return ref !== undefined && (i === 0 || ref.kind !== "github-ref");
-		});
-		if (index >= 0) prRef = parseReviewPrRef(rest.splice(index, 1)[0]!);
+		// `owner/repo#N` counts only first; URL and scheme refs (including short `pr://N`) count anywhere.
+		for (let i = 0; i < rest.length; i++) {
+			const parsed = parseReviewTarget(rest[i]!);
+			if (!parsed || (i > 0 && parsed.kind === "github-ref")) continue;
+			rest.splice(i, 1);
+			prRef =
+				parsed.kind === "short-pr-url"
+					? await resolveCheckoutRef(cwd, `pr://${parsed.number}`, async () => ({
+							...prNumberRef(await gh.resolveDefaultRepoMemoized(cwd), parsed.number),
+							raw: parsed.raw,
+						}))
+					: parsed;
+			break;
+		}
 	}
 	return { cwd, prRef, extraInstructions: rest.join(" ") };
+}
+
+async function resolveCheckoutRef(
+	cwd: string,
+	label: string,
+	resolve: () => Promise<ReviewPrRef>,
+): Promise<ReviewPrRef> {
+	try {
+		return await resolve();
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(`Cannot resolve ${label} in ${pickerText(shortenPath(cwd))}: ${message}`);
+	}
 }
 
 function extractReviewPrRefsFromText(text: string): ReviewPrRef[] {
@@ -517,7 +563,8 @@ async function selectPullRequestRef(cwd: string, ctx: CustomCommandContext): Pro
 			};
 		},
 		direct: query => {
-			const number = parsePositivePrNumber(query.startsWith(prefix) ? query.slice(1) : query);
+			const change = parseCheckoutChange(query);
+			const number = change?.prefix === prefix ? change.number : parsePositivePrNumber(query);
 			if (number !== undefined) {
 				const ref = source.refForNumber(number);
 				return [{ label: `${prefix}${number}`, description: `Review ${formatReviewRefLabel(ref)}`, value: ref }];

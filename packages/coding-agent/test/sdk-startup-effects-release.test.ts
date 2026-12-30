@@ -5,6 +5,9 @@ import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-set
 import { effectsSettings } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -26,8 +29,12 @@ describe("createAgentSession process-state holds", () => {
 			agentId: "0-Sub",
 		});
 	/** A helper session (e.g. a security scan) on a clone of the host settings. */
-	const startHelper = async (host: Settings) =>
-		kit.start({ settings: await host.cloneForCwd(kit.dir.path()), bindProcessState: false });
+	const startHelper = async (host: Settings, agentId?: string) =>
+		kit.start({
+			settings: await host.cloneForCwd(kit.dir.path()),
+			bindProcessState: false,
+			...(agentId ? { agentId } : {}),
+		});
 
 	afterEach(async () => {
 		await kit.disposeSessions();
@@ -73,6 +80,40 @@ describe("createAgentSession process-state holds", () => {
 		expect(isProviderEnabled("claude")).toBe(false);
 		cfgDisabledProviders.set(parent, []);
 		expect(isProviderEnabled("claude")).toBe(true);
+	});
+
+	it("a helper session releases only its spawn tree and leaves the host tree revivable", async () => {
+		const hostSettings = topLevel();
+		const host = await kit.start({ settings: hostSettings });
+		const helper = await startHelper(hostSettings, "Scan");
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const worker = registry.register({
+			id: "Worker",
+			displayName: "task",
+			kind: "sub",
+			ownerKey: host.instanceKey,
+			session: null,
+			status: "parked",
+		});
+		const reviewer = registry.register({
+			id: "Reviewer",
+			displayName: "task",
+			kind: "sub",
+			ownerKey: helper.instanceKey,
+			session: null,
+			status: "parked",
+		});
+		const revived = { dispose: async () => {} } as unknown as AgentSession;
+		lifecycle.adopt("Worker", { idleTtlMs: 0, revive: async () => revived }, worker);
+		lifecycle.adopt("Reviewer", { idleTtlMs: 0 }, reviewer);
+
+		await helper.dispose();
+
+		expect(registry.get("Worker")).toBe(worker);
+		expect(registry.get("Reviewer")).toBeUndefined();
+		expect(lifecycle.has("Worker", worker)).toBe(true);
+		expect(await lifecycle.ensureLive("Worker")).toBe(revived);
 	});
 
 	it("keeps host edits reaching discovery during a helper session and after a top-level session ends", async () => {

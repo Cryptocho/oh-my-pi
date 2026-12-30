@@ -16,6 +16,7 @@ import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils"
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { compileNotifyPattern, type NotifyBatch, OutputNotifier } from "../async/notify";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
+import { shellProcessForwardsTerm } from "../exec/shell-process-protocol";
 import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
@@ -475,6 +476,26 @@ async function terminateAdopted(target: Process, timeoutMs: number): Promise<voi
 	target.killTree(os.constants.signals.SIGTERM);
 	if (await target.waitForExit({ timeoutMs })) return;
 	killProcessFamily([target.pid]);
+}
+
+function forwardsTerm(proc: ProcSpec | undefined): boolean {
+	return proc !== undefined && shellProcessForwardsTerm(proc.args);
+}
+
+/** Stop a launched unit's tree. A shell worker owns its polite stop: it signals each process it runs once. */
+async function terminateUnitProcess(
+	entry: UnitEntry,
+	target: Process,
+	gracefulMs: number,
+	timeoutMs: number,
+): Promise<void> {
+	if (entry.snapshot.adopted) return terminateAdopted(target, gracefulMs);
+	await target.terminate({
+		group: true,
+		rootForwardsTerm: forwardsTerm(entry.proc),
+		gracefulMs,
+		timeoutMs,
+	});
 }
 
 function defaultProcPolicy(proc: ProcSpec, hold: UnitPolicy["hold"] | undefined): UnitPolicy {
@@ -2365,9 +2386,7 @@ export class UnitTable {
 		this.#transition(entry);
 		const pid = entry.snapshot.pids[0];
 		const processRef = pid === undefined ? null : Process.fromPid(pid);
-		if (processRef && entry.snapshot.adopted) await terminateAdopted(processRef, timeoutMs);
-		else if (processRef)
-			await processRef.terminate({ group: true, gracefulMs: timeoutMs, timeoutMs: timeoutMs + 1_000 });
+		if (processRef) await terminateUnitProcess(entry, processRef, timeoutMs, timeoutMs + 1_000);
 		else runtime.pty?.kill();
 		const settled = await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs + 1_000);
 		if (!settled && runtime.pty) runtime.pty.kill();
@@ -2530,8 +2549,7 @@ export class UnitTable {
 		}
 		if (wasLive && pid !== undefined && isSameProcess(pid, stored.pidStartedAt)) {
 			const target = Process.fromPid(pid);
-			if (target && stored.snapshot.adopted) await terminateAdopted(target, 500);
-			else await target?.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
+			if (target) await terminateUnitProcess(entry, target, 500, 2_000);
 		}
 		if (wasLive) {
 			entry.snapshot.state = "exited";

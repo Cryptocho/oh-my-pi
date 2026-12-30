@@ -1,13 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { bubbleKey } from "@oh-my-pi/pi-tui/dispatch";
 import type { UiEvent } from "@oh-my-pi/pi-tui";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../../helpers/native-shell";
+import { withPainted } from "../../../helpers/codingagen-11";
 import type { TranscriptEntryLike } from "../../../../src/session/transcript/transcript-entry";
 import type { CopyPickSource } from "../../../../src/modes/view-model/overlays/copy-selector";
 import { CopySelector } from "../../../../src/ui/overlays/pickers/copy-selector";
-import { type Driver, pickerSuite } from "./harness";
+import { keyFromRaw, type Driver, pickerSuite } from "./harness";
 
 const usage = {
 	input: 10,
@@ -166,6 +168,42 @@ test("activating a turn without blocks accepts it at once", async () => {
 	]);
 	copy.send("activate", "plain");
 	expect(copy.contents()).toEqual(["plain prose"]);
+});
+
+test("Tern's Clear search action brings every turn back when the filter matches nothing", () => {
+	const entries = [
+		entry("one", null, { role: "user", content: "first", timestamp: 1 }),
+		entry("two", "one", { role: "user", content: "second", timestamp: 2 }),
+	];
+	withPainted(
+		() => <CopySelector entries={entries} onPick={noop} onCancel={noop} />,
+		(_paint, node) => {
+			const picker = () => node.props() as unknown as TspPickerProps;
+			for (const raw of ["f", "z"]) bubbleKey([node], keyFromRaw(raw));
+			expect(picker()).toMatchObject({ query: "z", items: [], selected: null });
+			node.handlers.onAction?.("clear", { type: "action", key: "", act: "clear", mods: [] });
+			expect(picker().items!.map(item => item.id)).toEqual(["one", "two"]);
+			expect(picker()).toMatchObject({ query: "", selected: "two" });
+		},
+	);
+});
+
+test("ignores a late selection event for a turn filtered out of the list", () => {
+	const entries = [
+		entry("match", null, { role: "user", content: "needle in this turn", timestamp: 1 }),
+		entry("filtered-out", "match", { role: "user", content: "unrelated", timestamp: 2 }),
+	];
+	withPainted(
+		() => <CopySelector entries={entries} onPick={noop} onCancel={noop} />,
+		(_paint, node) => {
+			const picker = () => node.props() as unknown as TspPickerProps;
+			for (const raw of ["f", ..."needle"]) bubbleKey([node], keyFromRaw(raw));
+			expect(picker()).toMatchObject({ items: [{ id: "match" }], selected: "match" });
+
+			node.handlers.onSelect?.("filtered-out", { type: "select", key: "list", item: "filtered-out" });
+			expect(picker()).toMatchObject({ items: [{ id: "match" }], selected: "match" });
+		},
+	);
 });
 
 pickerSuite({

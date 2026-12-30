@@ -11,9 +11,12 @@ import {
 	buildSearchDateQualifier,
 	GithubTool,
 	getOrFetchPrDiff,
+	getPinnedPrDiff,
 	parsePrUnifiedDiff,
 	parseSearchDateBound,
 	resolveDefaultRepoMemoized,
+	retainPrDiffGeneration,
+	type PrDiffFile,
 } from "@oh-my-pi/pi-coding-agent/tools/gh";
 import {
 	parseIssueUrl,
@@ -337,6 +340,128 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 
 		await expect(fetchDiff(81)).rejects.toThrow("authentication required");
 		expect(jsonSpy).not.toHaveBeenCalled();
+	});
+});
+
+describe("getOrFetchPrDiff cached file indexes", () => {
+	let cacheDir: string;
+	let previousCacheDb: string | undefined;
+
+	beforeEach(async () => {
+		previousCacheDb = process.env.OMP_GITHUB_CACHE_DB;
+		cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-diff-index-"));
+		process.env.OMP_GITHUB_CACHE_DB = path.join(cacheDir, "github-cache.db");
+		resetGithubCache();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		resetGithubCache();
+		if (previousCacheDb === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
+		else process.env.OMP_GITHUB_CACHE_DB = previousCacheDb;
+		await removeWithRetries(cacheDir);
+	});
+
+	it("reindexes live cached diffs but keeps already retained file indices", async () => {
+		const rendered = [
+			"diff --git a/src/one.ts b/src/one.ts",
+			"--- a/src/one.ts",
+			"+++ b/src/one.ts",
+			"@@ -1 +1 @@",
+			"-old",
+			"+new\rdiff --git a/src/phantom.ts b/src/phantom.ts",
+			"diff --git a/src/two.ts b/src/two.ts",
+			"--- a/src/two.ts",
+			"+++ b/src/two.ts",
+			"@@ -1 +1 @@",
+			"-old",
+			"+new",
+			"",
+		].join("\n");
+		const phantomOffset = rendered.indexOf("diff --git a/src/phantom.ts");
+		const secondOffset = rendered.indexOf("diff --git a/src/two.ts");
+		const legacyFiles: PrDiffFile[] = [
+			{
+				path: "src/one.ts",
+				additions: 1,
+				deletions: 1,
+				changeType: "modified",
+				startOffset: 0,
+				endOffset: phantomOffset,
+			},
+			{
+				path: "src/phantom.ts",
+				additions: 1,
+				deletions: 0,
+				changeType: "added",
+				startOffset: phantomOffset,
+				endOffset: secondOffset,
+			},
+			{
+				path: "src/two.ts",
+				additions: 1,
+				deletions: 1,
+				changeType: "modified",
+				startOffset: secondOffset,
+				endOffset: rendered.length,
+			},
+		];
+		const cacheAuthKey = "legacy-diff-index";
+		const repo = "owner/repo";
+		const number = 94;
+		const fetchedAt = Date.now() - 1_000;
+		const oldGeneration = retainPrDiffGeneration({
+			repo,
+			number,
+			rendered,
+			files: legacyFiles,
+			fetchedAt,
+			cacheAuthKey,
+		});
+		putCached({
+			repo,
+			kind: "pr-diff",
+			number,
+			includeComments: false,
+			authKey: cacheAuthKey,
+			payload: { unified: "", files: legacyFiles },
+			rendered,
+			revision: "base:head",
+			fetchedAt,
+		});
+		mockJson({ baseRefOid: "base", headRefOid: "head" });
+
+		const lookup = await getOrFetchPrDiff({ cwd: "/tmp/test", repo, number, cacheAuthKey });
+		expect(lookup.payload.files.map(file => file.path)).toEqual(["src/one.ts", "src/two.ts"]);
+
+		const newGeneration = retainPrDiffGeneration({
+			repo,
+			number,
+			rendered: lookup.rendered,
+			files: lookup.payload.files,
+			fetchedAt: lookup.fetchedAt,
+			cacheAuthKey,
+		});
+		expect(oldGeneration).not.toBeNull();
+		expect(newGeneration).not.toBeNull();
+		expect(newGeneration).not.toBe(oldGeneration);
+		const oldPinned = getPinnedPrDiff({ repo, number, fetchedAt: oldGeneration!, cacheAuthKey });
+		const newPinned = getPinnedPrDiff({ repo, number, fetchedAt: newGeneration!, cacheAuthKey });
+		if (!oldPinned || !newPinned) throw new Error("retained PR diff generation could not be loaded");
+		expect(oldPinned.payload.files.map(file => file.path)).toEqual(["src/one.ts", "src/phantom.ts", "src/two.ts"]);
+		expect(newPinned.payload.files.map(file => file.path)).toEqual(["src/one.ts", "src/two.ts"]);
+		expect(
+			oldPinned.payload.unified.slice(
+				oldPinned.payload.files[2]!.startOffset,
+				oldPinned.payload.files[2]!.endOffset,
+			),
+		).toStartWith("diff --git a/src/two.ts b/src/two.ts");
+		expect(
+			newPinned.payload.unified.slice(
+				newPinned.payload.files[1]!.startOffset,
+				newPinned.payload.files[1]!.endOffset,
+			),
+		).toStartWith("diff --git a/src/two.ts b/src/two.ts");
 	});
 });
 

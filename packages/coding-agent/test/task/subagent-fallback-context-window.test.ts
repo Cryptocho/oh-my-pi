@@ -14,6 +14,8 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { runSubprocess } from "../../src/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { TASK_SUBAGENT_PROGRESS_CHANNEL, type SubagentProgressPayload } from "@oh-my-pi/pi-coding-agent/task/types";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import {
 	assistantStop,
 	childSessionDefaults,
@@ -49,6 +51,9 @@ describe("subagent context window after a model swap", () => {
 		const primary = model("sub-omp", "k3-256k", 256_000);
 		const fallback = model("openai-codex", "gpt-6-sol", 500_000);
 		const snapshots: AgentProgress[] = [];
+		const boundaryFrames: SubagentProgressPayload[] = [];
+		const eventBus = new EventBus();
+		eventBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, payload => boundaryFrames.push(payload as SubagentProgressPayload));
 		const { emit, subscribe } = sessionEvents();
 		let activeModel = primary;
 		const recovery = new TurnRecovery({
@@ -63,6 +68,11 @@ describe("subagent context window after a model swap", () => {
 			...childSessionDefaults(["yield"]),
 			model: primary,
 			subscribe,
+			get compactionBoundaries() {
+				return activeModel === primary
+					? { thresholdPercent: 85, speculationPercent: 78.75 }
+					: { thresholdPercent: 75, speculationPercent: null };
+			},
 			get servingModel() {
 				return recovery.servingModel;
 			},
@@ -95,6 +105,7 @@ describe("subagent context window after a model swap", () => {
 				onProgress: progress => {
 					snapshots.push({ ...progress });
 				},
+				eventBus,
 			}),
 		);
 
@@ -104,5 +115,9 @@ describe("subagent context window after a model swap", () => {
 		expect(
 			snapshots.findLast(snapshot => snapshot.resolvedModelIdentity === "openai-codex/gpt-6-sol")?.contextWindow,
 		).toBe(500_000);
+		expect(
+			boundaryFrames.findLast(frame => frame.progress.resolvedModelIdentity === "openai-codex/gpt-6-sol")
+				?.compactionBoundaries,
+		).toEqual({ thresholdPercent: 75, speculationPercent: null });
 	});
 });

@@ -9,6 +9,7 @@ import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-age
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { normalizeModelContextMessages } from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const IMAGE_DATA = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 
@@ -64,6 +65,35 @@ function session(getPreludes: () => readonly EvalPreludeDefinition[]): ToolSessi
 describe("eval prelude runtime", () => {
 	afterAll(async () => {
 		await Promise.all([disposeAllVmContexts(), disposeAllKernelSessions()]);
+	});
+
+	it("lets a task left running after its cell write, and says why it cannot call a tool", async () => {
+		using dir = TempDir.createSync("eval-leftover-task-");
+		const toolSession = { ...session(() => []), cwd: dir.path() };
+		const options = { sessionId: "leftover-task", cwd: dir.path(), toolSession };
+		const started = await executePython(
+			`import asyncio
+gate = asyncio.Event()
+async def late(call):
+    await gate.wait()
+    return await call()
+writing = asyncio.create_task(late(lambda: asyncio.to_thread(write, "late.txt", "late")))
+calling = asyncio.create_task(late(lambda: tool.read(path="late.txt")))`,
+			options,
+		);
+		expect(started.exitCode).toBe(0);
+		const settled = await executePython(
+			`gate.set()
+await writing
+try:
+    await calling
+except RuntimeError as error:
+    print(error)`,
+			options,
+		);
+		expect(settled.exitCode).toBe(0);
+		expect(settled.output).toContain("a task left running after its cell cannot call tools");
+		expect(await Bun.file(dir.join("late.txt")).text()).toBe("late");
 	});
 
 	for (const language of ["js", "py"] satisfies ("js" | "py")[]) {

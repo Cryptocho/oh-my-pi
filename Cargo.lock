@@ -6423,6 +6423,7 @@ dependencies = [
  "flume",
  "fontdue",
  "futures",
+ "gix-imara-diff",
  "grep-matcher",
  "hayro",
  "ignore",

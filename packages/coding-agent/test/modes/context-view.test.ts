@@ -8,7 +8,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../src/config/settings";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
-import { buildSessionContextView } from "../../src/session/context-view";
+import { buildSessionContextView, computeSessionContextCategories } from "../../src/session/context-view";
 import { buildSystemPrompt } from "../../src/system-prompt";
 import {
 	computeNonMessageBreakdown,
@@ -152,6 +152,54 @@ describe("context snapshot capacity and savings", () => {
 	});
 });
 
+describe("context categories without entries", () => {
+	const messages: AgentMessage[] = [
+		{ role: "user", content: "hello", timestamp: 1 },
+		{
+			...reply([
+				{ type: "text", text: "visible answer" },
+				{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
+			]),
+			usage: { ...reply([]).usage, input: 50_000, totalTokens: 50_024 },
+		},
+	];
+
+	it("scales the category estimates to the usage the provider reported", () => {
+		const session = sessionWith({ messages });
+		const result = computeSessionContextCategories(session)!;
+		const tokens = (id: string) => result.categories.find(category => category.id === id)!.tokens;
+
+		expect(result.usedTokens).toBeGreaterThanOrEqual(50_000);
+		expect(result.usedTokens).toBe(session.getContextUsage()!.tokens);
+		expect(result.categories.reduce((sum, category) => sum + category.tokens, 0)).toBe(result.usedTokens);
+		expect(tokens("tool-calls")).toBeGreaterThan(0);
+		expect(tokens("assistant-messages")).toBeGreaterThan(0);
+		expect(tokens("tool-output")).toBe(0);
+	});
+
+	it("reports whole tokens that add up to the window for a fractional threshold", () => {
+		const result = computeSessionContextCategories(
+			sessionWith({
+				messages,
+				settings: Settings.isolated({
+					"compaction.enabled": true,
+					"compaction.thresholdTokens": 100_000.5,
+					"todo.enabled": false,
+				}),
+			}),
+		)!;
+
+		expect(result).toMatchObject({ thresholdTokens: 100_000, autoCompactBufferTokens: 100_000 });
+		expect(result.usedTokens + result.freeTokens + result.autoCompactBufferTokens).toBe(result.contextWindow);
+	});
+
+	it("reports nothing when the context window is unknown", () => {
+		expect(
+			computeSessionContextCategories(sessionWith({ model: { ...model, contextWindow: null } })),
+		).toBeUndefined();
+	});
+});
+
 describe("context snapshot prompt sources", () => {
 	const skills: Skill[] = [
 		{
@@ -177,7 +225,7 @@ describe("context snapshot prompt sources", () => {
 		});
 	const entryTexts = (data: ContextViewData, id: string) => category(data, id).entries.map(entry => entry.text);
 	const changedNotice = (left: string) =>
-		`${left} in System Prompt: the system prompt changed after it was built (e.g. by an extension hook or SDK callback).`;
+		`${left} in System Prompt: the system prompt changed after it was built (e.g. by a session or SDK callback).`;
 
 	it.each([
 		{ name: "bundled prompt", customPrompt: undefined, skill: "- fixture: Use <T> & {{literal}} without expansion" },

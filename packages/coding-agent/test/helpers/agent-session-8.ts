@@ -6,7 +6,7 @@ import { Agent, type AgentMessage, type AgentOptions, type AgentState, type Agen
 import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, Message, Model, ToolCall, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, MockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -39,11 +39,20 @@ export async function inlineExtensionRunner(
 	return new ExtensionRunner([extension], runtime, harness.cwd, sessionManager, harness.modelRegistry);
 }
 
-/** The bundled model AgentSession tests run against. */
+/** Anthropic-shaped test model AgentSession tests run against. */
 export function sonnet(): Model {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
-	return model;
+	return buildModel({
+		provider: "anthropic",
+		id: "claude-sonnet-4-5",
+		name: "Claude Sonnet test model",
+		api: "anthropic-messages",
+		baseUrl: "https://api.anthropic.com",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 8192,
+	});
 }
 
 export function userMessage(content: UserMessage["content"]): UserMessage {
@@ -73,6 +82,26 @@ export function assistantMessage(
 		timestamp: Date.now(),
 		...overrides,
 	};
+}
+
+/** Appends a finished turn that is mostly tool output, leaving enough to free for idle shake tests. */
+export function appendTrimmableTurn(manager: SessionManager, timestamp = Date.now()): void {
+	manager.appendMessage({ ...userMessage("list the logs"), timestamp });
+	manager.appendMessage(
+		assistantMessage([{ type: "toolCall", id: "trimmable", name: "bash", arguments: { command: "list" } }], {
+			timestamp: timestamp + 500,
+			stopReason: "toolUse",
+		}),
+	);
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: "trimmable",
+		toolName: "bash",
+		content: [{ type: "text", text: "old noisy log line ".repeat(1_000) }],
+		isError: false,
+		timestamp: timestamp + 1_000,
+	});
+	manager.appendMessage(assistantMessage("done with old task", { timestamp: timestamp + 2_000 }));
 }
 
 /** A mock turn that calls one tool. */

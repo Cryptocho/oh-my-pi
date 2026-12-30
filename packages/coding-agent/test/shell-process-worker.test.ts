@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { PtySession } from "@oh-my-pi/pi-natives";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { Process, PtySession } from "@oh-my-pi/pi-natives";
+import { readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { shellMounts, shellProcessCommand } from "../src/exec/shell-process";
 import type { ShellProcessSpec } from "../src/exec/shell-process-protocol";
 import type { Skill } from "../src/extensibility/skills";
@@ -166,6 +166,57 @@ describe("shell process on pipes", () => {
 			);
 
 			expect({ exitCode, printed }).toEqual({ exitCode: status, printed: "started\ntrapped\n" });
+		},
+		60_000,
+	);
+
+	it.skipIf(process.platform === "win32").each([
+		["SIGHUP", 129],
+		["SIGTERM then SIGHUP", 143],
+	] as const)(
+		"%s ends the worker and a program ignoring both signals",
+		async (signals, status) => {
+			// Killing only the shell leaves the sleep running after its worker exits.
+			const command = `/bin/sh -c 'trap "" TERM HUP; sleep 30 & echo $!; wait'`;
+			const { application, args } = shellProcessCommand({ command });
+			const worker = Bun.spawn([application, ...args], { stdout: "pipe" });
+			let program: Process | null = null;
+			try {
+				const line = await withTimeout(readLines(worker.stdout).next(), 5_000, "program did not start");
+				program = Process.fromPid(Number(new TextDecoder().decode(line.value)));
+				if (!program) throw new Error("Program exited before hangup");
+				if (signals === "SIGTERM then SIGHUP") {
+					worker.kill("SIGTERM");
+					expect(await program.waitForExit({ timeoutMs: 1_500 })).toBe(false);
+				}
+				process.kill(worker.pid, "SIGHUP");
+				expect(await withTimeout(worker.exited, 5_000, "worker survived hangup")).toBe(status);
+				expect(await program.waitForExit({ timeoutMs: 1_000 })).toBe(true);
+			} finally {
+				program?.signal(os.constants.signals.SIGKILL);
+				worker.kill("SIGKILL");
+				await worker.exited;
+			}
+		},
+		20_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"direct SIGTERM lets an EXIT trap finish beyond the daemon stop deadline",
+		async () => {
+			const { exitCode, printed } = await terminate(
+				`set -e
+cleanup() { echo cleaning; sleep 6; echo cleaned; }
+trap cleanup EXIT
+trap "exit 143" TERM
+/bin/sh -c 'echo ready; exec sleep 12'`,
+				"SIGTERM",
+			);
+
+			expect({ exitCode, printed }).toEqual({
+				exitCode: 143,
+				printed: "ready\ncleaning\ncleaned\n",
+			});
 		},
 		60_000,
 	);

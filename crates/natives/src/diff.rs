@@ -14,6 +14,7 @@
 
 use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 
+use gix_imara_diff::{Algorithm, Diff, InternedInput};
 use napi::{JsString, bindgen_prelude::*};
 use napi_derive::napi;
 use parking_lot::Mutex;
@@ -93,7 +94,7 @@ pub struct DiffStreamProgress {
 	pub too_large:           bool,
 }
 
-/// Exact line-diff output produced when a [`DiffStream`] finishes.
+/// Line-diff output produced when a [`DiffStream`] finishes.
 #[napi(object)]
 pub struct DiffStreamResult {
 	/// Line-token Myers runs used to align the complete files.
@@ -343,8 +344,9 @@ impl DiffStreamState {
 	}
 }
 
-/// Incrementally ingests old/new text and computes an exact line diff on a
-/// worker thread once both sides finish.
+/// Incrementally ingests old/new text and computes a line diff on a worker
+/// thread once both sides finish, with the limits of
+/// [`structured_patch_hunks`].
 ///
 /// Complete lines are observable during ingestion. Only equal leading lines
 /// are declared stable before EOF; future input can change Myers alignment
@@ -472,7 +474,7 @@ impl DiffStream {
 		}))
 	}
 
-	/// Compute exact Myers runs and unified hunks off the JavaScript thread.
+	/// Compute line runs and unified hunks off the JavaScript thread.
 	#[napi]
 	pub fn finish(&self, context: Option<u32>) -> Result<task::Promise<DiffStreamResult>> {
 		let state = self.state.lock();
@@ -536,7 +538,7 @@ fn read_file_into_stream(
 fn stream_result(old_text: &[u16], new_text: &[u16], context: Option<u32>) -> DiffStreamResult {
 	let old_tokens = omp_diff::line_tokens_u16(old_text);
 	let new_tokens = omp_diff::line_tokens_u16(new_text);
-	let runs = omp_diff::line_runs_u16(old_text, new_text);
+	let runs = line_runs(&old_tokens, &new_tokens);
 	let exposed_runs = runs
 		.iter()
 		.map(|run| DiffRun { count: run.count, added: run.added, removed: run.removed })
@@ -561,6 +563,11 @@ fn stream_result(old_text: &[u16], new_text: &[u16], context: Option<u32>) -> Di
 /// Unified-diff hunks with jsdiff
 /// `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
 /// semantics. `context` defaults to 4 like jsdiff.
+///
+/// Past 5,120 added plus removed lines, the hunks still turn the old text into
+/// the new one, but they can differ from jsdiff's. Files with moved or repeated
+/// blocks can then show noticeably more changed lines, and distant edits in
+/// them can end up in one hunk.
 #[napi]
 pub fn structured_patch_hunks(
 	old_text: JsString,
@@ -577,10 +584,71 @@ fn structured_patch_hunks_impl(
 	new_text: &[u16],
 	context: Option<u32>,
 ) -> Vec<PatchHunk> {
-	omp_diff::structured_patch_hunks_u16(old_text, new_text, context)
+	let old_tokens = omp_diff::line_tokens_u16(old_text);
+	let new_tokens = omp_diff::line_tokens_u16(new_text);
+	let runs = line_runs(&old_tokens, &new_tokens);
+	omp_diff::structured_patch_hunks_from_runs_u16(context, &old_tokens, &new_tokens, &runs)
 		.into_iter()
 		.map(patch_hunk)
 		.collect()
+}
+
+/// Preserve jsdiff alignment for diffs up to this many added plus removed
+/// lines.
+const MAX_EXACT_EDITS: usize = 5_120;
+
+/// Match jsdiff up to [`MAX_EXACT_EDITS`] edits. Larger diffs use a Myers
+/// algorithm with cost limits rather than spending quadratic time on a rewrite.
+fn line_runs(old: &[&[u16]], new: &[&[u16]]) -> Vec<omp_diff::Run> {
+	let (old_ids, new_ids) = omp_diff::intern(old, new);
+	if minimum_edits(&old_ids, &new_ids) > MAX_EXACT_EDITS {
+		return cost_limited_runs(old, new);
+	}
+	omp_diff::myers_diff_within(&old_ids, &new_ids, MAX_EXACT_EDITS)
+		.unwrap_or_else(|| cost_limited_runs(old, new))
+}
+
+/// A lower bound on added plus removed lines: the total token-frequency
+/// surplus.
+fn minimum_edits(old: &[u32], new: &[u32]) -> usize {
+	let token_count = old
+		.iter()
+		.chain(new)
+		.map(|token| *token as usize + 1)
+		.max()
+		.unwrap_or_default();
+	let mut surplus = vec![0_i32; token_count];
+	for token in old {
+		surplus[*token as usize] += 1;
+	}
+	for token in new {
+		surplus[*token as usize] -= 1;
+	}
+	surplus
+		.iter()
+		.map(|count| count.unsigned_abs() as usize)
+		.sum()
+}
+
+fn cost_limited_runs(old: &[&[u16]], new: &[&[u16]]) -> Vec<omp_diff::Run> {
+	let mut input = InternedInput::default();
+	input.update_before(old.iter().copied());
+	input.update_after(new.iter().copied());
+	let mut runs = Vec::new();
+	let mut push = |count: u32, added, removed| {
+		if count > 0 {
+			runs.push(omp_diff::Run { count, added, removed });
+		}
+	};
+	let mut old_pos = 0;
+	for hunk in Diff::compute(Algorithm::Myers, &input).hunks() {
+		push(hunk.before.start - old_pos, false, false);
+		push(hunk.before.end - hunk.before.start, false, true);
+		push(hunk.after.end - hunk.after.start, true, false);
+		old_pos = hunk.before.end;
+	}
+	push(old.len() as u32 - old_pos, false, false);
+	runs
 }
 
 fn patch_hunk(hunk: omp_diff::Hunk) -> PatchHunk {
@@ -674,6 +742,29 @@ mod tests {
 			.collect();
 		let exact_lines: Vec<Vec<u16>> = exact[0].lines.iter().map(|line| line.to_vec()).collect();
 		assert_eq!(streamed_lines, exact_lines);
+	}
+
+	#[test]
+	fn line_runs_are_exact_up_to_the_edit_limit() {
+		let lines: Vec<Vec<u16>> = (0..9_000).map(|i| u16s(&format!("line {i}\n"))).collect();
+		let old: Vec<&[u16]> = lines[..400].iter().map(Vec::as_slice).collect();
+		let mut new: Vec<&[u16]> = (0..400).map(|i| old[i * 171 % 400]).collect();
+		let reordered: u32 = omp_diff::diff_line_tokens(&old, &new)
+			.iter()
+			.filter(|run| run.added || run.removed)
+			.map(|run| run.count)
+			.sum();
+		let added = MAX_EXACT_EDITS - reordered as usize;
+		new.extend(lines[400..400 + added].iter().map(Vec::as_slice));
+
+		let exact = omp_diff::diff_line_tokens(&old, &new);
+		assert_ne!(exact, cost_limited_runs(&old, &new));
+		assert_eq!(line_runs(&old, &new), exact);
+
+		new.push(&lines[400 + added]);
+		let limited = cost_limited_runs(&old, &new);
+		assert_ne!(omp_diff::diff_line_tokens(&old, &new), limited);
+		assert_eq!(line_runs(&old, &new), limited);
 	}
 
 	#[test]

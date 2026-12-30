@@ -889,9 +889,10 @@ export interface CreateAgentSessionOptions {
 	requireYieldTool?: boolean;
 	/**
 	 * Whether this top-level session takes over, until disposed, the process-global state that
-	 * follows one settings instance: setting effects and capability provider toggles. Helper
-	 * sessions a host session spawns on its behalf (security scan, agent-spec generation) pass
-	 * `false`. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
+	 * follows one settings instance: setting effects and capability provider toggles. Disposing it
+	 * also tears down the process-global agent lifecycle. Helper sessions a host session spawns on
+	 * its behalf pass `false` and release only their own spawn tree. Subagents
+	 * (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
 	 */
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
@@ -951,6 +952,8 @@ export interface CreateAgentSessionOptions {
 	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
 	 */
 	rootSessionId?: string;
+	/** `instanceKey` of the top-level session this subagent and its own spawns end with. */
+	ownerKey?: string;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -2850,6 +2853,7 @@ async function createAgentSessionScoped(
 				session ? session.trackEvalExecution(execution, abortController) : execution,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 			getRootSessionId: () => options.rootSessionId,
+			getOwnerKey: () => options.ownerKey ?? (isSubagentSession ? undefined : session?.instanceKey),
 			isDisposed: () => session?.isDisposed ?? false,
 			getAgentId: () => resolvedAgentId,
 			getAgentSession: () => session,
@@ -4834,6 +4838,7 @@ async function createAgentSessionScoped(
 			kind: agentKind,
 			parentId: options.parentAgentId,
 			parentSessionKey: options.parentSessionKey,
+			ownerKey: options.ownerKey,
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
@@ -6079,12 +6084,12 @@ async function createAgentSessionScoped(
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
-					if (agentKind === "main") {
-						// Top-level teardown owns the global agent lifecycle: park timers,
-						// adopted subagent sessions, revivers. Tear it down while shared
-						// resources (kernels, MCP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
+					if (agentKind === "main" && bindsProcessState) {
+						// The owning session tears down the global lifecycle while shared resources are still live.
 						await AgentLifecycleManager.global().dispose();
+					} else if (agentKind === "main") {
+						// A helper ends only its spawn tree; host agents share the global lifecycle.
+						await AgentLifecycleManager.global().releaseOwned(session.instanceKey);
 					}
 					await originalDispose(disposeOptions);
 				} finally {

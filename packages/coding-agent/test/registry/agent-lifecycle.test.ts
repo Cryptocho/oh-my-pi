@@ -15,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
 	session: AgentSession;
@@ -271,6 +271,175 @@ describe("AgentLifecycleManager", () => {
 			session: revived.session,
 			sessionFile: "/tmp/3-Sub.jsonl",
 		});
+	});
+
+	describe("releaseOwned", () => {
+		const spawn = (id: string, ownerKey: string) => {
+			const stub = makeSessionStub();
+			const ref = sub(id, { ownerKey, session: stub.session, status: "idle" });
+			lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+			return { ...stub, ref };
+		};
+
+		it("releases only one owner, including a killed ref reopened before teardown", async () => {
+			const host = spawn("Host", "host-key");
+			const helper = spawn("Helper", "helper-key");
+			const killed = spawn("Killed", "helper-key");
+			await lifecycle.release("Killed", killed.ref, { tombstone: true });
+			const reopened = registry.reopen("Killed", killed.ref);
+			expect(reopened?.ownerKey).toBe("helper-key");
+			lifecycle.adopt("Killed", { idleTtlMs: 0 }, reopened);
+
+			await lifecycle.releaseOwned("helper-key");
+
+			expect([host, helper, killed].map(agent => agent.disposeCalls())).toEqual([0, 1, 1]);
+			expect(registry.list()).toEqual([host.ref]);
+		});
+
+		it("releases agents adopted after their owner ended", async () => {
+			await lifecycle.releaseOwned("helper-key");
+			const late = makeSessionStub();
+			const ref = sub("Late", { ownerKey: "helper-key", session: late.session, status: "idle" });
+			const released = Promise.withResolvers<void>();
+			lifecycle.adopt("Late", { idleTtlMs: 0, onRelease: async () => released.resolve() }, ref);
+
+			await released.promise;
+			await flushAsync();
+
+			expect(late.disposeCalls()).toBe(1);
+			expect(registry.get("Late")).toBeUndefined();
+		});
+
+		it("releases a parked ref that never reached adoption", async () => {
+			const revive = vi.fn(async () => makeSessionStub().session);
+			const factory = vi.fn(async () => revive);
+			coldFactory(factory);
+			sub("Parked-Worker", { ownerKey: "helper-key" });
+
+			await lifecycle.releaseOwned("helper-key");
+
+			expect(registry.get("Parked-Worker")).toBeUndefined();
+			await expect(lifecycle.ensureLive("Parked-Worker")).rejects.toThrow(/Unknown agent/);
+			expect(factory).not.toHaveBeenCalled();
+			expect(revive).not.toHaveBeenCalled();
+		});
+
+		it("does not cold revive when its owner ends during the persisted factory await", async () => {
+			const preparing = Promise.withResolvers<void>();
+			const finishPreparing = Promise.withResolvers<void>();
+			const revive = vi.fn(async () => makeSessionStub().session);
+			coldFactory(async () => {
+				preparing.resolve();
+				await finishPreparing.promise;
+				return revive;
+			});
+			sub("Preparing-Worker", { ownerKey: "helper-key" });
+			const waking = lifecycle.ensureLive("Preparing-Worker");
+			await preparing.promise;
+
+			await lifecycle.releaseOwned("helper-key");
+			finishPreparing.resolve();
+
+			await expect(waking).rejects.toThrow(/ended session|changed/);
+			expect(registry.get("Preparing-Worker")).toBeUndefined();
+			expect(revive).not.toHaveBeenCalled();
+		});
+
+		it("does not reopen a killed ref when its owner ends during the transcript probe", async () => {
+			const checking = Promise.withResolvers<void>();
+			const finishChecking = Promise.withResolvers<void>();
+			const revive = vi.fn(async () => makeSessionStub().session);
+			coldFactory(async () => {
+				checking.resolve();
+				await finishChecking.promise;
+				return revive;
+			});
+			sub("Killed-While-Checking", { ownerKey: "helper-key", status: "aborted" });
+			const waking = lifecycle.ensureLive("Killed-While-Checking");
+			await checking.promise;
+
+			await lifecycle.releaseOwned("helper-key");
+			finishChecking.resolve();
+
+			await expect(waking).rejects.toThrow(/ended session|changed/);
+			expect(registry.get("Killed-While-Checking")).toBeUndefined();
+			expect(revive).not.toHaveBeenCalled();
+		});
+
+		it("disposes a session whose revive finishes after its owner ended", async () => {
+			const preparing = Promise.withResolvers<void>();
+			const finishPreparing = Promise.withResolvers<void>();
+			const session = makeSessionStub();
+			const revive = vi.fn(async () => {
+				preparing.resolve();
+				await finishPreparing.promise;
+				return session.session;
+			});
+			const ref = sub("Reviving-Worker", { ownerKey: "helper-key" });
+			lifecycle.adopt("Reviving-Worker", { idleTtlMs: 0, revive }, ref);
+			const waking = lifecycle.ensureLive("Reviving-Worker");
+			await preparing.promise;
+
+			await lifecycle.releaseOwned("helper-key");
+			finishPreparing.resolve();
+
+			await expect(waking).rejects.toThrow(/ended session|changed/);
+			expect(session.disposeCalls()).toBe(1);
+			expect(registry.get("Reviving-Worker")).toBeUndefined();
+		});
+
+		it("removes a parked registration arriving after its owner ended", async () => {
+			await lifecycle.releaseOwned("helper-key");
+			sub("Late-Parked", { ownerKey: "helper-key" });
+			await flushAsync();
+
+			expect(registry.get("Late-Parked")).toBeUndefined();
+			await expect(lifecycle.ensureLive("Late-Parked")).rejects.toThrow(/Unknown agent/);
+		});
+
+		it("releases an unadopted worker that parks after its owner ended", async () => {
+			const session = makeSessionStub();
+			const worker = sub("Worker-After-End", {
+				ownerKey: "helper-key",
+				session: session.session,
+				status: "running",
+			});
+
+			await lifecycle.releaseOwned("helper-key");
+			expect(registry.get("Worker-After-End")).toBe(worker);
+
+			expect(registry.detachSession("Worker-After-End", worker)).toBeTrue();
+			expect(registry.setStatus("Worker-After-End", "parked", worker)).toBeTrue();
+			await flushAsync();
+
+			expect(registry.get("Worker-After-End")).toBeUndefined();
+		});
+
+		it("ends a running owned agent turn as a process exit", async () => {
+			const reasons: unknown[] = [];
+			const session = {
+				dispose: async (options?: { reason?: unknown }) => void reasons.push(options?.reason),
+			} as unknown as AgentSession;
+			const ref = sub("Running", { ownerKey: "helper-key", session, status: "running" });
+			lifecycle.adopt("Running", { idleTtlMs: 0 }, ref);
+
+			await lifecycle.releaseOwned("helper-key");
+
+			expect(reasons).toEqual([postmortem.Reason.EXIT]);
+		});
+	});
+
+	it("dispose releases a replaced ref without disposing the agent that took its id", async () => {
+		const released = vi.fn(async () => {});
+		lifecycle.adopt("Reused", { idleTtlMs: 0, onRelease: released }, sub("Reused"));
+		const replacement = makeSessionStub();
+		const ref = sub("Reused", { session: replacement.session, status: "running" });
+
+		await lifecycle.dispose();
+
+		expect(released).toHaveBeenCalledTimes(1);
+		expect(replacement.disposeCalls()).toBe(0);
+		expect(registry.get("Reused")).toBe(ref);
 	});
 
 	it("reclaimDeadCorpse frees a parked, session-less, unadopted id and refuses live/adopted refs (#8490)", async () => {

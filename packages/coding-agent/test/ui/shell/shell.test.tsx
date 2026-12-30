@@ -120,6 +120,26 @@ describe("Transcript", () => {
 		});
 	});
 
+	it("keeps rows redrawn by a finished block final for Tern", () => {
+		const transcript = new Transcript();
+		const shown = signal(false);
+		const block = transcript.append(() => () => (shown() ? <text text="Final row" /> : <text text="Before" />));
+		createRoot(() => {
+			transcript.nativeNodes();
+			transcript.settle(block);
+			expect(isSettled(block.node)).toBe(true);
+
+			shown.set(true);
+			const row = transcript.nativeNodes().find(node => {
+				const props = node.props();
+				return "text" in props && props.text === "Final row";
+			});
+			expect(row).toBeDefined();
+			expect(isSettled(row!)).toBe(true);
+		});
+		transcript.clear();
+	});
+
 	it("keeps a reader's ordered snapshot intact across append, insert and removal", () => {
 		const transcript = new Transcript();
 		const last = transcript.append(() => <text text="tail" />);

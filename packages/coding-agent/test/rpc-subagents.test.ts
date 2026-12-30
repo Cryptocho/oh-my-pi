@@ -23,6 +23,7 @@ import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { startFakeRpcServer } from "./helpers/ucodingagen23";
 
 const SESSION_FILE = "/tmp/subagent.jsonl";
+const BOUNDARIES = { thresholdPercent: 85, speculationPercent: null };
 const tempPaths: string[] = [];
 const registries: RpcSubagentRegistry[] = [];
 
@@ -56,6 +57,7 @@ function tracked(level?: RpcSubagentSubscriptionLevel) {
 			assignment: "Implement work",
 			parentToolCallId: "toolu_parent",
 			sessionFile: SESSION_FILE,
+			compactionBoundaries: BOUNDARIES,
 			progress: {
 				index: 0,
 				id: "SubagentA",
@@ -85,10 +87,11 @@ describe("RPC subagent registry", () => {
 		expect(registry.getSubscriptionLevel()).toBe("off");
 		lifecycle({ parentToolCallId: "toolu_parent" });
 		progress();
+		lifecycle();
 		event();
 		expect(frames).toHaveLength(0);
 		expect(registry.getSubagents()).toMatchObject([
-			{ id: "SubagentA", status: "running", sessionFile: SESSION_FILE },
+			{ id: "SubagentA", status: "running", sessionFile: SESSION_FILE, compactionBoundaries: BOUNDARIES },
 		]);
 	});
 
@@ -97,6 +100,7 @@ describe("RPC subagent registry", () => {
 		lifecycle({ parentToolCallId: "toolu_parent" });
 		progress();
 		expect(frames.map(frame => frame.type)).toEqual(["subagent_lifecycle", "subagent_progress"]);
+		expect(frames[1]).toMatchObject({ type: "subagent_progress", payload: { compactionBoundaries: BOUNDARIES } });
 		expect(registry.getSubagents()).toMatchObject([
 			{
 				id: "SubagentA",
@@ -105,6 +109,7 @@ describe("RPC subagent registry", () => {
 				assignment: "Implement work",
 				sessionFile: SESSION_FILE,
 				parentToolCallId: "toolu_parent",
+				compactionBoundaries: BOUNDARIES,
 			},
 		]);
 	});

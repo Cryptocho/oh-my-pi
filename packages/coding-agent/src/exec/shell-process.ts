@@ -23,7 +23,10 @@ import { type ShellProcessSpec, shellProcessArgs } from "./shell-process-protoco
 /** The program and arguments that run `spec` as a shell process of this build. */
 export function shellProcessCommand(spec: ShellProcessSpec): { application: string; args: string[] } {
 	const [application, ...entry] = resolveCliEntryCmd();
-	return { application, args: [...entry, SHELL_PROCESS_SELECTOR, ...shellProcessArgs(spec)] };
+	return {
+		application,
+		args: [...entry, SHELL_PROCESS_SELECTOR, ...shellProcessArgs({ ...spec, termForward: true })],
+	};
 }
 
 /** One `urlmap` command mounting `host` at `url`. */

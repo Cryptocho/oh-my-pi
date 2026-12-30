@@ -71,6 +71,7 @@ import { builtinRunnerFor } from "../../session/agent-session-internal";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { saveLocalHandoff } from "../../session/compaction/local-handoff";
 import { cfgExtendedContext } from "../../session/context-settings";
+import { computeSessionContextCategories } from "../../session/context-view";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
@@ -2961,6 +2962,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
+					compactionBoundaries: session.compactionBoundaries,
 					goal: session.getGoalModeState() ?? null,
 				};
 				return success(id, "get_state", state);
@@ -3468,6 +3470,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await session.hydratePersistedSubagents();
 				const stats = session.getSessionStats();
 				return success(id, "get_session_stats", stats);
+			}
+
+			case "get_context_breakdown": {
+				const breakdown = computeSessionContextCategories(session);
+				if (!breakdown) {
+					return error(
+						id,
+						"get_context_breakdown",
+						"Context usage is unavailable: no model is selected or its context window is unknown",
+					);
+				}
+				return success(id, "get_context_breakdown", breakdown);
 			}
 
 			case "get_session_lease": {

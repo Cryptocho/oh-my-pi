@@ -31,7 +31,6 @@ import type {
 	CommandOutputEvent,
 	ConfigUpdateEvent,
 	ConfiguredThinkingLevel,
-	ExtensionError,
 	ExtensionUiRequest,
 	ExtensionUiResponse,
 	ManualCompactionEndEvent,
@@ -148,7 +147,6 @@ type RpcFrame =
 	| SessionInfoUpdateEvent
 	| ConfigUpdateEvent
 	| ExtensionUiRequest
-	| ExtensionError
 	| CommandOutputEvent
 	| RpcFrameErrorEvent;
 
@@ -714,9 +712,6 @@ export class RpcPanelSession implements PanelSession {
 				break;
 			case "extension_ui_request":
 				this.#applyUiRequest(frame);
-				break;
-			case "extension_error":
-				this.#pushNotice("error", `${frame.extensionPath}: ${frame.error}`);
 				break;
 			case "command_output":
 				this.#pushNotice("info", frame.text);

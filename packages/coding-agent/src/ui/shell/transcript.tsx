@@ -585,7 +585,12 @@ export class Transcript {
 				const nodes = native();
 				if (nodes !== fallen) {
 					fallen = nodes;
-					for (const node of nodes) this.#fallback(node);
+					const final = untrack(() => isSettled(entry.node));
+					for (const node of nodes) {
+						this.#fallback(node);
+						// Rows redrawn by a final block stay final too; otherwise Tern retains them as live.
+						if (final) settle(node);
+					}
 				}
 				return nodes;
 			},

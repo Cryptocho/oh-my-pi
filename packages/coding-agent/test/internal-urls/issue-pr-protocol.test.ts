@@ -292,6 +292,8 @@ describe("pr:// protocol handler", () => {
 		const router = InternalUrlRouter.instance();
 		await expect(router.resolve("pr://owner/example/foo/bar")).rejects.toThrow(/Invalid pr:\/\/ URL/);
 		await expect(router.resolve("pr://owner/example/abc")).rejects.toThrow(/Invalid pr:\/\/ number/);
+		await expect(router.resolve("pr://123/owner/example/77")).rejects.toThrow(/Invalid pr:\/\/ URL/);
+		await expect(router.resolve("pr://owner/bad!repo/77")).rejects.toThrow(/malformed repository/);
 	});
 
 	it.each(["pr://owner//77", "pr://owner/repo/77/diff//2", "pr://owner/../77/diff", "issue://owner/./repo/1"])(

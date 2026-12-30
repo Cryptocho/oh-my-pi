@@ -1,9 +1,9 @@
 /**
  * Large-paste menu: once a paste big enough to collapse reaches the configured
  * `paste.largeMenuThreshold` line count, the menu offers to attach the text as an `<attachment>`
- * block, save it to a `local://` file, or paste it inline. Pastes over 2000 lines skip the menu
- * and save straight to a `local://` file. Below the threshold (or when disabled) the paste is
- * staged as a text-attachment chip.
+ * block, save it to a `local://` file, or paste it inline. Over `paste.autoFileThreshold` lines the
+ * file option comes first. Below the menu threshold (or when disabled) the paste is staged as a
+ * text-attachment chip.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -34,7 +34,7 @@ function createContext(
 		ctx: {
 			settings: Settings.isolated({
 				"paste.largeMenuThreshold": options.threshold ?? 100,
-				"paste.autoFileThreshold": options.autoFileThreshold ?? 2000,
+				"paste.autoFileThreshold": options.autoFileThreshold ?? 0,
 			}),
 			showHookSelector,
 		},
@@ -56,79 +56,104 @@ afterEach(() => {
 
 describe("InputController.handleLargePaste gate", () => {
 	it.each([
-		[100, 50, false],
-		[0, 1500, false], // menu disabled, under the default auto-file threshold
-		[100, 100, true],
-		[100, 2000, true], // the default auto-file threshold is strictly over 2000
-	])("threshold %p, %p lines: menu=%p, else stages a chip", (threshold, count, menu) => {
-		const t = createContext({ threshold });
-		t.menu.mockResolvedValue();
-		t.controller.handleLargePaste("payload", count);
-		if (menu) expect(t.menu).toHaveBeenCalledWith("payload", count);
-		else expect(t.menu).not.toHaveBeenCalled();
-		expect(t.insertTextAttachment.mock.calls).toEqual(menu ? [] : [["payload"]]);
-	});
-
-	it.each([0, 100])(
-		"saves a paste over 2000 lines straight to local:// without a menu (threshold %p)",
-		async threshold => {
-			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paste-test-"));
-			try {
-				const payload = lines(2001);
-				const t = createContext({ threshold, artifactsDir: dir });
-				t.menu.mockResolvedValue();
-				const inserted = nextCall(t.insertText);
-				t.controller.handleLargePaste(payload, 2001);
-				await inserted;
-				expect(t.menu).not.toHaveBeenCalled();
-				expect(t.showHookSelector).not.toHaveBeenCalled();
-				expect(t.insertTextAttachment).not.toHaveBeenCalled();
-				expect(t.insertText).toHaveBeenCalledWith("local://paste-1.md ");
-				expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(payload);
-			} finally {
-				await removeWithRetries(dir);
-			}
+		[100, 0, 50, false],
+		[100, 0, 100, true],
+		[0, 0, 1500, false], // menu disabled
+		// Over the file threshold the paste is still never saved without asking.
+		[100, 2000, 5000, true],
+		[0, 2000, 5000, false],
+	])(
+		"threshold %p, file threshold %p, %p lines: menu=%p, else stages a chip",
+		(threshold, autoFileThreshold, count, menu) => {
+			const t = createContext({ threshold, autoFileThreshold });
+			t.menu.mockResolvedValue();
+			t.controller.handleLargePaste("payload", count);
+			if (menu) expect(t.menu).toHaveBeenCalledWith("payload", count);
+			else expect(t.menu).not.toHaveBeenCalled();
+			expect(t.insertTextAttachment.mock.calls).toEqual(menu ? [] : [["payload"]]);
+			expect(t.insertText).not.toHaveBeenCalled();
 		},
 	);
 
-	it("uses paste.autoFileThreshold for the direct local:// cutoff", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paste-test-"));
-		try {
-			const payload = lines(101);
-			const t = createContext({ threshold: 100, autoFileThreshold: 100, artifactsDir: dir });
-			t.menu.mockResolvedValue();
-			const inserted = nextCall(t.insertText);
-			t.controller.handleLargePaste(payload, 101);
-			await inserted;
-			expect(t.menu).not.toHaveBeenCalled();
-			expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(payload);
-		} finally {
-			await removeWithRetries(dir);
+	it("orders its options with the file first only above the preference threshold", async () => {
+		const wrapped = "Attach as a wrapped block";
+		const file = "Attach as local file";
+		const rest = ["Paste inline", "Insert as editable text"];
+		const cases = [
+			["at the file threshold", 2000, "payload", 2000, [wrapped, file, ...rest]],
+			["over the file threshold", 2000, "payload", 2001, [file, wrapped, ...rest]],
+			["with the file threshold off", 0, "payload", 5000, [wrapped, file, ...rest]],
+			["over the file threshold when the content cannot be a file", 2000, ["payload"], 5000, [wrapped, ...rest]],
+		] as const;
+		for (const [, autoFileThreshold, content, count, expected] of cases) {
+			const t = createContext({ autoFileThreshold });
+			await t.controller.presentLargePasteMenu(content, count);
+			const options = t.showHookSelector.mock.calls[0]?.[1] as { label: string }[] | undefined;
+			expect(options?.map(option => option.label)).toEqual([...expected]);
 		}
 	});
 
-	it("does not auto-file pastes when paste.autoFileThreshold is 0", () => {
-		const t = createContext({ threshold: 100, autoFileThreshold: 0 });
-		t.menu.mockResolvedValue();
-		t.controller.handleLargePaste("payload", 5000);
-		expect(t.menu).toHaveBeenCalledWith("payload", 5000);
-		expect(t.insertText).not.toHaveBeenCalled();
+	it("routes an in-band paste over the file threshold through a menu that prefers the file", async () => {
+		const t = createContext({ threshold: 100, autoFileThreshold: 100, wired: true });
+		const payload = lines(101);
+		t.paste(payload);
+		await Promise.resolve();
+		expect(t.showHookSelector).toHaveBeenCalledTimes(1);
+		const options = t.showHookSelector.mock.calls[0]?.[1] as { label: string }[] | undefined;
+		expect(options?.map(option => option.label)).toEqual([
+			"Attach as local file",
+			"Attach as a wrapped block",
+			"Paste inline",
+			"Insert as editable text",
+		]);
+		expect(t.editor.text()).toBe("");
 	});
 
-	it("saves an in-band paste over 2000 lines to local:// instead of opening its menu", async () => {
+	it("holds a later Enter until a preferred local-file reference is saved into the draft", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paste-test-"));
+		const writeStarted = Promise.withResolvers<void>();
+		const releaseWrite = Promise.withResolvers<void>();
+		const writeFinished = Promise.withResolvers<void>();
+		const realWrite = Bun.write.bind(Bun);
+		let writing = false;
+		const write = vi.spyOn(Bun, "write").mockImplementation(async (target, content) => {
+			writing = true;
+			writeStarted.resolve();
+			await releaseWrite.promise;
+			try {
+				if (typeof target !== "string" || typeof content !== "string")
+					throw new TypeError("expected a string path and large-paste text");
+				return await realWrite(target, content);
+			} finally {
+				writeFinished.resolve();
+			}
+		});
 		try {
-			const payload = lines(2001);
-			const t = createContext({ threshold: 100, artifactsDir: dir, wired: true });
-			t.menu.mockResolvedValue();
-			const inserted = nextCall(t.insertText);
-			t.paste(payload);
-			await inserted;
-			expect(t.menu).not.toHaveBeenCalled();
-			expect(t.showHookSelector).not.toHaveBeenCalled();
-			expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(payload);
-			expect(t.editor.text()).toBe("local://paste-1.md ");
+			const t = createContext({
+				threshold: 100,
+				autoFileThreshold: 100,
+				artifactsDir: dir,
+				wired: true,
+			});
+			t.editor.setText("draft ");
+			const submitted = Promise.withResolvers<string>();
+			const onSubmit = vi.fn((text: string) => submitted.resolve(text));
+			t.editor.onSubmit = onSubmit;
+			t.showHookSelector.mockResolvedValue("Attach as local file");
+
+			t.paste(lines(101));
+			await writeStarted.promise;
+			t.press("enter");
+			expect(onSubmit).not.toHaveBeenCalled();
+
+			releaseWrite.resolve();
+			const text = await submitted.promise;
+			expect(text).toContain("draft ");
+			expect(text).toContain("local://paste-1.md");
 		} finally {
+			releaseWrite.resolve();
+			if (writing) await writeFinished.promise;
+			write.mockRestore();
 			await removeWithRetries(dir);
 		}
 	});
@@ -291,17 +316,29 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		expect(input.images).toEqual([expect.objectContaining({ data: picture, mimeType: "image/png" })]);
 	});
 
-	it("saves a rich paste over 2000 lines to local:// without a menu, keeping its images", async () => {
+	it("offers the preferred file choice for a rich paste over 2000 lines, keeping its images", async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rich-paste-test-"));
 		const bigHead = lines(1001);
 		const bigTail = lines(1001);
-		const t = createContext({ threshold: 50, artifactsDir: dir, wired: true });
+		const t = createContext({
+			threshold: 50,
+			autoFileThreshold: 2000,
+			artifactsDir: dir,
+			wired: true,
+			choice: "Attach as local file",
+		});
 		const attached = nextCall(vi.spyOn(t.editor, "attachImage"));
 		pasteHtml(t, { head: bigHead, tail: bigTail });
 		await attached;
 
-		expect(t.showHookSelector).not.toHaveBeenCalled();
-		expect(t.menu).not.toHaveBeenCalled();
+		expect(t.showHookSelector).toHaveBeenCalledTimes(1);
+		const options = t.showHookSelector.mock.calls[0]?.[1] as { label: string }[] | undefined;
+		expect(options?.map(option => option.label)).toEqual([
+			"Attach as local file",
+			"Attach as a wrapped block",
+			"Paste inline",
+			"Insert as editable text",
+		]);
 		expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(`${bigHead}\n[image 1]\n${bigTail}`);
 		expect(t.editor.text()).toContain("local://paste-1.md ");
 		expect(t.editor.richText()).toEqual(expect.arrayContaining([expect.objectContaining({ type: "image", n: 1 })]));

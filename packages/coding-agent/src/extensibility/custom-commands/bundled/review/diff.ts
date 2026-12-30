@@ -1,5 +1,5 @@
 import type { ReviewDiffFile, ReviewDiffRow } from "../annotate/annotation-types";
-import { parseGitDiffSectionPaths } from "../../../../utils/git-diff-paths";
+import { parseGitDiffSectionPaths, patchSectionStarts } from "../../../../utils/git-diff-paths";
 
 export interface ExcludedReviewFile {
 	path: string;
@@ -51,13 +51,17 @@ interface ParsedRows {
 }
 
 function splitFileDiffs(rawDiff: string): string[] {
-	const starts: number[] = [];
-	for (const match of rawDiff.matchAll(/^diff --git /gm)) starts.push(match.index!);
+	const starts = patchSectionStarts(rawDiff);
 	return starts.map((start, index) => {
-		const end = starts[index + 1] ?? rawDiff.length;
-		const fileDiff = rawDiff.slice(start, end);
+		const fileDiff = rawDiff.slice(start, starts[index + 1] ?? rawDiff.length);
 		return fileDiff.replace(/\r?\n$/, "");
 	});
+}
+
+/** File sections written before splitPatchSections became LF-only. */
+function splitLegacyFileDiffs(rawDiff: string): string[] {
+	const starts = Array.from(rawDiff.matchAll(/^diff --git /gm), match => match.index!);
+	return starts.map((start, index) => rawDiff.slice(start, starts[index + 1] ?? rawDiff.length).replace(/\r?\n$/, ""));
 }
 
 function parseRows(lines: readonly string[]): ParsedRows {
@@ -104,6 +108,15 @@ function parseRows(lines: readonly string[]): ParsedRows {
 
 /** Parses a frozen git-format patch into independently addressable file occurrences. */
 export function parseReviewDiffSnapshot(rawDiff: string): ReviewDiffSnapshot {
+	return parseReviewDiffSections(splitFileDiffs(rawDiff));
+}
+
+/** Previous boundary rules are used only to recover file identities in old annotation drafts. */
+export function parseLegacyReviewDiffSnapshot(rawDiff: string): ReviewDiffSnapshot {
+	return parseReviewDiffSections(splitLegacyFileDiffs(rawDiff));
+}
+
+function parseReviewDiffSections(rawFileDiffs: readonly string[]): ReviewDiffSnapshot {
 	const files: ReviewDiffSnapshot["files"] = [];
 	const excluded: ExcludedReviewFile[] = [];
 	const occurrences = new Map<string, number>();
@@ -111,7 +124,7 @@ export function parseReviewDiffSnapshot(rawDiff: string): ReviewDiffSnapshot {
 	let totalRemoved = 0;
 	let diffIndex = 0;
 
-	for (const rawFileDiff of splitFileDiffs(rawDiff)) {
+	for (const rawFileDiff of rawFileDiffs) {
 		diffIndex++;
 		const { oldPath, newPath } = parseGitDiffSectionPaths(rawFileDiff, { normalizeCrlf: true });
 		const path = newPath ?? oldPath;

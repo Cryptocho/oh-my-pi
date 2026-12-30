@@ -9,6 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import type { CompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { COMPACTION_SELF_CHECK_MESSAGE_TYPE, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -143,6 +144,8 @@ describe("async speculative compaction", () => {
 			| "shake"
 			| "isSpotlightCompactionAvailable"
 			| "findLastAssistantMessage"
+			| "hasSessionBeforeCompactHandlers"
+			| "nonMessageTokenSource"
 		>
 	>;
 
@@ -376,6 +379,47 @@ describe("async speculative compaction", () => {
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		expect(prompts).toHaveLength(1);
 		expect(prompts[0]).toContain(request);
+	});
+
+	const prepared = { thresholdPercent: 50, speculationPercent: (SPECULATION_BAND_START / CONTEXT_WINDOW) * 100 };
+	const blocking = { thresholdPercent: 50, speculationPercent: null };
+	it.each<{ when: string; options: HostOptions; textOnly?: boolean; expected: CompactionBoundaries | null }>([
+		{ when: "a summary is prepared", options: {}, expected: prepared },
+		{ when: "background preparation is off", options: { asyncEnabled: false }, expected: blocking },
+		{
+			when: "an extension intercepts compaction",
+			options: { hasSessionBeforeCompactHandlers: () => true },
+			expected: blocking,
+		},
+		{ when: "rollover needs no method", options: { experimental: true, methodOrder: [] }, expected: blocking },
+		{ when: "no method is configured", options: { methodOrder: [] }, expected: null },
+		{
+			when: "the only method needs images on a text-only model",
+			options: { methodOrder: ["snapcompact"] },
+			textOnly: true,
+			expected: null,
+		},
+		{
+			when: "fixed context overfills the threshold",
+			options: { nonMessageTokenSource: () => ({ systemPrompt: ["word ".repeat(CONTEXT_WINDOW)] }) },
+			expected: null,
+		},
+	])("reports the boundaries a threshold pass acts on when $when", async ({ options, textOnly, expected }) => {
+		if (textOnly) model = { ...defaultModel, input: ["text"] };
+		stubCompact();
+		maintenance = createMaintenance(options);
+		expect(maintenance.compactionBoundaries).toEqual(expected);
+
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		if (expected) expect(maintenance.speculationState !== "idle").toBe(expected === prepared);
+		await runThreshold();
+		expect(compactions()).toHaveLength(expected ? 1 : 0);
+	});
+
+	it("reports no boundaries when the model's window is unknown", () => {
+		model = { ...defaultModel, contextWindow: null };
+		maintenance = createMaintenance();
+		expect(maintenance.compactionBoundaries).toBeNull();
 	});
 
 	it.each(["shake", "spotlight"] as const)("counts a successful threshold %s once", async action => {

@@ -199,6 +199,8 @@ export interface AgentLifecycleApi {
 	ensureLive(id: string): Promise<AgentSessionHandle>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
+	/** End the spawn tree of a helper session that ends before its host, including agents adopted later. */
+	releaseOwned(ownerKey: string): Promise<void>;
 	/** Tear down every adopted agent. */
 	dispose(deadlineAt?: number): Promise<void>;
 }
@@ -268,6 +270,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #revivals = new Map<string, RevivingAgent>();
 	/** In-flight reopens of killed refs, bound to the killed ref, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #reopens = new Map<string, ReopeningAgent>();
+	/** Owners ended by releaseOwned: agents finishing later are released instead of kept. */
+	readonly #endedOwners = new Set<string>();
 	/** Releases can overlap; keep the exact ref fenced until the last one finishes. */
 	readonly #releasing = new WeakMap<AgentRef, ReleaseFence>();
 	#unsubscribe: (() => void) | undefined;
@@ -337,6 +341,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
+		if (this.#ownerEnded(ref)) {
+			if (!this.#releasing.has(ref)) void this.#releaseWithinGrace([ref]);
+			return;
+		}
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
 		this.#armTimer(id, adopted);
 		this.#enforceIdleCap();
@@ -551,6 +559,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					: `Agent "${id}" is still shutting down after its kill; retry once it has stopped.`,
 			);
 		}
+		if (this.#ownerEnded(ref)) {
+			if (!this.#releasing.has(ref)) await this.release(id, ref);
+			throw new Error(`Agent "${id}" belongs to an ended session and cannot be revived.`);
+		}
 		const park = this.#parks.get(id);
 		if (park?.ref === ref) {
 			const wasKilled = ref.status === "aborted";
@@ -625,6 +637,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// its own reviver for the fresh generation.
 		const refused = this.#refusedRevivals.get(killed);
 		const reviver = refused === undefined ? await factory(killed) : { refused };
+		if (this.#ownerEnded(killed)) {
+			if (!this.#releasing.has(killed)) await this.release(id, killed);
+			throw new Error(`Agent "${id}" belongs to an ended session and cannot be revived.`);
+		}
 		if (this.#disposed) {
 			throw new Error(
 				`Agent "${id}" revival aborted: its lifecycle was disposed while its transcript was being checked.`,
@@ -676,6 +692,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				throw new Error(
 					`Agent "${id}" revival aborted: its lifecycle was disposed while its persisted session was being prepared.`,
 				);
+			}
+			if (this.#ownerEnded(ref)) {
+				if (!this.#releasing.has(ref)) await this.release(id, ref);
+				throw new Error(`Agent "${id}" belongs to an ended session and cannot be revived.`);
 			}
 			// The id may have been reused while the factory was reading the transcript.
 			// Never overwrite the replacement's adoption with the stale reviver.
@@ -834,11 +854,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#unsubscribe?.();
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
-		const ids = [...new Set([...this.#adopted.keys(), ...this.#parks.keys()])];
+		const refs = this.#heldRefs();
 		// A turn still running (a revived or woken agent) is cut off by this
 		// teardown, not stopped: its session records a process exit, so
 		// `omp --restore` goes on with it.
-		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
 		// them asked for, when that dispose's own deadline fires. The waits below end on the same
 		// signal, so the holds drop in the dispatch that ends them.
@@ -851,16 +870,57 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			},
 			{ once: true },
 		);
+		await this.#releaseAll(refs, deadlineAt, deadline);
+		this.#revivals.clear();
+		this.#parks.clear();
+		this.#persistedReviverFactory = undefined;
+		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
+	}
+
+	#ownerEnded(ref: AgentRef): boolean {
+		return ref.ownerKey !== undefined && this.#endedOwners.has(ref.ownerKey);
+	}
+
+	async releaseOwned(ownerKey: string): Promise<void> {
+		this.#endedOwners.add(ownerKey);
+		const refs = new Set(this.#heldRefs().filter(ref => ref.ownerKey === ownerKey && !this.#releasing.has(ref)));
+		// A parked ref can outlive its worker before its first adoption; neither it nor a killed ref may be revived.
+		for (const ref of this.#registry.list()) {
+			if (
+				ref.ownerKey === ownerKey &&
+				(ref.status === "parked" || ref.status === "aborted") &&
+				!ref.session &&
+				!this.#releasing.has(ref)
+			) {
+				refs.add(ref);
+			}
+		}
+		if (refs.size > 0) await this.#releaseWithinGrace([...refs]);
+	}
+
+	/** The refs adopted or being parked, each once. */
+	#heldRefs(): AgentRef[] {
+		const refs = new Set<AgentRef>();
+		for (const { ref } of this.#adopted.values()) refs.add(ref);
+		for (const { ref } of this.#parks.values()) refs.add(ref);
+		return [...refs];
+	}
+
+	#releaseWithinGrace(refs: readonly AgentRef[]): Promise<void> {
+		return this.#releaseAll(refs, Date.now() + AGENT_RELEASE_GRACE_MS, AbortSignal.timeout(AGENT_RELEASE_GRACE_MS));
+	}
+
+	/** Releases exact refs, waiting no longer than the shared deadline. */
+	async #releaseAll(refs: readonly AgentRef[], deadlineAt: number, deadline: AbortSignal): Promise<void> {
+		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		await Promise.all(
-			ids.map(async id => {
-				const running = this.#registry.get(id)?.status === "running";
-				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
+			refs.map(async ref => {
+				const { id } = ref;
+				const release = this.release(id, ref, ref.status === "running" ? cutOff : undefined).then(() => {});
 				try {
 					await untilAborted(deadline, () => release);
 				} catch (error) {
-					if (Date.now() >= deadlineAt) {
-						trackLateCleanup(release, { id, resource: "adopted-agent" });
-					}
+					if (Date.now() >= deadlineAt) trackLateCleanup(release, { id, resource: "adopted-agent" });
 					logger.warn("Agent cleanup exceeded its deadline", {
 						id,
 						error: error instanceof Error ? error.message : String(error),
@@ -868,10 +928,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 			}),
 		);
-		this.#revivals.clear();
-		this.#parks.clear();
-		this.#persistedReviverFactory = undefined;
-		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
@@ -883,6 +939,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			throw new Error(
 				`Agent "${id}" revival aborted: its lifecycle was disposed while its persisted session was reviving.`,
 			);
+		}
+		if (this.#ownerEnded(ref)) {
+			// The helper ended while this session was reviving; do not attach it to the host lifecycle.
+			await session.dispose(undefined, this.#teardown.signal);
+			throw new Error(`Agent "${id}" belongs to an ended session and cannot be revived.`);
 		}
 		let liveRef = this.#registry.get(id);
 		if (liveRef === ref && ref.status === "parked" && !ref.session) {
@@ -935,6 +996,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
+		if (event.type !== "removed" && this.#ownerEnded(event.ref) && !this.#releasing.has(event.ref)) {
+			// register() emits synchronously, before its caller can adopt the new ref and supply
+			// onRelease. Give that synchronous handoff a chance, then recheck the exact generation.
+			const ref = event.ref;
+			queueMicrotask(() => {
+				if (this.#registry.get(ref.id) === ref && this.#ownerEnded(ref) && !this.#releasing.has(ref)) {
+					void this.#releaseWithinGrace([ref]);
+				}
+			});
+			return;
+		}
 		const adopted = this.#adopted.get(event.ref.id);
 		if (!adopted || adopted.ref !== event.ref) return;
 		if (event.type === "removed") {

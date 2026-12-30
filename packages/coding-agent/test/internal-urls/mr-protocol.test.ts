@@ -3,8 +3,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
-import { resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
+import { getOrFetchMrDiff, resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
+import { putCached, resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { formatGlabFailure, gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -94,6 +94,74 @@ describe("mr:// diff family", () => {
 		expect(all.notes?.[0]).toMatch(/^Cached:/);
 		await expect(router.resolve(`${base}/3`)).rejects.toThrow(/MR has 2 files/);
 		expect(textSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("reindexes a live MR diff cache row written with legacy line boundaries", async () => {
+		stubMrRevision();
+		const rendered = [
+			"diff --git a/src/one.ts b/src/one.ts",
+			"--- a/src/one.ts",
+			"+++ b/src/one.ts",
+			"@@ -1 +1 @@",
+			"-old",
+			"+new\rdiff --git a/src/phantom.ts b/src/phantom.ts",
+			"diff --git a/src/two.ts b/src/two.ts",
+			"--- a/src/two.ts",
+			"+++ b/src/two.ts",
+			"@@ -1 +1 @@",
+			"-old",
+			"+new",
+			"",
+		].join("\n");
+		const phantomOffset = rendered.indexOf("diff --git a/src/phantom.ts");
+		const secondOffset = rendered.indexOf("diff --git a/src/two.ts");
+		const cacheAuthKey = "legacy-mr-index";
+		putCached({
+			repo: "gitlab.example.com/acme/platform/api",
+			kind: "mr-diff",
+			number: 7,
+			includeComments: false,
+			authKey: cacheAuthKey,
+			payload: {
+				unified: "",
+				files: [
+					{
+						path: "src/one.ts",
+						additions: 1,
+						deletions: 1,
+						changeType: "modified",
+						startOffset: 0,
+						endOffset: phantomOffset,
+					},
+					{
+						path: "src/phantom.ts",
+						additions: 1,
+						deletions: 0,
+						changeType: "added",
+						startOffset: phantomOffset,
+						endOffset: secondOffset,
+					},
+					{
+						path: "src/two.ts",
+						additions: 1,
+						deletions: 1,
+						changeType: "modified",
+						startOffset: secondOffset,
+						endOffset: rendered.length,
+					},
+				],
+			},
+			rendered,
+			revision: JSON.stringify(["base-a", "head-a", "start-a"]),
+		});
+
+		const lookup = await getOrFetchMrDiff({
+			cwd: tempDir,
+			project: "gitlab.example.com/acme/platform/api",
+			iid: 7,
+			cacheAuthKey,
+		});
+		expect(lookup.payload.files.map(file => file.path)).toEqual(["src/one.ts", "src/two.ts"]);
 	});
 
 	it("refreshes the patch when the live refs change", async () => {

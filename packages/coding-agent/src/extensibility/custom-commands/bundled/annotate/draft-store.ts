@@ -6,7 +6,7 @@ import { isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { ANNOTATION_DRAFTS_DIR } from "../../../../session/artifacts-dir-entries";
 import type { ReadonlySessionManager } from "../../../../session/session-manager";
 import { writeFileAtomically } from "../../../../utils/atomic-file";
-import { parseReviewDiffSnapshot } from "../review/diff";
+import { parseLegacyReviewDiffSnapshot, parseReviewDiffSnapshot } from "../review/diff";
 import type { ResolvedReviewTarget } from "../review/target";
 
 export type AnnotationDraftSource =
@@ -70,7 +70,34 @@ export async function loadAnnotationDrafts(session: DraftSession): Promise<Annot
 			}
 			// The parsed diff is not stored; it is derived from the raw patch exactly as the review target was.
 			if (draft.source.kind === "diff") {
-				draft.source.target.snapshot = parseReviewDiffSnapshot(draft.source.target.rawDiff);
+				const snapshot = parseReviewDiffSnapshot(draft.source.target.rawDiff);
+				const state = draft.state;
+				if (state.kind === "diff" && state.editor && !state.editor.fileIdentity) {
+					const legacy = parseLegacyReviewDiffSnapshot(draft.source.target.rawDiff).files;
+					const current = snapshot.files;
+					const annotationsMatch = (files: typeof current) =>
+						state.annotations.every(entry => {
+							const file = files[entry.fileIndex];
+							return file?.path === entry.annotation.path && file.occurrence === entry.annotation.occurrence;
+						});
+					const currentFile = current[state.editor.fileIndex];
+					const legacyFile = legacy[state.editor.fileIndex];
+					const useLegacy =
+						legacyFile !== undefined &&
+						(currentFile === undefined ||
+							(state.annotations.length > 0 && annotationsMatch(legacy) && !annotationsMatch(current)));
+					const file = useLegacy ? legacyFile : currentFile;
+					if (file) {
+						draft.state = {
+							...state,
+							editor: {
+								...state.editor,
+								fileIdentity: { path: file.path, occurrence: file.occurrence },
+							},
+						};
+					}
+				}
+				draft.source.target.snapshot = snapshot;
 			}
 			drafts.push(draft);
 		} catch (error) {

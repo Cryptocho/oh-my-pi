@@ -247,7 +247,7 @@ import type { DaemonCompletionEvent } from "../daemon/protocol";
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
 import { parseTurnBudget } from "../modes/turn-budget";
-import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
+import { type CompactionBoundaries, computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import goalModeContextPrompt from "../prompts/goals/goal-mode-context.md" with { type: "text" };
 import goalTodoContextPrompt from "../prompts/goals/goal-todo-context.md" with { type: "text" };
 import anthropicUsageWrapUpPrompt from "../prompts/system/anthropic-usage-wrap-up.md" with { type: "text" };
@@ -2849,6 +2849,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordPromptPreset();
 				return result;
 			},
+			costGate: this.#costGate,
+			canPromptYieldAsk: () =>
+				this.backgroundLifecycle === "interactive" &&
+				this.#evalToolSession?.tuiTranscript === true &&
+				this.#agentKind === "main" &&
+				this.#interactivePrompts &&
+				!this.activeVoiceCall &&
+				this.#extensionRunner?.hasUI() === true &&
+				typeof this.#extensionRunner.getUIContext().formDialog === "function" &&
+				this.getEnabledToolNames().includes("ask") &&
+				this.getToolByName("ask") !== undefined,
+			yieldAskUI: () =>
+				this.#interactivePrompts && this.#extensionRunner?.hasUI()
+					? this.#extensionRunner.getUIContext()
+					: undefined,
 			getGoalModeState: () => this.#goalModeState,
 			agentKind: () => this.#agentKind,
 			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
@@ -3519,6 +3534,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
 			isSessionTransitioning: () => this.isSessionTransitioning,
+			hasSessionBeforeCompactHandlers: () => this.#extensionRunner?.hasHandlers("session_before_compact") ?? false,
 			waitForIdle: () => this.waitForIdle(),
 			promptGeneration: () => this.#promptGeneration,
 			sessionId: () => this.sessionId,
@@ -6646,6 +6662,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				endLoop({ continuing: true });
 				return;
 			}
+			if (msg.stopReason === "stop" && emptyOutputRecovery !== "terminal") {
+				const yieldAskOutcome = await this.#recovery.handleYieldToAskStop(msg);
+				if (yieldAskOutcome === "handled") {
+					maintenanceRoute("yield-to-ask-handled");
+					endLoop({ continuing: true });
+					return;
+				}
+				if (yieldAskOutcome === "superseded") {
+					maintenanceRoute("yield-to-ask-superseded");
+					const hasQueuedMessages = this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0;
+					endLoop(hasQueuedMessages ? { continuing: true } : undefined);
+					return;
+				}
+			}
 			endLoop();
 		}
 	};
@@ -7198,6 +7228,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cancel scheduled continuations; `reason` labels a continuation already running, as `agent.abort(reason)` does. */
 	async #cancelPostPromptTasks(reason?: string): Promise<void> {
+		this.#recovery.cancelPendingYieldAsk();
 		this.#postPromptTasksAbortController.abort(reason);
 		this.#postPromptTasksAbortController = new AbortController();
 		this.#ttsr.resolveResume();
@@ -9195,6 +9226,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.agent.state.isStreaming || this.#promptInFlightCount > 0;
 	}
 
+	/** Whether a turn-end yield-to-ask classification or form dialog is active. */
+	get hasPendingYieldAsk(): boolean {
+		return this.#recovery.hasPendingYieldAsk;
+	}
+
 	/** Transcript epoch: advances on `/clear` and `/new`, never when resuming an existing session. */
 	get transcriptEpoch(): number {
 		return this.#transcriptEpoch;
@@ -9760,6 +9796,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether automatic compaction is enabled. */
 	get autoCompactionEnabled(): boolean {
 		return this.#maintenance.autoCompactionEnabled;
+	}
+
+	/** See {@link SessionMaintenance.compactionBoundaries}. */
+	get compactionBoundaries(): CompactionBoundaries | null {
+		return this.#maintenance.compactionBoundaries;
 	}
 
 	/**
@@ -10574,7 +10615,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rejection.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
-		return this.#admitSubmission(() => this.#prompt(text, options));
+		return this.#admitSubmission(async () => {
+			const cancelledYieldAsk = this.#recovery.cancelPendingYieldAsk();
+			if (cancelledYieldAsk && !options?.streamingBehavior) {
+				await this.#drainAgentEndMaintenance();
+				while (this.#promptInFlightCount > 0 && !this.agent.state.isStreaming && !this.#isDisposed) {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					this.#inFlightDrainWaiters.add(resolve);
+					await promise;
+				}
+			}
+			return this.#prompt(text, options);
+		});
 	}
 
 	/**
@@ -10594,6 +10646,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {Error} when there is no conversation to resume.
 	 */
 	async resume(options?: { onAdmitted?: () => void }): Promise<void> {
+		this.#recovery.cancelPendingYieldAsk();
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const onAdmitted = options?.onAdmitted;
 		if (!this.isStreaming) return this.#resumeIdle(onAdmitted);
@@ -11198,7 +11251,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
-		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
+		return this.#admitSubmission(async () => {
+			const dispatched = await this.#promptCustomMessage(message, options);
+			if (dispatched && message.attribution === "user") this.#recovery.cancelPendingYieldAsk();
+			return dispatched;
+		});
 	}
 
 	async #promptCustomMessage<T = unknown>(
@@ -12197,6 +12254,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
+		this.#recovery.cancelPendingYieldAsk();
 		if (text.startsWith("/")) {
 			this.#throwIfBuiltinCommand(text);
 		}
@@ -12278,6 +12336,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// from the operator's submission.
 		const submittedAt = Date.now();
 		if (!options?.synthetic) {
+			this.#recovery.cancelPendingYieldAsk();
 			const expanded = this.#expandKeepingAtoms(text, text, options?.richText, expand);
 			if (
 				!(await this.#queueUserMessage(expanded.text, images, "followUp", {

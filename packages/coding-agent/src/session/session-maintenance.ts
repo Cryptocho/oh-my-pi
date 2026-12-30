@@ -92,7 +92,12 @@ import type { CostGateApi } from "./cost-gate";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { GoalModeState } from "../goals/state";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
-import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
+import {
+	type CompactionBoundaries,
+	computeCompactionBoundaries,
+	computeNonMessageTokens,
+	type NonMessageTokenSource,
+} from "./context-usage";
 import { isCompleteReadResult } from "../tools/read-supersede";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -110,6 +115,7 @@ import {
 	evaluateIdleCompactionGate,
 	findCompactMode,
 	formatShakeSummary,
+	IDLE_SHAKE_MIN_SAVINGS_RATIO,
 	type HandoffGenerationOptions,
 	type IdleCompactionGateDecision,
 	isCompactionMethodUsable,
@@ -567,6 +573,7 @@ export interface SessionMaintenanceHost {
 	retryFallbackPrimary?(): Model | undefined;
 	isStreaming(): boolean;
 	isSessionTransitioning(): boolean;
+	hasSessionBeforeCompactHandlers?(): boolean;
 	waitForIdle(): Promise<void>;
 	promptGeneration(): number;
 	sessionId(): string;
@@ -1493,13 +1500,7 @@ export class SessionMaintenance {
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
 		}
 
-		const wire = this.#thinkingWire();
-		const config: ShakeConfig = {
-			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
-			keepBoundaryId: this.#readBoundaryId(branchEntries),
-			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
-			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
-		};
+		const config = this.#shakePlanConfig(opts.config ?? AGGRESSIVE_SHAKE_CONFIG, branchEntries);
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
 		const probePlan = planProgressiveShake(branchEntries, this.#tokenizer, config, {
@@ -1651,6 +1652,54 @@ export class SessionMaintenance {
 				: {}),
 		};
 		return this.#commitShake(shakePlanDelta(plan.items), savings, result, opts, assertCurrent);
+	}
+
+	/** `config` with the branch-dependent boundary and provider replay costs every shake plan must use. */
+	#shakePlanConfig(config: ShakeConfig, entries: readonly SessionEntry[]): ShakeConfig {
+		const wire = this.#thinkingWire();
+		return {
+			...config,
+			keepBoundaryId: this.#readBoundaryId(entries),
+			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
+			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
+		};
+	}
+
+	/** Config of an idle `shake`/`spotlight` pass: nothing forces one, so it must free a real share. */
+	#idleShakeConfig(contextTokens: number): ShakeConfig {
+		return {
+			...AGGRESSIVE_SHAKE_CONFIG,
+			targetTokens: this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
+			minSavings: Math.ceil(contextTokens * IDLE_SHAKE_MIN_SAVINGS_RATIO),
+		};
+	}
+
+	/** Whether an idle trim would free enough from this branch state; plan once per revision for composer previews. */
+	#idleTrimPaysOff(contextTokens: number): boolean {
+		const { minSavings, ...config } = this.#idleShakeConfig(contextTokens);
+		const manager = this.#host.sessionManager;
+		const sessionId = manager.getSessionId();
+		const leafId = manager.getLeafId();
+		const revision = manager.bodyRevision;
+		const model = this.#model;
+		let trim = this.#idleTrim;
+		if (
+			trim?.sessionId !== sessionId ||
+			trim.leafId !== leafId ||
+			trim.revision !== revision ||
+			trim.model !== model ||
+			trim.targetTokens !== config.targetTokens
+		) {
+			const entries = manager.getModelBranch();
+			const { tokensFreed } = planProgressiveShake(
+				entries,
+				this.#tokenizer,
+				this.#shakePlanConfig({ ...config, minSavings: 0 }, entries),
+			);
+			trim = { sessionId, leafId, revision, model, targetTokens: config.targetTokens, tokensFreed };
+			this.#idleTrim = trim;
+		}
+		return trim.tokensFreed > 0 && trim.tokensFreed >= minSavings;
 	}
 
 	/** Provider replay state for {@link #thinkingSavings}, read once per shake pass. */
@@ -2931,7 +2980,7 @@ export class SessionMaintenance {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
 			return;
 		}
-		if (!settings.enabled || settings.asyncEnabled === false || !hasConfiguredCompactionMethod(settings)) return;
+		if (!this.#allowsSpeculation(settings)) return;
 		if (this.isCompacting || this.isBackgroundCompacting) return;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
@@ -3116,8 +3165,7 @@ export class SessionMaintenance {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return false;
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) return false;
-		if (!settings.enabled || settings.asyncEnabled === false || !hasConfiguredCompactionMethod(settings))
-			return false;
+		if (!this.#allowsSpeculation(settings)) return false;
 		if (this.isCompacting || this.isBackgroundCompacting) return false;
 		const model = this.#model;
 		if (!model) return false;
@@ -3592,6 +3640,15 @@ export class SessionMaintenance {
 	#modelBeforeSwitch?: { sessionId: string; model: Model };
 	/** User explicitly cancelled the pending cold-resume/model-switch compaction for this branch state. */
 	#coldCompactionSuppressed?: { sessionId: string; leafId: string | null };
+	/** What an idle trim would free from one branch state; planning is too slow to repeat on every composer refresh. */
+	#idleTrim?: {
+		sessionId: string;
+		leafId: string | null;
+		revision: number;
+		model: Model | undefined;
+		targetTokens: number | undefined;
+		tokensFreed: number;
+	};
 
 	noteModelSwitch(previous: Model): void {
 		const sessionId = this.#host.sessionManager.getSessionId();
@@ -3674,6 +3731,7 @@ export class SessionMaintenance {
 				: {}),
 			promptCacheStatus: this.#host.getPromptCacheStatus(),
 			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+			trimPaysOff: tokens => this.#idleTrimPaysOff(tokens),
 		});
 	}
 
@@ -8173,17 +8231,17 @@ export class SessionMaintenance {
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
-			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
-			const shakeConfig =
-				action === "spotlight"
-					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
-					: reason === "idle"
-						? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
-						: DEFAULT_SHAKE_CONFIG;
 			const tokensBefore =
 				typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
 					? Math.max(0, Math.round(triggerContextTokens))
 					: Math.max(0, Math.round(this.#projectCurrentBranchContextTokens()));
+			const idleConfig = this.#idleShakeConfig(tokensBefore);
+			const shakeConfig: ShakeConfig =
+				reason === "idle"
+					? idleConfig
+					: action === "spotlight"
+						? { ...idleConfig, minSavings: 0 }
+						: DEFAULT_SHAKE_CONFIG;
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
 				signal,
@@ -8256,13 +8314,22 @@ export class SessionMaintenance {
 			if (shouldFallBack) {
 				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
 				// An explicitly disabled Spotlight setting advances quietly to the next method.
-				const errorMessage = spotlightUnavailable
-					? undefined
-					: spotlightFailed
-						? `${label} unavailable (${result.spotlightFallbackCause ?? "error"}); trying the next preferred compaction method.`
-						: reclaimed
-							? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
-							: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
+				const savesTooLittle = reason === "idle" && !spotlightFailed;
+				if (savesTooLittle) {
+					logger.debug("Idle shake skipped: savings below the minimum share of the context", {
+						action,
+						tokensBefore,
+						minSavings: shakeConfig.minSavings,
+					});
+				}
+				const errorMessage =
+					spotlightUnavailable || savesTooLittle
+						? undefined
+						: spotlightFailed
+							? `${label} unavailable (${result.spotlightFallbackCause ?? "error"}); trying the next preferred compaction method.`
+							: reclaimed
+								? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
+								: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
 				await emitAuto(
 					{
 						type: "auto_compaction_end",
@@ -8388,6 +8455,43 @@ export class SessionMaintenance {
 				cfgCompactionMethodOrder.override(this.#host.settings, [...DEFAULT_COMPACTION_METHOD_ORDER]);
 			}
 		}
+	}
+
+	/** Whether a summary may be prepared in the background before a threshold pass. */
+	#allowsSpeculation(settings: CompactionSettings): boolean {
+		return (
+			settings.enabled &&
+			settings.asyncEnabled !== false &&
+			hasConfiguredCompactionMethod(settings) &&
+			!this.#usesExperimentalContextManagement() &&
+			!this.#host.hasSessionBeforeCompactHandlers?.()
+		);
+	}
+
+	/**
+	 * Where a threshold pass runs on the live model and where its summary is prepared, by the checks those passes
+	 * apply themselves. `null` when no threshold pass would compact or the window is unknown.
+	 */
+	get compactionBoundaries(): CompactionBoundaries | null {
+		const model = this.#model;
+		const contextWindow = model?.contextWindow ?? 0;
+		if (!model || contextWindow <= 0) return null;
+		const settings = this.#compactionSettings;
+		const compacts =
+			this.#usesExperimentalContextManagement() ||
+			hasUsableCompactionMethod("threshold", model, settings, false, this.#availability());
+		if (!compacts || this.#fixedContextExceedsRecoveryBand()) return null;
+		const speculates =
+			this.#allowsSpeculation(settings) &&
+			resolveSpeculationMethod(model, settings, {
+				skipRemote: this.#remoteSpeculationFailed(model),
+				spotlightAvailable: this.#isSpotlightAvailable(),
+			}) !== undefined;
+		return computeCompactionBoundaries(
+			settings,
+			contextWindow,
+			speculates ? resolveSpeculationLeadTokens(resolveThresholdTokens(contextWindow, settings)) : undefined,
+		);
 	}
 
 	/** Whether automatic maintenance has an enabled method to run. */

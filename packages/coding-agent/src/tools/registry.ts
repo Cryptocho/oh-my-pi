@@ -311,6 +311,8 @@ export interface ToolSession {
 	getSessionId?: () => string | null;
 	/** Id of the main session a session's spawns join when it holds one other than its own (see `spawnRootSessionId`). */
 	getRootSessionId?: () => string | undefined;
+	/** Owner root for the spawn tree this session joins; see AgentRef.ownerKey. */
+	getOwnerKey?: () => string | undefined;
 	/** Agent identity used for IRC routing. Returns the registry id (e.g. "Main", "AuthLoader"). */
 	getAgentId?: () => string | null;
 	/** Owning session identity for operations that change a live agent's state. */
