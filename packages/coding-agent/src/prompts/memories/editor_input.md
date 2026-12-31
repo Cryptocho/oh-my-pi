@@ -5,6 +5,7 @@ The document is large. Deduplicate and condense it, removing transient or clearl
 {% if compaction_only %}
 This is a compaction-only edit: do not add new facts.
 {% endif %}
+Consider each change; if none qualifies and no cleanup is needed, return the document unchanged.
 Keep the resulting Markdown within {{ max_output_chars }} characters.
 
 Current document (JSON string):
