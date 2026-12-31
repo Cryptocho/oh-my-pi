@@ -14,9 +14,13 @@ import {
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { secretToolIOTransform } from "../secrets/tool-io-transform";
+import type { AgentTraceValue } from "../session/agent-trace-recorder";
+import { operatorTitleText } from "../session/messages";
 import {
+	collectRenderedAdvisorIrcToolCallIds,
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
+	findAdvisorIrcBodyOmissions,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
 import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks } from "./delta-split";
@@ -48,12 +52,25 @@ export interface AdvisorAgent {
 	 * Defaults to the message count taken before the prompt.
 	 */
 	reviewStart?(): number;
-	readonly state: { messages: AgentMessage[]; error?: string };
+	readonly state: {
+		messages: AgentMessage[];
+		error?: string;
+		systemPrompt?: string[];
+		model?: { provider: string; id: string };
+	};
 }
+
+export type AdvisorUpdateSource = "turn" | "irc" | "final" | "precompact";
 
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
+	/** Rendered, private evidence/notes for this exact raw review batch. */
+	reviewContext?(batch: readonly AgentMessage[]): string;
+	/** Fit the exact rendered batch to the active advisor's available context. */
+	fitReview?(input: string | AgentMessage[], traceId?: string): string | AgentMessage[] | undefined;
+	/** Sidecar trace bridge. Payloads are already rendered and redacted. */
+	trace?(event: string, traceId: string, details: { readonly [key: string]: AgentTraceValue }): void;
 	/** Redact primary transcript bytes before they reach the advisor model. */
 	obfuscator?: SecretObfuscator;
 	/**
@@ -82,7 +99,7 @@ export interface AdvisorRuntimeHost {
 	 * The host owns these gates because it routes `advise()` results back to the
 	 * primary.
 	 */
-	beginAdvisorUpdate?(inProgress: boolean): void;
+	beginAdvisorUpdate?(inProgress: boolean, traceId?: string): void;
 	/**
 	 * Called with the error of every failed advisor turn, before the retry sleep
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
@@ -258,6 +275,48 @@ const MAX_COALESCE_ROUNDS = 3;
  */
 const MAX_QUARANTINE_RETRIES = 2;
 
+function observedIrcId(message: AgentMessage): string | undefined {
+	if (message.role !== "custom" || (message.customType !== "irc:incoming" && message.customType !== "irc:outgoing"))
+		return undefined;
+	const id = (message.details as { id?: unknown } | undefined)?.id;
+	return typeof id === "string" && id.length > 0 ? `${message.customType}:${id}` : undefined;
+}
+
+function observedUserKey(message: AgentMessage): string | undefined {
+	if (operatorTitleText(message) === undefined) return undefined;
+	const fields = message as unknown as { timestamp?: unknown };
+	const fingerprint = fingerprintMessage(message);
+	return fingerprint === undefined ? undefined : `${String(fields.timestamp ?? "")}:${fingerprint}`;
+}
+
+function reviewContextMessage(text: string): AgentMessage {
+	return {
+		role: "user",
+		content: [{ type: "text", text }],
+		timestamp: Date.now(),
+	};
+}
+
+export function advisorPromptInputText(input: string | AgentMessage[]): string {
+	if (typeof input === "string") return input;
+	return input
+		.map(message => {
+			const content = (message as { content?: unknown }).content;
+			if (typeof content === "string") return content;
+			if (!Array.isArray(content)) return "";
+			return content
+				.map(block =>
+					block && typeof block === "object" && "type" in block && block.type === "text" && "text" in block
+						? String(block.text)
+						: "",
+				)
+				.filter(Boolean)
+				.join("\n");
+		})
+		.filter(Boolean)
+		.join("\n\n");
+}
+
 interface PendingDelta {
 	text: string;
 	rawMessages: AgentMessage[];
@@ -265,6 +324,14 @@ interface PendingDelta {
 	turns: number;
 	/** Whether the primary was mid-turn (willContinue:true) when this delta was rendered. */
 	wip: boolean;
+	source?: AdvisorUpdateSource;
+	traceId?: string;
+	/** Review-only candidate, adopted into the cursor only after publication succeeds. */
+	finalCandidate?: AssistantMessage;
+	/** Any merged update requested a private-note refresh before compaction. */
+	includesPrecompact?: boolean;
+	/** Every scheduled trace decision represented by this coalesced delta. */
+	traceIds?: readonly string[];
 	overflowRecovery?: boolean;
 }
 
@@ -274,8 +341,17 @@ export interface AdvisorHeldUpdates {
 	readonly deltas: readonly PendingDelta[];
 }
 
+/** Observer/cross-batch identity state transferred when an Advisor runtime is rebuilt. */
+export interface AdvisorRuntimeObservations {
+	readonly messages: readonly AgentMessage[];
+	readonly ircIds: readonly string[];
+	readonly userKeys: readonly string[];
+	readonly renderedIrcToolCallIds: readonly string[];
+}
+
 interface CatchupWaiter {
 	threshold: number;
+	traceId?: string;
 	/** Stay parked while a failed turn is retried or recovered via the host's fallback chain. */
 	waitThroughRecovery: boolean;
 	finish: (caughtUp: boolean) => void;
@@ -311,6 +387,7 @@ export class AdvisorRuntime {
 	#seenContextInFlight: [string, string][] | undefined;
 	/** Incremented whenever the advisor loses context so queued raw deltas are re-rendered against fresh dedupe state. */
 	#renderRevision = 0;
+	#requestSequence = 0;
 	/** Regex secret values observed in primary deltas and retained until advisor context resets. */
 	#advisorRegexSecretValues = new SecretValueSet();
 	#pending: PendingDelta[] = [];
@@ -369,6 +446,19 @@ export class AdvisorRuntime {
 	#latestMessages?: AgentMessage[];
 	/** Observer-only messages waiting for the next ordinary advisor update. */
 	#observedMessages: AgentMessage[] = [];
+	/** Observer IDs suppress the later primary-transcript echo without moving its cursor. */
+	#observedIrcIds = new Set<string>();
+	/** Successful Advisor inputs already containing a Main `write`/IRC body. */
+	#renderedIrcToolCallIds = new Set<string>();
+	/** User messages included in an IRC-only review, skipped once the primary cursor reaches them. */
+	#observedUserKeys = new Set<string>();
+	/** The mutable queue array passed into the collector, including late coalesced updates. */
+	#drainingDeltas: PendingDelta[] | undefined;
+	#activeFinalTraceId: string | undefined;
+	/** Final reviews explicitly discarded after their strict catch-up wait failed. */
+	#discardedFinalTraceIds = new Set<string>();
+	#terminalCoalescedTraceIds = new Set<string>();
+	#startedTraceIds = new Set<string>();
 	#waiters: CatchupWaiter[] = [];
 	/** Bumped by every external {@link reset}/{@link dispose}. A drain iteration
 	 *  captures it before its awaits; a mismatch on resume means a reset aborted
@@ -446,11 +536,79 @@ export class AdvisorRuntime {
 	 *   delta is still captured now, as the primary saw it, and held until the
 	 *   next dispatching boundary sends every held delta as one review.
 	 */
-	onTurnEnd(messages?: AgentMessage[], opts?: { willContinue?: boolean; dispatch?: boolean }): void {
+	onTurnEnd(
+		messages?: AgentMessage[],
+		opts?: {
+			willContinue?: boolean;
+			dispatch?: boolean;
+			source?: AdvisorUpdateSource;
+			traceId?: string;
+			traceIds?: readonly string[];
+			includesPrecompact?: boolean;
+		},
+	): void {
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
-		const all = messages ?? this.host.snapshotMessages();
+		const source = opts?.source ?? "turn";
+		const traceId = opts?.traceId;
+		const wip =
+			source === "final"
+				? false
+				: source === "irc" || source === "precompact"
+					? true
+					: (opts?.willContinue ?? false);
+		if (source === "irc") {
+			const observed = this.#observedMessages;
+			this.#observedMessages = [];
+			const all = messages ?? this.host.snapshotMessages();
+			const userEvidence = all.slice(Math.min(this.#lastCount, all.length)).filter(message => {
+				const key = observedUserKey(message);
+				if (!key || this.#observedUserKeys.has(key)) return false;
+				this.#observedUserKeys.add(key);
+				return true;
+			});
+			const rawMessages = [...userEvidence, ...observed];
+			if (rawMessages.length === 0) {
+				this.#trace("review.skipped", traceId, { source, reason: "no-observed-irc-or-new-user-input" });
+				return;
+			}
+			let text = "";
+			try {
+				text = this.#formatRawDelta(rawMessages, true, false) ?? "";
+			} catch (err) {
+				for (const message of userEvidence) {
+					const key = observedUserKey(message);
+					if (key) this.#observedUserKeys.delete(key);
+				}
+				this.#observedMessages = [...observed, ...this.#observedMessages];
+				this.#trace("review.failed", traceId, { source, outcome: "failed", reason: "delta-render" });
+				logger.warn("advisor IRC delta render failed", { err: String(err) });
+				return;
+			}
+			const delta: PendingDelta = {
+				text,
+				rawMessages,
+				renderRevision: this.#renderRevision,
+				turns: 1,
+				wip: true,
+				source,
+				traceId,
+				traceIds: opts?.traceIds ?? (traceId ? [traceId] : undefined),
+			};
+			if (opts?.dispatch === false) {
+				this.#held.push(delta);
+			} else {
+				this.#dispatch(delta, { source, traceId, wip: true });
+			}
+			return;
+		}
+
+		const supplied = messages ?? this.host.snapshotMessages();
+		const finalCandidate =
+			source === "final" && supplied.at(-1)?.role === "assistant"
+				? (supplied.at(-1) as AssistantMessage)
+				: undefined;
+		const all = finalCandidate ? supplied.slice(0, -1) : supplied;
 		this.#latestMessages = all;
-		const wip = opts?.willContinue ?? false;
 		const observedMessages = this.#observedMessages;
 		this.#observedMessages = [];
 		let rendered: Omit<PendingDelta, "turns" | "overflowRecovery"> | null = null;
@@ -481,6 +639,80 @@ export class AdvisorRuntime {
 			this.#failing = true;
 			this.#releaseFailureWaiters();
 			logger.warn("advisor delta render failed", { err: String(err) });
+			this.#trace("review.failed", traceId, { source, outcome: "failed", reason: "delta-render" });
+		}
+		if (finalCandidate) {
+			try {
+				const candidateText = this.#formatRawDelta([finalCandidate], false, false);
+				const rawMessages = [...(rendered?.rawMessages ?? []), finalCandidate];
+				const text = [rendered?.text, candidateText].filter((part): part is string => Boolean(part)).join("\n\n");
+				rendered = {
+					text,
+					rawMessages,
+					renderRevision: this.#renderRevision,
+					wip: false,
+					source: "final",
+					traceId,
+					finalCandidate,
+					includesPrecompact: opts?.includesPrecompact === true,
+					traceIds: opts?.traceIds ?? (traceId ? [traceId] : undefined),
+				};
+			} catch (err) {
+				logger.warn("advisor final-candidate render failed", { err: String(err) });
+				rendered = {
+					text: "",
+					rawMessages: [finalCandidate],
+					renderRevision: this.#renderRevision,
+					wip: false,
+					source: "final",
+					traceId,
+					finalCandidate,
+					includesPrecompact: opts?.includesPrecompact === true,
+					traceIds: opts?.traceIds ?? (traceId ? [traceId] : undefined),
+				};
+			}
+		} else if (rendered) {
+			rendered = {
+				...rendered,
+				source,
+				traceId,
+				traceIds: opts?.traceIds ?? (traceId ? [traceId] : undefined),
+				includesPrecompact: source === "precompact" || opts?.includesPrecompact === true,
+			};
+		}
+		if (source === "precompact") {
+			if (!rendered && this.#held.length === 0) {
+				this.#trace("review.skipped", traceId, { source, reason: "no-uncovered-evidence" });
+				return;
+			}
+			this.#dispatch(
+				rendered
+					? {
+							...rendered,
+							turns: 1,
+							wip: true,
+							includesPrecompact: true,
+							traceIds: opts?.traceIds ?? (traceId ? [traceId] : undefined),
+						}
+					: undefined,
+				{ source, traceId, wip: true },
+			);
+			return;
+		}
+		if (finalCandidate) {
+			this.#dispatch(
+				{
+					...rendered!,
+					turns: 1,
+					source: "final",
+					traceId,
+					traceIds: opts?.traceIds ?? (traceId ? [traceId] : undefined),
+					finalCandidate,
+					wip: false,
+				},
+				{ source: "final", traceId, wip: false },
+			);
+			return;
 		}
 		if (opts?.dispatch === false) {
 			if (!rendered) return;
@@ -488,29 +720,152 @@ export class AdvisorRuntime {
 			// dispatches it, after the primary's per-turn prune may have elided
 			// these tool results in place. Detach the held copies so the review
 			// sees what the primary saw at this boundary.
-			this.#held.push({ ...rendered, rawMessages: rendered.rawMessages.map(message => ({ ...message })), turns: 1 });
+			this.#held.push({
+				...rendered,
+				rawMessages: rendered.rawMessages.map(message => ({ ...message })),
+				turns: 1,
+			});
 			return;
 		}
-		this.#dispatch(rendered ? { ...rendered, turns: 1 } : undefined);
+		if (!rendered && this.#held.length === 0) {
+			this.#trace("review.skipped", traceId, { source, reason: "no-renderable-update" });
+			return;
+		}
+		this.#dispatch(rendered ? { ...rendered, turns: 1, source, traceId } : undefined);
+	}
+
+	/** Adopt an accepted final candidate at the already-covered transcript tail. */
+	acceptFinal(candidate: AssistantMessage, messages: readonly AgentMessage[] = this.host.snapshotMessages()): void {
+		if (this.disposed) return;
+		const candidateTail = messages.at(-1);
+		const candidateWasPresent =
+			candidateTail?.role === "assistant" &&
+			(candidateTail === candidate ||
+				(fingerprintMessage(candidateTail) !== undefined &&
+					fingerprintMessage(candidateTail) === fingerprintMessage(candidate)));
+		const base = candidateWasPresent ? messages.slice(0, -1) : messages;
+		if (base.length !== this.#lastCount) return;
+		for (let index = 0; index < this.#lastCount; index++) {
+			const delivered = this.#deliveredPrefix[index];
+			const current = base[index];
+			if (!delivered || !current) return;
+			if (delivered.message !== current && delivered.fingerprint !== fingerprintMessage(current)) return;
+			delivered.message = current;
+		}
+		const tail = candidateWasPresent ? candidateTail! : candidate;
+		this.#deliveredPrefix.push({ message: tail, fingerprint: fingerprintMessage(tail) });
+		this.#lastCount = base.length + 1;
+		this.#latestMessages = [...base, tail];
+	}
+
+	/** Discard one failed/aborted final decision while preserving other evidence as held work. */
+	discardFinal(traceId: string): void {
+		if (!traceId) return;
+		this.#discardedFinalTraceIds.add(traceId);
+		let found = false;
+		const active = this.#activeFinalTraceId === traceId;
+		if (active) {
+			// A retry may already have copied this active batch back into pending.
+			// Remove that retry copy; the active drain owns backlog accounting and
+			// will move all non-candidate evidence to held exactly once.
+			this.#pending = this.#pending.filter(
+				delta => delta.source !== "final" || delta.traceId !== traceId || delta.finalCandidate === undefined,
+			);
+			this.#iterationAbort?.abort("final advisor review discarded");
+			if (this.#promptInFlight) {
+				try {
+					this.agent.abort("final advisor review discarded");
+				} catch {}
+			}
+			this.#trace("review.abandoned", traceId, { source: "final", reason: "final-discarded" });
+			this.#startedTraceIds.delete(traceId);
+			this.#wakeWaitersForTraceId(traceId);
+			return;
+		}
+		const strip = (delta: PendingDelta): PendingDelta | undefined => {
+			if (delta.source !== "final" || delta.traceId !== traceId || !delta.finalCandidate) return delta;
+			found = true;
+			const rawMessages = delta.rawMessages.filter(message => message !== delta.finalCandidate);
+			if (rawMessages.length === 0) return undefined;
+			return {
+				text: this.#formatRawDelta(rawMessages, true, false) ?? "",
+				rawMessages,
+				renderRevision: this.#renderRevision,
+				turns: 1,
+				wip: true,
+				source: "turn",
+			};
+		};
+
+		const remaining: PendingDelta[] = [];
+		for (const delta of this.#pending) {
+			const retained = strip(delta);
+			if (retained === delta) {
+				remaining.push(delta);
+				continue;
+			}
+			this.#backlog = Math.max(0, this.#backlog - delta.turns);
+			if (retained) this.#held.unshift(retained);
+		}
+		const collecting =
+			this.#collecting &&
+			(this.#drainingDeltas?.some(
+				delta => delta.source === "final" && delta.traceId === traceId && delta.finalCandidate !== undefined,
+			) ??
+				false);
+		this.#pending = remaining;
+		const held: PendingDelta[] = [];
+		for (const delta of this.#held) {
+			const retained = strip(delta);
+			if (retained) held.push(retained);
+		}
+		this.#held = held;
+		found ||= collecting;
+		if (found) {
+			this.#trace("review.abandoned", traceId, { source: "final", reason: "final-discarded" });
+			this.#startedTraceIds.delete(traceId);
+			this.#wakeWaitersForTraceId(traceId);
+		}
+		if (!collecting) {
+			this.#discardedFinalTraceIds.delete(traceId);
+		}
 	}
 
 	/** Queue an observer-only message for the next ordinary review; it never moves the primary cursor. */
 	observeMessage(message: AgentMessage): void {
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
+		const id = observedIrcId(message);
+		if (!id || this.#observedIrcIds.has(id)) return;
+		this.#observedIrcIds.add(id);
 		this.#observedMessages.push(message);
 	}
 
-	/** Detach observer messages waiting for a boundary so a replacement runtime can inherit them. */
-	releaseObservedMessages(): AgentMessage[] {
-		const messages = this.#observedMessages;
+	/** Detach all observer and cross-batch dedup state for a replacement runtime. */
+	releaseObservations(): AdvisorRuntimeObservations {
+		const state: AdvisorRuntimeObservations = {
+			messages: [...this.#observedMessages],
+			ircIds: [...this.#observedIrcIds],
+			userKeys: [...this.#observedUserKeys],
+			renderedIrcToolCallIds: [...this.#renderedIrcToolCallIds],
+		};
 		this.#observedMessages = [];
-		return messages;
+		this.#observedIrcIds.clear();
+		this.#observedUserKeys.clear();
+		this.#renderedIrcToolCallIds.clear();
+		return state;
 	}
 
-	/** Restore observer messages detached from a predecessor during runtime rebuild. */
-	adoptObservedMessages(messages: readonly AgentMessage[]): void {
-		if (this.disposed || this.#quotaExhausted || this.#halted || messages.length === 0) return;
-		this.#observedMessages = [...messages, ...this.#observedMessages];
+	/** Restore observer and cross-batch dedup state detached from a predecessor. */
+	adoptObservations(state: AdvisorRuntimeObservations | undefined): void {
+		if (this.disposed || this.#quotaExhausted || this.#halted || !state) return;
+		for (const id of state.ircIds) this.#observedIrcIds.add(id);
+		for (const key of state.userKeys) this.#observedUserKeys.add(key);
+		for (const id of state.renderedIrcToolCallIds) this.#renderedIrcToolCallIds.add(id);
+		for (const message of state.messages) {
+			const id = observedIrcId(message);
+			if (id) this.#observedIrcIds.add(id);
+		}
+		this.#observedMessages = [...state.messages, ...this.#observedMessages];
 	}
 
 	/**
@@ -551,7 +906,17 @@ export class AdvisorRuntime {
 	}
 
 	/** Hold a superseded batch ahead of everything captured after it. */
-	#holdSuperseded(text: string, rawMessages: AgentMessage[], turns: number, wip: boolean): void {
+	#holdSuperseded(
+		text: string,
+		rawMessages: AgentMessage[],
+		turns: number,
+		wip: boolean,
+		source?: AdvisorUpdateSource,
+		traceId?: string,
+		finalCandidate?: AssistantMessage,
+		includesPrecompact = false,
+		traceIds?: readonly string[],
+	): void {
 		this.#superseded = false;
 		this.#backlog = Math.max(0, this.#backlog - turns);
 		this.#held.unshift({
@@ -560,8 +925,41 @@ export class AdvisorRuntime {
 			renderRevision: this.#renderRevision,
 			turns: 1,
 			wip,
+			source,
+			traceId,
+			finalCandidate,
+			includesPrecompact,
+			traceIds,
 		});
 		this.#notifyWaiters();
+	}
+
+	#holdDiscardedFinal(
+		traceId: string,
+		candidate: AssistantMessage,
+		rawMessages: AgentMessage[],
+		turns: number,
+		includesPrecompact = false,
+		traceIds?: readonly string[],
+	): void {
+		this.#restoreSeenContextInFlight();
+		const retained = rawMessages.filter(message => message !== candidate);
+		this.#backlog = Math.max(0, this.#backlog - turns);
+		if (retained.length > 0) {
+			this.#held.unshift({
+				text: this.#formatRawDelta(retained, true, false) ?? "",
+				rawMessages: retained.map(message => ({ ...message })),
+				renderRevision: this.#renderRevision,
+				turns: 1,
+				wip: true,
+				source: "turn",
+				includesPrecompact,
+				traceIds,
+			});
+		}
+		this.#activeFinalTraceId = undefined;
+		this.#discardedFinalTraceIds.delete(traceId);
+		this.#wakeWaitersForTraceId(traceId);
 	}
 
 	/**
@@ -585,23 +983,53 @@ export class AdvisorRuntime {
 	}
 
 	/** Queue held deltas plus `latest` as ONE review: one backlog unit, however many updates it carries. */
-	#dispatch(latest: PendingDelta | undefined): void {
+	#dispatch(
+		latest: PendingDelta | undefined,
+		force?: { source: AdvisorUpdateSource; traceId?: string; wip: boolean },
+	): void {
 		const parts = latest ? [...this.#held, latest] : this.#held;
 		this.#held = [];
 		if (parts.length === 0) return;
-		const last = parts[parts.length - 1]!;
-		this.#pending.push(
+		const last = parts.at(-1);
+		const finalPart = parts.findLast(part => part.finalCandidate !== undefined);
+		const includesPrecompact = parts.some(part => part.includesPrecompact) || force?.source === "precompact";
+		const source =
+			finalPart?.source ??
+			(includesPrecompact ? "precompact" : undefined) ??
+			latest?.source ??
+			force?.source ??
+			last?.source;
+		const traceId = finalPart?.traceId ?? latest?.traceId ?? force?.traceId ?? last?.traceId;
+		const wip = finalPart ? false : (latest?.wip ?? force?.wip ?? last?.wip ?? false);
+		const traceIds = Array.from(
+			new Set(parts.flatMap(part => part.traceIds ?? (part.traceId ? [part.traceId] : []))),
+		);
+		if (force?.traceId && !traceIds.includes(force.traceId)) traceIds.push(force.traceId);
+		const queued: PendingDelta =
 			parts.length === 1
-				? last
+				? {
+						...parts[0]!,
+						source,
+						traceId,
+						wip,
+						finalCandidate: finalPart?.finalCandidate,
+						includesPrecompact,
+						traceIds,
+					}
 				: {
 						text: parts.map(part => part.text).join("\n\n"),
 						rawMessages: parts.flatMap(part => part.rawMessages),
 						// Revisions only grow; the oldest part decides whether the drain re-renders.
 						renderRevision: Math.min(...parts.map(part => part.renderRevision)),
 						turns: 1,
-						wip: last.wip,
-					},
-		);
+						wip,
+						source,
+						traceId,
+						finalCandidate: finalPart?.finalCandidate,
+						includesPrecompact,
+						traceIds,
+					};
+		this.#pending.push(queued);
 		this.#backlog++;
 		this.#notifyWaiters();
 		void this.#drain();
@@ -626,11 +1054,19 @@ export class AdvisorRuntime {
 		maxMs: number | undefined,
 		threshold: number,
 		signal?: AbortSignal,
-		options?: { waitThroughRecovery?: boolean },
+		options?: { waitThroughRecovery?: boolean; traceId?: string },
 	): Promise<boolean> {
 		const waitThroughRecovery = options?.waitThroughRecovery === true;
-		if (!this.#parksCatchup(threshold, signal, waitThroughRecovery))
-			return Promise.resolve(this.#backlog < threshold);
+		if (!this.#parksCatchup(threshold, signal, waitThroughRecovery)) {
+			const terminal =
+				this.disposed ||
+				this.#quotaExhausted ||
+				this.#halted ||
+				this.#sessionTransitionPaused ||
+				signal?.aborted === true;
+			const failed = this.#failing && (!waitThroughRecovery || this.#backlog < threshold);
+			return Promise.resolve(!terminal && !failed && this.#backlog < threshold);
+		}
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		const finish = (caughtUp: boolean): void => {
 			const idx = this.#waiters.indexOf(waiter);
@@ -643,7 +1079,7 @@ export class AdvisorRuntime {
 			resolve(caughtUp);
 		};
 		const abort = (): void => finish(false);
-		const waiter: CatchupWaiter = { threshold, waitThroughRecovery, finish };
+		const waiter: CatchupWaiter = { threshold, waitThroughRecovery, traceId: options?.traceId, finish };
 		if (maxMs !== undefined) waiter.timer = setTimeout(abort, maxMs);
 		this.#waiters.push(waiter);
 		signal?.addEventListener("abort", abort, { once: true });
@@ -683,6 +1119,13 @@ export class AdvisorRuntime {
 		this.#pending = [];
 		this.#held = [];
 		this.#observedMessages = [];
+		this.#observedIrcIds.clear();
+		this.#renderedIrcToolCallIds.clear();
+		this.#observedUserKeys.clear();
+		this.#discardedFinalTraceIds.clear();
+		this.#terminalCoalescedTraceIds.clear();
+		this.#startedTraceIds.clear();
+		this.#drainingDeltas = undefined;
 		this.#backlog = 0;
 		this.#consecutiveFailures = 0;
 		this.#failureNotified = false;
@@ -726,6 +1169,11 @@ export class AdvisorRuntime {
 		this.#pending = [];
 		this.#held = [];
 		this.#observedMessages = [];
+		this.#observedIrcIds.clear();
+		this.#renderedIrcToolCallIds.clear();
+		this.#observedUserKeys.clear();
+		this.#discardedFinalTraceIds.clear();
+		this.#drainingDeltas = undefined;
 		this.#consecutiveFailures = 0;
 		this.#clearAdvisorContextAtCurrentCursor();
 		if (clearBacklog) {
@@ -1024,6 +1472,7 @@ export class AdvisorRuntime {
 			includeThinking,
 			obfuscator: secrets,
 			advisorRegexSecretValues: this.#advisorRegexSecretValues,
+			previouslyRenderedIrcToolCallIds: this.#renderedIrcToolCallIds,
 		});
 	}
 
@@ -1067,10 +1516,13 @@ export class AdvisorRuntime {
 	): string | null {
 		const delta = preparedMessages;
 		if (delta.length === 0) return null;
+		const ircBodyOmissions = findAdvisorIrcBodyOmissions(delta, this.#renderedIrcToolCallIds);
 		const obfuscator = this.host.obfuscator;
 		let md = formatSessionHistoryMarkdown(delta, {
 			...ADVISOR_RENDER_OPTIONS,
 			includeThinking,
+			previouslyRenderedIrcToolCallIds: this.#renderedIrcToolCallIds,
+			precomputedIrcBodyOmissions: ircBodyOmissions,
 		});
 		if (!md.trim()) return null;
 		if (obfuscator?.hasSecrets()) {
@@ -1078,6 +1530,8 @@ export class AdvisorRuntime {
 			md = formatSessionHistoryMarkdown(this.#obfuscatePrimaryContextMessages(obfuscator, delta), {
 				...ADVISOR_RENDER_OPTIONS,
 				includeThinking,
+				previouslyRenderedIrcToolCallIds: this.#renderedIrcToolCallIds,
+				precomputedIrcBodyOmissions: ircBodyOmissions,
 				transformExpandedToolIO: secretToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
 			});
 			md = obfuscator.obfuscate(md, this.#advisorRegexSecretValues);
@@ -1136,8 +1590,34 @@ export class AdvisorRuntime {
 			this.#epoch++;
 			logger.debug("advisor context reset", { reason: "delivered-prefix-changed", lastCount: this.#lastCount });
 			this.#resetAdvisorContext(true, true);
+			for (const message of observedMessages) {
+				const id = observedIrcId(message);
+				if (id) this.#observedIrcIds.add(id);
+			}
 		}
-		const rawMessages = [...all.slice(this.#lastCount), ...observedMessages];
+		const primaryDelta = all.slice(this.#lastCount);
+		const renderedPrimary = primaryDelta.filter(message => {
+			const id = observedIrcId(message);
+			if (id && this.#observedIrcIds.has(id)) {
+				this.#observedIrcIds.delete(id);
+				return false;
+			}
+			const userKey = observedUserKey(message);
+			if (userKey && this.#observedUserKeys.has(userKey)) {
+				this.#observedUserKeys.delete(userKey);
+				return false;
+			}
+			return true;
+		});
+		const appendedObserverIds = new Set<string>();
+		const uniqueObserved = observedMessages.filter(message => {
+			const id = observedIrcId(message);
+			if (!id) return true;
+			if (appendedObserverIds.has(id)) return false;
+			appendedObserverIds.add(id);
+			return true;
+		});
+		const rawMessages = [...renderedPrimary, ...uniqueObserved];
 		for (let i = this.#lastCount; i < all.length; i++) {
 			const message = all[i];
 			if (message === undefined) continue;
@@ -1172,6 +1652,77 @@ export class AdvisorRuntime {
 		return msg;
 	}
 
+	#trace(event: string, traceId: string | undefined, details: { readonly [key: string]: AgentTraceValue }): void {
+		if (!traceId || !this.host.trace) return;
+		try {
+			this.host.trace(event, traceId, details);
+		} catch (err) {
+			logger.debug("advisor trace event failed", { event, err: String(err) });
+		}
+	}
+
+	#traceModel(): { provider: string; id: string } {
+		const stateModel = this.agent.state.model;
+		if (stateModel) return { provider: stateModel.provider, id: stateModel.id };
+		const identity = this.host.getModelIdentity?.() ?? "unknown";
+		const slash = identity.indexOf("/");
+		return slash > 0
+			? { provider: identity.slice(0, slash), id: identity.slice(slash + 1) }
+			: { provider: "unknown", id: identity };
+	}
+
+	#traceVisibleOutput(messages: readonly AgentMessage[]): string | undefined {
+		const parts: string[] = [];
+		for (const message of messages) {
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) {
+				if (block.type === "text" && block.text) parts.push(block.text);
+				else if (block.type === "toolCall") parts.push(`[tool call: ${block.name} id=${block.id}]`);
+			}
+		}
+		if (parts.length === 0) return undefined;
+		const text = parts.join("\n");
+		const obfuscator = this.host.obfuscator;
+		return obfuscator?.hasSecrets() ? obfuscator.obfuscate(text, this.#advisorRegexSecretValues) : text;
+	}
+
+	#traceUsage(messages: readonly AgentMessage[]): { [key: string]: AgentTraceValue } {
+		const total = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
+		for (const message of messages) {
+			if (message.role !== "assistant") continue;
+			total.input += message.usage.input;
+			total.output += message.usage.output;
+			total.cacheRead += message.usage.cacheRead;
+			total.cacheWrite += message.usage.cacheWrite;
+			total.totalTokens += message.usage.totalTokens;
+			total.cost += message.usage.cost.total;
+		}
+		const usage: { [key: string]: AgentTraceValue } = {
+			input: total.input,
+			output: total.output,
+			cacheRead: total.cacheRead,
+			cacheWrite: total.cacheWrite,
+			totalTokens: total.totalTokens,
+		};
+		if (total.cost > 0) usage.cost = total.cost;
+		return usage;
+	}
+
+	#traceCoalesced(traceIds: readonly string[], targetTraceId: string | undefined, source: AdvisorUpdateSource): void {
+		if (!targetTraceId) return;
+		for (const id of traceIds) {
+			if (id === targetTraceId || this.#terminalCoalescedTraceIds.has(id)) continue;
+			this.#terminalCoalescedTraceIds.add(id);
+			this.#trace("review.coalesced", id, {
+				targetTraceId,
+				outcome: "coalesced",
+				source,
+				independentRequest: false,
+				independentUsage: false,
+			});
+		}
+	}
+
 	#notifyWaiters(): void {
 		for (let i = this.#waiters.length - 1; i >= 0; i--) {
 			const w = this.#waiters[i];
@@ -1184,6 +1735,12 @@ export class AdvisorRuntime {
 	#wakeAllWaiters(): void {
 		for (const w of Array.from(this.#waiters)) {
 			w.finish(false);
+		}
+	}
+
+	#wakeWaitersForTraceId(traceId: string): void {
+		for (const waiter of Array.from(this.#waiters)) {
+			if (waiter.traceId === traceId) waiter.finish(false);
 		}
 	}
 
@@ -1232,6 +1789,54 @@ export class AdvisorRuntime {
 		}
 	}
 
+	#renderReviewContext(rawMessages: readonly AgentMessage[]): string {
+		let context: string | undefined;
+		try {
+			context = this.host.reviewContext?.(rawMessages);
+		} catch (err) {
+			logger.warn("advisor review context projection failed", { err: String(err) });
+			return "";
+		}
+		if (!context?.trim()) return "";
+		let rendered = context;
+		const obfuscator = this.host.obfuscator;
+		if (obfuscator?.hasSecrets()) {
+			try {
+				this.#collectAdvisorSecrets(obfuscator, [], rendered);
+				rendered = obfuscator.obfuscate(rendered, this.#advisorRegexSecretValues);
+			} catch (err) {
+				logger.warn("advisor review context redaction failed", { err: String(err) });
+				return "";
+			}
+		}
+		return rendered;
+	}
+
+	#preparedMessagesWithReviewContext(
+		rawMessages: AgentMessage[],
+		contextText: string,
+		finalCandidate?: AssistantMessage,
+		includesPrecompact = false,
+	): AgentMessage[] {
+		const prepared = this.#prepareBatch(rawMessages);
+		if (includesPrecompact) prepared.unshift(reviewContextMessage("Pre-compaction:"));
+		if (finalCandidate) {
+			const candidateIndex = prepared.findIndex(message => {
+				if (message === finalCandidate) return true;
+				const candidateFingerprint = fingerprintMessage(finalCandidate);
+				return candidateFingerprint !== undefined && candidateFingerprint === fingerprintMessage(message);
+			});
+			const framing = [
+				...(contextText ? [reviewContextMessage(contextText)] : []),
+				reviewContextMessage("Unpublished final candidate:"),
+			];
+			prepared.splice(candidateIndex < 0 ? prepared.length : candidateIndex, 0, ...framing);
+		} else if (contextText) {
+			prepared.push(reviewContextMessage(contextText));
+		}
+		return prepared;
+	}
+
 	/**
 	 * Collect the popped deltas into one batch, running `maintainContext` for
 	 * correct token budgeting. Loops until the pending queue is stable (no new
@@ -1264,23 +1869,38 @@ export class AdvisorRuntime {
 		preparedMessages: AgentMessage[];
 		finalTurns: number;
 		wip: boolean;
+		source?: AdvisorUpdateSource;
+		traceId?: string;
+		finalCandidate?: AssistantMessage;
+		includesPrecompact: boolean;
+		traceIds: readonly string[];
 		resetContext: boolean;
 	} | null> {
 		let batchText = initial.map(b => b.text).join("\n\n");
 		let rawMessages = initial.flatMap(b => b.rawMessages);
 		let turns = initial.reduce((sum, b) => sum + b.turns, 0);
-		// Track WIP state of the most recent delta — forwarded to the re-render
-		// so a willContinue:true turn keeps its [in progress] heading. Also
-		// returned to #drain so the retry-requeue path preserves it on failed turns.
-		let wip = initial.at(-1)?.wip ?? false;
+		let finalPart = initial.findLast(delta => delta.finalCandidate !== undefined);
+		let includesPrecompact = initial.some(
+			delta => delta.includesPrecompact === true || delta.source === "precompact",
+		);
+		let source = finalPart?.source ?? (includesPrecompact ? "precompact" : initial.at(-1)?.source);
+		let traceId = finalPart?.traceId ?? initial.at(-1)?.traceId;
+		let finalCandidate = finalPart?.finalCandidate;
+		let wip = finalPart ? false : includesPrecompact ? true : (initial.at(-1)?.wip ?? false);
+		const traceIds = new Set<string>(
+			initial.flatMap(delta => delta.traceIds ?? (delta.traceId ? [delta.traceId] : [])),
+		);
+		let reviewContextText = "";
 
 		for (let round = 0; round < MAX_COALESCE_ROUNDS; round++) {
 			if (this.#sessionTransitionPaused) break;
+			reviewContextText = this.#renderReviewContext(rawMessages);
+			let maintainedBatchText = [batchText, reviewContextText].filter(Boolean).join("\n\n");
 			if (this.host.maintainContext) {
 				let shouldResetContext = false;
 				try {
 					shouldResetContext = await this.host.maintainContext(
-						{ role: "user", content: batchText, timestamp: Date.now() },
+						{ role: "user", content: maintainedBatchText, timestamp: Date.now() },
 						signal,
 					);
 				} catch (err) {
@@ -1298,6 +1918,11 @@ export class AdvisorRuntime {
 						this.#refreshPendingSecretPrefixes(obfuscator);
 					}
 					batchText = obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(batchText, this.#advisorRegexSecretValues);
+					reviewContextText = obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(
+						reviewContextText,
+						this.#advisorRegexSecretValues,
+					);
+					maintainedBatchText = [batchText, reviewContextText].filter(Boolean).join("\n\n");
 				}
 
 				if (shouldResetContext) {
@@ -1312,8 +1937,27 @@ export class AdvisorRuntime {
 						initial.push(...lateItems);
 						turns += lateItems.reduce((sum, b) => sum + b.turns, 0);
 						if (lateItems.length > 0) {
-							wip = lateItems.at(-1)!.wip;
+							const lateFinal = lateItems.findLast(delta => delta.finalCandidate !== undefined);
+							for (const delta of lateItems) {
+								if (delta.includesPrecompact || delta.source === "precompact") includesPrecompact = true;
+								for (const id of delta.traceIds ?? (delta.traceId ? [delta.traceId] : [])) traceIds.add(id);
+							}
+							if (lateFinal) {
+								finalPart = lateFinal;
+								source = lateFinal.source;
+								traceId = lateFinal.traceId;
+								finalCandidate = lateFinal.finalCandidate;
+								wip = false;
+							} else if (!finalCandidate) {
+								const latest = lateItems.at(-1)!;
+								source = includesPrecompact ? "precompact" : latest.source;
+								traceId = latest.traceId;
+								wip = includesPrecompact ? true : latest.wip;
+							}
+							batchText = [batchText, ...lateItems.map(delta => delta.text)].join("\n\n");
 							rawMessages = rawMessages.concat(lateItems.flatMap(b => b.rawMessages));
+							reviewContextText = this.#renderReviewContext(rawMessages);
+							maintainedBatchText = [batchText, reviewContextText].filter(Boolean).join("\n\n");
 						}
 					}
 					// Reset only the advisor Agent/log. The primary cursor, backlog,
@@ -1329,19 +1973,31 @@ export class AdvisorRuntime {
 					// A maintenance re-prime is not a recovery: the batch keeps its strikes, or a batch that
 					// keeps failing and keeps triggering maintenance is retried without end instead of dropped.
 					this.#clearAdvisorContextAtCurrentCursor();
+					reviewContextText = this.#renderReviewContext(rawMessages);
+					maintainedBatchText = [batchText, reviewContextText].filter(Boolean).join("\n\n");
 					if (
 						this.host.prepareImageDescriptions &&
 						!(await this.#prepareImageDescriptions(rawMessages, epoch, signal))
 					) {
 						return null;
 					}
-					const preparedMessages = this.#prepareBatch(rawMessages);
+					const preparedMessages = this.#preparedMessagesWithReviewContext(
+						rawMessages,
+						reviewContextText,
+						finalCandidate,
+						includesPrecompact,
+					);
 					return {
-						batchText,
+						batchText: maintainedBatchText,
 						rawMessages,
 						preparedMessages,
 						finalTurns: turns,
 						wip,
+						source,
+						traceId,
+						finalCandidate,
+						includesPrecompact,
+						traceIds: [...traceIds],
 						resetContext: true,
 					};
 				}
@@ -1365,9 +2021,27 @@ export class AdvisorRuntime {
 			batchText = [batchText, ...late.map(b => b.text)].join("\n\n");
 			rawMessages = rawMessages.concat(late.flatMap(b => b.rawMessages));
 			turns += late.reduce((sum, b) => sum + b.turns, 0);
-			wip = late.at(-1)!.wip;
+			const lateFinal = late.findLast(delta => delta.finalCandidate !== undefined);
+			for (const delta of late) {
+				if (delta.includesPrecompact || delta.source === "precompact") includesPrecompact = true;
+				for (const id of delta.traceIds ?? (delta.traceId ? [delta.traceId] : [])) traceIds.add(id);
+			}
+			if (lateFinal) {
+				finalPart = lateFinal;
+				source = lateFinal.source;
+				traceId = lateFinal.traceId;
+				finalCandidate = lateFinal.finalCandidate;
+				wip = false;
+			} else if (!finalCandidate) {
+				const latest = late.at(-1)!;
+				source = includesPrecompact ? "precompact" : latest.source;
+				traceId = latest.traceId;
+				wip = includesPrecompact ? true : latest.wip;
+			}
 		}
 
+		reviewContextText = this.#renderReviewContext(rawMessages);
+		const completeBatchText = [batchText, reviewContextText].filter(Boolean).join("\n\n");
 		// Prepare the deduped view AFTER coalescing (rawMessages is complete by
 		// now): filters advisor custom messages and collapses re-injected
 		// primary-context to "(unchanged…)". BOTH the single-block text and the
@@ -1375,13 +2049,23 @@ export class AdvisorRuntime {
 		if (this.host.prepareImageDescriptions && !(await this.#prepareImageDescriptions(rawMessages, epoch, signal))) {
 			return null;
 		}
-		const preparedMessages = this.#prepareBatch(rawMessages);
+		const preparedMessages = this.#preparedMessagesWithReviewContext(
+			rawMessages,
+			reviewContextText,
+			finalCandidate,
+			includesPrecompact,
+		);
 		return {
-			batchText,
+			batchText: completeBatchText,
 			rawMessages,
 			preparedMessages,
 			finalTurns: turns,
 			wip,
+			source,
+			traceId,
+			finalCandidate,
+			includesPrecompact,
+			traceIds: [...traceIds],
 			resetContext: false,
 		};
 	}
@@ -1437,7 +2121,17 @@ export class AdvisorRuntime {
 			logger.warn("advisor failure notification failed", { err: String(notifyErr) });
 		}
 	}
-	#notifyTurnAbandoned(): void {
+	#notifyTurnAbandoned(
+		traceId?: string,
+		source?: AdvisorUpdateSource,
+		reason = "advisor-review-dropped",
+		event: "review.failed" | "review.abandoned" = "review.failed",
+	): void {
+		this.#failing = true;
+		this.#releaseFailureWaiters();
+		this.#trace(event, traceId, { source: source ?? "turn", outcome: "dropped", reason });
+		if (traceId) this.#startedTraceIds.delete(traceId);
+		this.#wakeAllWaiters();
 		try {
 			this.host.onTurnAbandoned?.();
 		} catch (err) {
@@ -1474,6 +2168,7 @@ export class AdvisorRuntime {
 				const recoveringOverflow = popped.some(delta => delta.overflowRecovery === true);
 				this.#superseded = false;
 				this.#collecting = true;
+				this.#drainingDeltas = popped;
 				const result = await this.#collectAndMaintainBatch(
 					epoch,
 					popped,
@@ -1483,17 +2178,71 @@ export class AdvisorRuntime {
 				this.#collecting = false;
 
 				// Epoch was invalidated during batch collection; restart the loop.
-				if (result === null) continue;
+				if (result === null) {
+					const finalDelta = popped.findLast(delta => delta.finalCandidate !== undefined);
+					const traceId = finalDelta?.traceId ?? popped.at(-1)?.traceId;
+					const source =
+						finalDelta?.source ??
+						(popped.some(delta => delta.includesPrecompact || delta.source === "precompact")
+							? "precompact"
+							: (popped.at(-1)?.source ?? "turn"));
+					const traceIds = Array.from(
+						new Set(popped.flatMap(delta => delta.traceIds ?? (delta.traceId ? [delta.traceId] : []))),
+					);
+					this.#traceCoalesced(traceIds, traceId, source);
+					this.#trace("review.abandoned", traceId, {
+						source,
+						outcome: "cancelled",
+						reason: "context-invalidated",
+					});
+					if (traceId) this.#startedTraceIds.delete(traceId);
+					this.#drainingDeltas = undefined;
+					continue;
+				}
+				const {
+					batchText,
+					rawMessages,
+					preparedMessages,
+					finalTurns,
+					wip,
+					includesPrecompact,
+					traceIds,
+					resetContext,
+				} = result;
+				const source = result.source ?? popped.at(-1)?.source ?? "turn";
+				const traceId = result.traceId;
+				const finalCandidate = result.finalCandidate;
+				this.#traceCoalesced(traceIds, traceId, source);
+				this.#activeFinalTraceId = finalCandidate && traceId ? traceId : undefined;
+				if (finalCandidate && traceId && this.#discardedFinalTraceIds.has(traceId)) {
+					this.#holdDiscardedFinal(traceId, finalCandidate, rawMessages, finalTurns, includesPrecompact, traceIds);
+					this.#drainingDeltas = undefined;
+					continue;
+				}
 				if (this.#sessionTransitionPaused) {
 					this.#restoreSeenContextInFlight();
 					this.#pending.unshift(...popped);
+					this.#activeFinalTraceId = undefined;
+					this.#drainingDeltas = undefined;
 					continue;
 				}
-
-				const { batchText, rawMessages, preparedMessages, finalTurns, wip, resetContext } = result;
 				if (this.#superseded) {
 					this.#restoreSeenContextInFlight();
-					this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
+					this.#trace("review.abandoned", traceId, { source, outcome: "cancelled", reason: "superseded" });
+					if (traceId) this.#startedTraceIds.delete(traceId);
+					this.#holdSuperseded(
+						batchText,
+						rawMessages,
+						finalTurns,
+						wip,
+						source,
+						traceId,
+						finalCandidate,
+						includesPrecompact,
+						traceIds,
+					);
+					this.#activeFinalTraceId = undefined;
+					this.#drainingDeltas = undefined;
 					continue;
 				}
 				// The single-block text is only needed when the multi-message split
@@ -1513,7 +2262,14 @@ export class AdvisorRuntime {
 				// forces the render to learn whether anything is deliverable.
 				if (this.disposed || (!batchText && renderBatch() === null)) {
 					this.#backlog = Math.max(0, this.#backlog - finalTurns);
+					this.#trace("review.skipped", traceId, {
+						source,
+						reason: "empty-render",
+						inputMessages: preparedMessages.length,
+						backlog: this.#backlog,
+					});
 					this.#notifyWaiters();
+					this.#drainingDeltas = undefined;
 					continue;
 				}
 				const batch = (): string => renderBatch() ?? batchText;
@@ -1528,10 +2284,17 @@ export class AdvisorRuntime {
 				const contextWasFresh = resetContext || recoveringOverflow || messageSnapshot === 0;
 				// Maintenance inside the prompt can rewrite the history before the
 				// review; the agent then reports where the review now begins.
+				this.#activeFinalTraceId = finalCandidate && traceId ? traceId : undefined;
 				let prompted = false;
+				let requestId: string | undefined;
 				const reviewStart = (): number => (prompted ? this.agent.reviewStart?.() : undefined) ?? messageSnapshot;
+				const holdDiscardedFinal = (): boolean => {
+					if (!finalCandidate || !traceId || !this.#discardedFinalTraceIds.has(traceId)) return false;
+					this.#holdDiscardedFinal(traceId, finalCandidate, rawMessages, finalTurns, includesPrecompact, traceIds);
+					this.#drainingDeltas = undefined;
+					return true;
+				};
 				try {
-					this.host.beginAdvisorUpdate?.(wip);
 					// Candidate 4 (multi-message split): deliver the Session update as
 					// multiple user messages so the provider prompt cache can
 					// incrementally hit each appended message (cache_read grows with
@@ -1541,7 +2304,51 @@ export class AdvisorRuntime {
 					// byte-equivalent to the old single-block render (equivalence
 					// tested), so the advisor sees identical context.
 					const splitMessages = this.#formatRawDeltaMessageChunks(preparedMessages, wip, batchIncludeThinking);
-					const promptInput: string | AgentMessage[] = splitMessages ?? batch();
+					const renderedInput: string | AgentMessage[] = splitMessages ?? batch();
+					if (traceId && !this.#startedTraceIds.has(traceId)) {
+						this.#startedTraceIds.add(traceId);
+						this.#trace("review.started", traceId, {
+							source,
+							inProgress: wip,
+							inputMessages: preparedMessages.length,
+						});
+					}
+					let promptInput = renderedInput;
+					if (this.host.fitReview) {
+						let fitted: string | AgentMessage[] | undefined;
+						try {
+							fitted = this.host.fitReview(renderedInput, traceId);
+						} catch (fitErr) {
+							logger.warn("advisor review input fitting failed", { err: String(fitErr) });
+						}
+						if (fitted === undefined) {
+							const error = new Error("Advisor review input cannot fit the active model context");
+							this.#notifyFailureOnce(error);
+							this.#notifyTurnAbandoned(traceId, source, "review-input-does-not-fit");
+							this.#clearSeenContext();
+							this.#backlog = Math.max(0, this.#backlog - finalTurns);
+							this.#notifyWaiters();
+							this.#activeFinalTraceId = undefined;
+							this.#drainingDeltas = undefined;
+							continue;
+						}
+						promptInput = fitted;
+					}
+					this.host.beginAdvisorUpdate?.(wip, traceId);
+					if (traceId) {
+						requestId = `${traceId}:${++this.#requestSequence}`;
+						const systemPrompt = this.agent.state.systemPrompt?.join("\n\n") ?? "";
+						const obfuscator = this.host.obfuscator;
+						const safeSystemPrompt = obfuscator?.hasSecrets()
+							? obfuscator.obfuscate(systemPrompt, this.#advisorRegexSecretValues)
+							: systemPrompt;
+						this.#trace("model.request", traceId, {
+							requestId,
+							model: this.#traceModel(),
+							systemPrompt: safeSystemPrompt,
+							userPrompt: advisorPromptInputText(promptInput),
+						});
+					}
 					const prompt = this.agent.prompt(promptInput);
 					prompted = true;
 					this.#promptInFlight = prompt;
@@ -1554,6 +2361,8 @@ export class AdvisorRuntime {
 					// resolves prompt() cleanly with stopReason: "error". Treat that
 					// as a failed turn so endpoint rejections trip the retry path.
 					if (this.#superseded) throw new Error("advisor review superseded");
+					if (traceId && this.#discardedFinalTraceIds.has(traceId))
+						throw new Error("final advisor review discarded");
 					const promptError = this.agent.state.error;
 					if (promptError) throw new Error(promptError);
 					// A content-less stop is a deliberate silent review — the documented
@@ -1563,7 +2372,20 @@ export class AdvisorRuntime {
 					// about (#5216 did, spamming "Advisor unavailable" at quiet models).
 					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(reviewStart()));
 					if (turnError) throw turnError;
+					if (requestId) {
+						const responseMessages = this.agent.state.messages.slice(reviewStart());
+						const visibleOutput = this.#traceVisibleOutput(responseMessages);
+						this.#trace("model.response", traceId, {
+							requestId,
+							status: "succeeded",
+							...(visibleOutput ? { visibleOutput } : {}),
+							usage: this.#traceUsage(responseMessages),
+						});
+					}
 					success = true;
+					for (const id of collectRenderedAdvisorIrcToolCallIds(rawMessages)) {
+						this.#renderedIrcToolCallIds.add(id);
+					}
 					this.#seenContextInFlight = undefined;
 					this.#hasReviewed = true;
 					this.#failing = false;
@@ -1579,7 +2401,50 @@ export class AdvisorRuntime {
 							logger.debug("advisor onTurnSuccess hook failed", { err: String(hookErr) });
 						}
 					}
+					if (finalCandidate && traceId && this.#discardedFinalTraceIds.has(traceId)) {
+						this.#holdDiscardedFinal(
+							traceId,
+							finalCandidate,
+							rawMessages,
+							finalTurns,
+							includesPrecompact,
+							traceIds,
+						);
+						this.#drainingDeltas = undefined;
+						continue;
+					}
+					this.#trace("review.succeeded", traceId, {
+						source,
+						outcome: "completed",
+						silent: this.#traceVisibleOutput(this.agent.state.messages.slice(reviewStart())) === undefined,
+					});
+					if (traceId) this.#startedTraceIds.delete(traceId);
 				} catch (err) {
+					const finalDiscarded = Boolean(traceId && this.#discardedFinalTraceIds.has(traceId) && finalCandidate);
+					if (requestId) {
+						const failedMessages = this.agent.state.messages.slice(reviewStart());
+						const visibleOutput = this.#traceVisibleOutput(failedMessages);
+						this.#trace("model.response", traceId, {
+							requestId,
+							status:
+								finalDiscarded || this.#superseded || this.#sessionTransitionPaused ? "abandoned" : "failed",
+							...(visibleOutput ? { visibleOutput } : {}),
+							usage: this.#traceUsage(failedMessages),
+						});
+					}
+					if (finalDiscarded && traceId && finalCandidate) {
+						this.#rollbackFailedTurn(reviewStart());
+						this.#holdDiscardedFinal(
+							traceId,
+							finalCandidate,
+							rawMessages,
+							finalTurns,
+							includesPrecompact,
+							traceIds,
+						);
+						this.#drainingDeltas = undefined;
+						continue;
+					}
 					if (this.#sessionTransitionPaused) {
 						this.#rollbackFailedTurn(reviewStart());
 						this.#pending.unshift(...popped);
@@ -1587,7 +2452,21 @@ export class AdvisorRuntime {
 					}
 					if (this.#superseded) {
 						this.#rollbackFailedTurn(reviewStart());
-						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
+						this.#trace("review.abandoned", traceId, { source, outcome: "cancelled", reason: "superseded" });
+						if (traceId) this.#startedTraceIds.delete(traceId);
+						this.#holdSuperseded(
+							batchText,
+							rawMessages,
+							finalTurns,
+							wip,
+							source,
+							traceId,
+							finalCandidate,
+							includesPrecompact,
+							traceIds,
+						);
+						this.#activeFinalTraceId = undefined;
+						this.#drainingDeltas = undefined;
 						continue;
 					}
 					// reset()/dispose() aborts the in-flight prompt; treat it as a
@@ -1644,6 +2523,11 @@ export class AdvisorRuntime {
 									renderRevision: this.#renderRevision,
 									turns: finalTurns,
 									wip,
+									source,
+									traceId,
+									finalCandidate,
+									includesPrecompact,
+									traceIds,
 									overflowRecovery: recoveringOverflow || undefined,
 								});
 								logger.debug("advisor refusal recovered by stripping primary reasoning");
@@ -1673,6 +2557,7 @@ export class AdvisorRuntime {
 							logger.debug("advisor onTurnError hook failed after refusal", { err: String(hookErr) });
 						}
 						if (this.#epoch !== epoch) continue;
+						if (holdDiscardedFinal()) continue;
 						if (this.#sessionTransitionPaused) {
 							this.#pending.unshift(...popped);
 							continue;
@@ -1686,6 +2571,11 @@ export class AdvisorRuntime {
 								renderRevision: this.#renderRevision,
 								turns: finalTurns,
 								wip,
+								source,
+								traceId,
+								finalCandidate,
+								includesPrecompact,
+								traceIds,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
 							logger.debug("advisor refusal recovered by model fallback");
@@ -1695,7 +2585,7 @@ export class AdvisorRuntime {
 						// refusal cascade and must be allowed to try the chain again.
 						this.#refusalModelsTried.clear();
 						this.#notifyFailureOnce(err);
-						this.#notifyTurnAbandoned();
+						this.#notifyTurnAbandoned(traceId, source, "refusal-fallback-exhausted");
 						this.#clearSeenContext();
 						this.#backlog = Math.max(0, this.#backlog - finalTurns);
 						this.#notifyWaiters();
@@ -1711,6 +2601,7 @@ export class AdvisorRuntime {
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
+					if (holdDiscardedFinal()) continue;
 					if (this.#sessionTransitionPaused) {
 						this.#pending.unshift(...popped);
 						continue;
@@ -1726,15 +2617,50 @@ export class AdvisorRuntime {
 						if (this.#consecutiveQuarantines >= MAX_QUARANTINE_RETRIES) {
 							this.#notifyFailureOnce(err);
 							this.#consecutiveQuarantines = 0;
-							this.#notifyTurnAbandoned();
+							this.#notifyTurnAbandoned(traceId, source, "output-quarantined");
 							this.#resetAdvisorContext(true, true, "quarantine-retry-exhausted");
 							continue;
 						}
-						const rePrime = this.#pending.length > 0 ? this.#latestMessages : undefined;
+						const rePrime = this.#pending.length > 0 || finalCandidate ? this.#latestMessages : undefined;
+						const latestPending = this.#pending.at(-1);
+						const lateFinal = this.#pending.findLast(delta => delta.finalCandidate !== undefined);
+						const rePrimeCandidate = lateFinal?.finalCandidate ?? finalCandidate;
+						const rePrimeTraceId =
+							lateFinal?.traceId ?? (finalCandidate ? traceId : (latestPending?.traceId ?? traceId));
+						const rePrimeIncludesPrecompact =
+							includesPrecompact ||
+							this.#pending.some(delta => delta.includesPrecompact === true || delta.source === "precompact");
+						const rePrimeSource = rePrimeCandidate
+							? "final"
+							: rePrimeIncludesPrecompact
+								? "precompact"
+								: (latestPending?.source ?? source);
+						const rePrimeTraceIds = Array.from(
+							new Set([
+								...traceIds,
+								...this.#pending.flatMap(delta => delta.traceIds ?? (delta.traceId ? [delta.traceId] : [])),
+							]),
+						);
 						// Wake catchup waiters only when nothing is re-primed; otherwise the
 						// re-primed turn restores the backlog and waiters resolve on its completion.
 						this.#resetAdvisorContext(true, !rePrime, "quarantine-recovery");
-						if (rePrime) this.onTurnEnd(rePrime);
+						if (rePrime && rePrimeCandidate) {
+							this.onTurnEnd([...rePrime, rePrimeCandidate], {
+								source: "final",
+								traceId: rePrimeTraceId,
+								traceIds: rePrimeTraceIds,
+								includesPrecompact: rePrimeIncludesPrecompact,
+							});
+						} else if (rePrime) {
+							this.onTurnEnd(rePrime, {
+								source: rePrimeSource,
+								traceId: rePrimeTraceId,
+								traceIds: rePrimeTraceIds,
+								includesPrecompact: rePrimeIncludesPrecompact,
+							});
+						} else {
+							this.#notifyTurnAbandoned(traceId, source, "output-quarantined");
+						}
 						continue;
 					}
 					// Epoch guard after the async error hook.
@@ -1748,6 +2674,11 @@ export class AdvisorRuntime {
 							renderRevision: this.#renderRevision,
 							turns: finalTurns,
 							wip,
+							source,
+							traceId,
+							finalCandidate,
+							includesPrecompact,
+							traceIds,
 							overflowRecovery: recoveringOverflow || undefined,
 						});
 						continue;
@@ -1767,6 +2698,11 @@ export class AdvisorRuntime {
 							renderRevision: this.#renderRevision,
 							turns: finalTurns,
 							wip,
+							source,
+							traceId,
+							finalCandidate,
+							includesPrecompact,
+							traceIds,
 							overflowRecovery: recoveringOverflow || undefined,
 						});
 						this.#wakeAllWaiters();
@@ -1785,7 +2721,7 @@ export class AdvisorRuntime {
 					if (!terminalFailureRetriable) {
 						logger.warn("advisor terminal failure is non-retriable; dropping bounded batch");
 						this.#notifyFailureOnce(err);
-						this.#notifyTurnAbandoned();
+						this.#notifyTurnAbandoned(traceId, source, "non-retriable-provider-error");
 						this.#consecutiveFailures = 0;
 						// The dropped batch may carry primary-context we never delivered; drop
 						// the seen-state too so queued raw deltas re-expand before delivery.
@@ -1801,7 +2737,7 @@ export class AdvisorRuntime {
 							// deltas remain eligible so one oversized update cannot disable the advisor.
 							logger.warn("advisor update overflowed a fresh context; dropping bounded batch");
 							this.#notifyFailureOnce(err);
-							this.#notifyTurnAbandoned();
+							this.#notifyTurnAbandoned(traceId, source, "fresh-context-overflow");
 							success = true;
 						} else {
 							// Retry once against the fresh advisor context, using only the same
@@ -1816,6 +2752,11 @@ export class AdvisorRuntime {
 								renderRevision: this.#renderRevision,
 								turns: finalTurns,
 								wip,
+								source,
+								traceId,
+								finalCandidate,
+								includesPrecompact,
+								traceIds,
 								overflowRecovery: true,
 							});
 							logger.debug("advisor context overflow recovered at current primary cursor");
@@ -1825,7 +2766,7 @@ export class AdvisorRuntime {
 						if (this.#consecutiveFailures >= 3) {
 							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
 							this.#notifyFailureOnce(err);
-							this.#notifyTurnAbandoned();
+							this.#notifyTurnAbandoned(traceId, source, "retry-budget-exhausted");
 							this.#consecutiveFailures = 0;
 							// The dropped batch may carry primary-context we never delivered; drop
 							// the seen-state too so queued raw deltas re-expand before delivery.
@@ -1839,6 +2780,11 @@ export class AdvisorRuntime {
 								renderRevision: this.#renderRevision,
 								turns: finalTurns,
 								wip,
+								source,
+								traceId,
+								finalCandidate,
+								includesPrecompact,
+								traceIds,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
 							const retryDelayMs = this.#retryDelayFor(
@@ -1854,6 +2800,7 @@ export class AdvisorRuntime {
 									if (!iterationAbort.signal.aborted) throw sleepError;
 								}
 							}
+							if (holdDiscardedFinal()) continue;
 						}
 					}
 				}
@@ -1861,12 +2808,15 @@ export class AdvisorRuntime {
 				if (success && this.#epoch === epoch) {
 					this.#backlog = Math.max(0, this.#backlog - finalTurns);
 					this.#notifyWaiters();
+					if (finalCandidate && this.#activeFinalTraceId === traceId) this.#activeFinalTraceId = undefined;
 				}
 			}
 		} finally {
 			this.#iterationAbort = undefined;
 			this.#busy = false;
 			this.#collecting = false;
+			this.#drainingDeltas = undefined;
+			this.#activeFinalTraceId = undefined;
 			// Notify on EVERY path that lands the runtime in the yielded state —
 			// not just an empty backlog. The quota branch requeues the failed
 			// batch (backlog/pending stay non-empty) yet `yielded` is true via

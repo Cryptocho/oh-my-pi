@@ -22,6 +22,8 @@ import type {
 	SpotlightSessionContext,
 	TimeRange,
 	ToolDashboardStats,
+	TraceAgentEvent,
+	TraceAgentInvocation,
 } from "./types";
 import type { TokenThroughput } from "@oh-my-pi/pi-utils/token-throughput";
 
@@ -290,4 +292,23 @@ export async function getSessionEntryDetail(
 		`${API_BASE}/session/entry?file=${encodeURIComponent(file)}&id=${encodeURIComponent(id)}`,
 		{ signal },
 	);
+}
+
+/** Fetch the full, already-redacted events for one selected Memory/Advisor invocation. */
+export async function getSessionAgentTrace(
+	file: string,
+	invocation: Pick<TraceAgentInvocation, "agent" | "agentId" | "traceId" | "trackId">,
+	signal?: AbortSignal,
+): Promise<{ events: TraceAgentEvent[] }> {
+	const params = new URLSearchParams({
+		file,
+		agent: invocation.agent,
+		agentId: invocation.agentId,
+		traceId: invocation.traceId,
+		trackId: invocation.trackId,
+	});
+	return fetchJson<{ events: TraceAgentEvent[] }>(`${API_BASE}/session/agent-trace?${params}`, {
+		signal,
+		cache: "no-store",
+	});
 }

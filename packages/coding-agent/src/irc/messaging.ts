@@ -1,4 +1,5 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Snowflake } from "@oh-my-pi/pi-utils";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
@@ -38,7 +39,7 @@ export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession,
 /** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */
 export async function executeSend(
 	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
-	params: { to: string; message: string; progress?: boolean; remote?: boolean },
+	params: { to: string; message: string; progress?: boolean; remote?: boolean; toolCallId?: string },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint } = deps;
 	const to = params.to.trim();
@@ -67,16 +68,21 @@ export async function executeSend(
 
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
 	const bus = IrcBus.global();
+	const messageId = isBroadcast ? Snowflake.next() : undefined;
 	const receipts = await Promise.all(
 		targets.map(target =>
-			bus.send({
-				from: senderId,
-				to: target,
-				body: message,
-				localOnly: !params.remote,
-				...(isBroadcast ? { broadcast: true } : {}),
-				...(params.progress ? { progress: true } : {}),
-			}),
+			bus.send(
+				{
+					...(messageId ? { id: messageId } : {}),
+					from: senderId,
+					to: target,
+					body: message,
+					localOnly: !params.remote,
+					...(isBroadcast ? { broadcast: true } : {}),
+					...(params.progress ? { progress: true } : {}),
+				},
+				params.toolCallId ? { toolCallId: params.toolCallId } : undefined,
+			),
 		),
 	);
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed");

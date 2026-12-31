@@ -137,10 +137,8 @@ const computerPrelude: EvalPreludeDefinition = {
 // `advisor-no-model` names a model the registry lacks, so the advisor stays on without a runtime.
 if (defaultOn.has("advisor") || defaultOn.has("advisor-no-model")) {
 	cfgAdvisorEnabled.set(settings, true);
-	settings.setModelRole(
-		"advisor",
-		defaultOn.has("advisor") ? "anthropic/claude-sonnet-4-5" : "anthropic/claude-missing",
-	);
+	authStorage.keys.setRuntime("openai", "test-key");
+	settings.setModelRole("advisor", defaultOn.has("advisor") ? "openai/gpt-4o-mini" : "openai/test-missing-model");
 }
 const session = new AgentSession({
 	agent,
@@ -148,6 +146,7 @@ const session = new AgentSession({
 	settings,
 	modelRegistry,
 	sideStreamFn: side.stream,
+	advisorStreamFn: createMockModel({ handler: { content: [] } }).stream,
 	getEvalPreludes: () => (cfgComputerEnabled.get(settings) ? [computerPrelude] : []),
 });
 const executeBash = session.executeBash.bind(session);

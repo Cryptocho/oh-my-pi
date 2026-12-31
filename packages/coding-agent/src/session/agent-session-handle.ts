@@ -188,6 +188,8 @@ export interface AgentSessionHandle {
 	hasIrcInterrupts(): boolean;
 	/** Emit a display-only IRC relay observation on this session's UI. */
 	emitIrcRelayObservation(record: CustomMessage): void;
+	/** Observe one authentic IRC communication involving Main, without adding it to the transcript. */
+	observeIrcCommunication?(record: CustomMessage): void;
 	/** Deliver an IRC message into this recipient session. */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken">;
 	/** Wait for any in-flight IRC wake-turn relays. */

@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 
+import { AGENT_TRACE_FILENAME, AgentTraceRecorder, type AgentTraceValue } from "../session/agent-trace-recorder";
+import { redactMemorySecrets } from "../memory-backend/redact";
 import {
 	COMPACT_MEMORY_DOCUMENT_CHARS,
 	memoryDocumentPath,
@@ -20,6 +22,28 @@ export interface MemoryQueueOptions {
 	includeProject?: boolean;
 	/** Whether an existing oversized document is automatically compacted at startup. */
 	compactOnStart?: boolean;
+	trace?: AgentTraceRecorder;
+	agentId?: string;
+	traceSessionFile?: () => string | undefined;
+}
+
+export interface MemoryChangeSource {
+	sessionId?: string;
+	sessionFile?: string;
+	toolCallId?: string;
+}
+
+export interface MemoryBatchSource extends MemoryChangeSource {
+	changeId: number;
+	traceId?: string;
+}
+
+export interface MemoryBatchContext {
+	batchId: string;
+	attempt: number;
+	sources: readonly MemoryBatchSource[];
+	trace?: AgentTraceRecorder;
+	traceSuppressed?: boolean;
 }
 
 export interface MemoryChange {
@@ -33,6 +57,7 @@ export type MemoryEditor = (
 	changes: readonly MemoryChange[],
 	signal: AbortSignal,
 	memoryName?: string,
+	batch?: MemoryBatchContext,
 ) => Promise<string>;
 
 type QueueDocumentScope = MemoryScope | `global:${string}`;
@@ -64,7 +89,11 @@ CREATE TABLE IF NOT EXISTS memory_queue_changes (
 	document_path TEXT NOT NULL,
 	memory TEXT NOT NULL,
 	context TEXT,
-	created_at INTEGER NOT NULL
+	created_at INTEGER NOT NULL,
+	source_session_id TEXT,
+	source_session_file TEXT,
+	source_tool_call_id TEXT,
+	trace_id TEXT
 );
 CREATE INDEX IF NOT EXISTS memory_queue_changes_document_id
 	ON memory_queue_changes(document_path, id);
@@ -74,6 +103,10 @@ interface QueueChangeRow {
 	id: number;
 	memory: string;
 	context: string | null;
+	source_session_id: string | null;
+	source_session_file: string | null;
+	source_tool_call_id: string | null;
+	trace_id: string | null;
 }
 
 interface MemoryClaim {
@@ -83,6 +116,12 @@ interface MemoryClaim {
 	ownerToken: string;
 	attempt: number;
 	changes: MemoryChange[];
+	sources: MemoryBatchSource[];
+	batchId: string;
+	trace?: AgentTraceRecorder;
+	traceSessionFile?: string;
+	traceSuppressed?: boolean;
+	terminalOutcome?: "applied" | "no-op" | "cancelled" | "error";
 	lastChangeId: number;
 	latestChangeId: number;
 }
@@ -94,6 +133,9 @@ interface QueueRunner {
 	memoryName?: string;
 	includeProject: boolean;
 	compactOnStart: boolean;
+	trace?: AgentTraceRecorder;
+	agentId?: string;
+	traceSessionFile?: () => string | undefined;
 	stopped: boolean;
 	claims: Map<AbortController, MemoryClaim>;
 	wakeTimer?: NodeJS.Timeout;
@@ -110,6 +152,23 @@ function openQueueDb(agentDir: string): Database {
 		db.exec("PRAGMA busy_timeout = 5000");
 		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
 		db.exec(QUEUE_SCHEMA);
+		const changeColumns = new Set(
+			(db.prepare("PRAGMA table_info(memory_queue_changes)").all() as { name: string }[]).map(column => column.name),
+		);
+		for (const [column, sqlType] of [
+			["source_session_id", "TEXT"],
+			["source_session_file", "TEXT"],
+			["source_tool_call_id", "TEXT"],
+			["trace_id", "TEXT"],
+		] as const) {
+			if (!changeColumns.has(column)) {
+				try {
+					db.exec(`ALTER TABLE memory_queue_changes ADD COLUMN ${column} ${sqlType}`);
+				} catch (error) {
+					if (!String(error).includes("duplicate column name")) throw error;
+				}
+			}
+		}
 		return db;
 	} catch (error) {
 		db.close();
@@ -214,15 +273,17 @@ export function enqueueMemoryChange(
 	scope: MemoryScope,
 	change: MemoryChange,
 	memoryName?: string,
-): void {
+	source?: MemoryChangeSource,
+): { changeId: number; traceId?: string } | undefined {
 	const safeChange = sanitizeMemoryChange(change);
-	if (!safeChange.memory && !safeChange.context) return;
+	if (!safeChange.memory && !safeChange.context) return undefined;
 	const documentScope =
 		scope === "global" && memoryName !== undefined ? `global:${normalizeMemoryName(memoryName)}` : scope;
 	const documentPath = memoryDocumentPath(agentDir, cwd, scope, memoryName);
+	const traceId = source?.sessionFile?.endsWith(".jsonl") ? crypto.randomUUID() : undefined;
 	const db = openQueueDb(agentDir);
 	try {
-		withImmediateTransaction(db, () => {
+		const changeId = withImmediateTransaction(db, () => {
 			db.prepare(`
 INSERT INTO memory_queue_documents (document_path, scope, cwd, attempts, blocked)
 VALUES (?, ?, ?, 0, 0)
@@ -233,14 +294,27 @@ ON CONFLICT(document_path) DO UPDATE SET
 	blocked = 0
 `).run(documentPath, documentScope, cwd);
 			db.prepare(`
-INSERT INTO memory_queue_changes (document_path, memory, context, created_at)
-VALUES (?, ?, ?, ?)
-`).run(documentPath, safeChange.memory, safeChange.context ?? null, Date.now());
+INSERT INTO memory_queue_changes (
+	document_path, memory, context, created_at, source_session_id, source_session_file, source_tool_call_id, trace_id
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`).run(
+				documentPath,
+				safeChange.memory,
+				safeChange.context ?? null,
+				Date.now(),
+				source?.sessionId ?? null,
+				source?.sessionFile ?? null,
+				source?.toolCallId ?? null,
+				traceId ?? null,
+			);
+			return Number((db.query("SELECT last_insert_rowid() AS id").get() as { id: number | bigint }).id);
 		});
+		kickActiveRunners(agentDir);
+		return { changeId, ...(traceId ? { traceId } : {}) };
 	} finally {
 		db.close();
 	}
-	kickActiveRunners(agentDir);
 }
 
 /** Start processing queued memory changes; the returned function stops this runner. */
@@ -257,6 +331,9 @@ export function startMemoryQueue(
 		memoryName: options.memoryName,
 		includeProject: options.includeProject ?? true,
 		compactOnStart: options.compactOnStart ?? true,
+		trace: options.trace,
+		agentId: options.agentId,
+		traceSessionFile: options.traceSessionFile,
 		stopped: false,
 		claims: new Map(),
 	};
@@ -275,11 +352,14 @@ export function startMemoryQueue(
 		if (runner.stopped) return;
 		runner.stopped = true;
 		for (const [controller, claim] of runner.claims) {
-			controller.abort();
-			try {
-				releaseClaim(agentDir, claim);
-			} catch (error) {
-				logger.debug("Memory queue shutdown release failed", { error: String(error) });
+			if (finishQueueClaim(runner, claim, "cancelled", { reason: "runner-stopped" })) {
+				startSourceTraceLinks(runner, claim, "cancelled");
+				controller.abort();
+				try {
+					releaseClaim(agentDir, claim);
+				} catch (error) {
+					logger.debug("Memory queue shutdown release failed", { error: String(error) });
+				}
 			}
 		}
 		if (runner.wakeTimer) clearTimeout(runner.wakeTimer);
@@ -307,7 +387,11 @@ async function initializeRunner(runner: QueueRunner): Promise<void> {
 				memoryNameForQueueScope(scope),
 			);
 			if (current.length >= COMPACT_MEMORY_DOCUMENT_CHARS) {
-				if (enqueueCompactionIfNeeded(runner.agentDir, runner.cwd, scope, documentPath)) {
+				const traceSessionFile = runner.traceSessionFile?.();
+				const source = traceSessionFile?.endsWith(".jsonl")
+					? { sessionId: runner.agentId, sessionFile: traceSessionFile }
+					: undefined;
+				if (enqueueCompactionIfNeeded(runner.agentDir, runner.cwd, scope, documentPath, source)) {
 					kickActiveRunners(runner.agentDir);
 				}
 			}
@@ -321,6 +405,7 @@ function enqueueCompactionIfNeeded(
 	cwd: string,
 	scope: QueueDocumentScope,
 	documentPath: string,
+	source?: MemoryChangeSource,
 ): boolean {
 	const db = openQueueDb(agentDir);
 	try {
@@ -339,9 +424,18 @@ ON CONFLICT(document_path) DO UPDATE SET
 \tblocked = 0
 `).run(documentPath, scope, cwd);
 			db.prepare(`
-INSERT INTO memory_queue_changes (document_path, memory, context, created_at)
-VALUES (?, ?, ?, ?)
-`).run(documentPath, COMPACTION_CHANGE.memory, COMPACTION_CHANGE.context ?? null, Date.now());
+INSERT INTO memory_queue_changes (
+	document_path, memory, context, created_at, source_session_id, source_session_file
+)
+VALUES (?, ?, ?, ?, ?, ?)
+`).run(
+				documentPath,
+				COMPACTION_CHANGE.memory,
+				COMPACTION_CHANGE.context ?? null,
+				Date.now(),
+				source?.sessionId ?? null,
+				source?.sessionFile ?? null,
+			);
 			return true;
 		});
 	} finally {
@@ -408,7 +502,13 @@ WHERE document_path = ? AND blocked = 0 AND attempts < ?
 			if (claimResult.changes !== 1) return undefined;
 
 			const rows = db
-				.prepare("SELECT id, memory, context FROM memory_queue_changes WHERE document_path = ? ORDER BY id LIMIT ?")
+				.prepare(`
+SELECT id, memory, context, source_session_id, source_session_file, source_tool_call_id, trace_id
+FROM memory_queue_changes
+WHERE document_path = ?
+ORDER BY id
+LIMIT ?
+`)
 				.all(candidate.document_path, MAX_BATCH_CHANGES) as QueueChangeRow[];
 			if (rows.length === 0) {
 				db.prepare("DELETE FROM memory_queue_documents WHERE document_path = ? AND owner_token = ?").run(
@@ -423,6 +523,10 @@ WHERE document_path = ? AND blocked = 0 AND attempts < ?
 			const attempt = db
 				.prepare("SELECT attempts FROM memory_queue_documents WHERE document_path = ?")
 				.get(candidate.document_path) as { attempts: number };
+			const traceSessionFile = runner.traceSessionFile?.();
+			const batch = takeChangeBatch(rows);
+			const hasUnlinkedSource = batch.sources.some(source => !source.sessionFile?.endsWith(".jsonl"));
+			const traceSuppressed = runner.traceSessionFile !== undefined && (!traceSessionFile || hasUnlinkedSource);
 			return {
 				documentPath: candidate.document_path,
 				scope: candidate.scope,
@@ -430,7 +534,15 @@ WHERE document_path = ? AND blocked = 0 AND attempts < ?
 				ownerToken,
 				attempt: attempt.attempts,
 				latestChangeId: latestChange.id ?? 0,
-				...takeChangeBatch(rows),
+				batchId: crypto.randomUUID(),
+				traceSessionFile,
+				trace: traceSuppressed
+					? undefined
+					: traceSessionFile
+						? new AgentTraceRecorder(() => traceSessionFile)
+						: runner.trace,
+				traceSuppressed,
+				...batch,
 			};
 		});
 	} finally {
@@ -438,8 +550,9 @@ WHERE document_path = ? AND blocked = 0 AND attempts < ?
 	}
 }
 
-function takeChangeBatch(rows: QueueChangeRow[]): Pick<MemoryClaim, "changes" | "lastChangeId"> {
+function takeChangeBatch(rows: QueueChangeRow[]): Pick<MemoryClaim, "changes" | "sources" | "lastChangeId"> {
 	const changes: MemoryChange[] = [];
+	const sources: MemoryBatchSource[] = [];
 	let lastChangeId = 0;
 	let batchChars = 2;
 	for (const row of rows) {
@@ -447,10 +560,17 @@ function takeChangeBatch(rows: QueueChangeRow[]): Pick<MemoryClaim, "changes" | 
 		const nextChars = batchChars + (changes.length > 0 ? 1 : 0) + JSON.stringify(change).length;
 		if (changes.length > 0 && nextChars > MAX_BATCH_CHARS) break;
 		changes.push(change);
+		sources.push({
+			changeId: row.id,
+			...(row.source_session_id ? { sessionId: row.source_session_id } : {}),
+			...(row.source_session_file ? { sessionFile: row.source_session_file } : {}),
+			...(row.source_tool_call_id ? { toolCallId: row.source_tool_call_id } : {}),
+			...(row.trace_id ? { traceId: row.trace_id } : {}),
+		});
 		lastChangeId = row.id;
 		batchChars = nextChars;
 	}
-	return { changes, lastChangeId };
+	return { changes, sources, lastChangeId };
 }
 
 async function processClaim(runner: QueueRunner, claim: MemoryClaim): Promise<void> {
@@ -468,16 +588,46 @@ async function processClaim(runner: QueueRunner, claim: MemoryClaim): Promise<vo
 	try {
 		const memoryName = memoryNameForQueueScope(claim.scope);
 		const scope = editorScope(claim.scope);
+		recordQueueTrace(runner, claim, "queue.start");
 		const current = await readMemoryDocument(runner.agentDir, claim.cwd, scope, memoryName);
-		const output = await runner.edit(scope, current, claim.changes, controller.signal, memoryName);
-		if (controller.signal.aborted || runner.stopped) {
+		const output = await runner.edit(scope, current, claim.changes, controller.signal, memoryName, {
+			batchId: claim.batchId,
+			attempt: claim.attempt,
+			sources: claim.sources,
+			trace: claim.trace,
+			traceSuppressed: claim.traceSuppressed,
+		});
+		if (controller.signal.aborted || runner.stopped || claim.terminalOutcome) {
 			if (!runner.stopped) releaseClaim(runner.agentDir, claim);
+			if (!claim.terminalOutcome) {
+				if (finishQueueClaim(runner, claim, "cancelled", { reason: "aborted" })) {
+					startSourceTraceLinks(runner, claim, "cancelled");
+				}
+			}
 			return;
 		}
 		const temporaryPath = `${claim.documentPath}.memory-queue-${claim.ownerToken}.tmp`;
 		try {
 			await Bun.write(temporaryPath, output);
-			commitOutput(runner.agentDir, claim, temporaryPath);
+			if (controller.signal.aborted || runner.stopped || claim.terminalOutcome) {
+				if (
+					!claim.terminalOutcome &&
+					finishQueueClaim(runner, claim, "cancelled", { reason: "aborted-during-write" })
+				) {
+					startSourceTraceLinks(runner, claim, "cancelled");
+				}
+				return;
+			}
+			const committed = commitOutput(runner.agentDir, claim, temporaryPath);
+			const outcome = committed ? (output.trim() === current.trim() ? "no-op" : "applied") : "cancelled";
+			if (
+				finishQueueClaim(runner, claim, outcome, {
+					...(outcome === "no-op" ? { decision: "no-change" } : {}),
+					...(committed ? {} : { reason: "claim-lost-before-commit" }),
+				})
+			) {
+				startSourceTraceLinks(runner, claim, outcome);
+			}
 		} finally {
 			fs.rmSync(temporaryPath, { force: true });
 		}
@@ -490,14 +640,124 @@ async function processClaim(runner: QueueRunner, claim: MemoryClaim): Promise<vo
 		} catch (releaseError) {
 			logger.debug("Memory queue claim release failed", { error: String(releaseError) });
 		}
+		if (!claim.terminalOutcome && !runner.stopped) {
+			const outcome = controller.signal.aborted ? "cancelled" : "error";
+			if (
+				finishQueueClaim(runner, claim, outcome, {
+					error: redactMemorySecrets(String(error)),
+				})
+			) {
+				startSourceTraceLinks(runner, claim, outcome);
+			}
+		}
 		if (!controller.signal.aborted && !runner.stopped) {
 			logger.warn("Memory queue edit failed", { scope: claim.scope, error: String(error) });
 		}
 	} finally {
 		clearInterval(heartbeat);
 		runner.claims.delete(controller);
+		void claim.trace?.close();
 		kickActiveRunners(runner.agentDir);
 	}
+}
+
+function finishQueueClaim(
+	runner: QueueRunner,
+	claim: MemoryClaim,
+	outcome: "applied" | "no-op" | "cancelled" | "error",
+	extra: Record<string, AgentTraceValue> = {},
+): boolean {
+	if (claim.terminalOutcome) return false;
+	claim.terminalOutcome = outcome;
+	recordQueueTrace(runner, claim, "queue.commit", { outcome, ...extra });
+	return true;
+}
+
+function startSourceTraceLinks(
+	runner: QueueRunner,
+	claim: MemoryClaim,
+	outcome: "applied" | "no-op" | "cancelled" | "error",
+): void {
+	void recordSourceTraceLinks(runner, claim, outcome).catch(error => {
+		logger.debug("Memory queue source trace link failed", { error: String(error) });
+	});
+}
+
+async function recordSourceTraceLinks(
+	runner: QueueRunner,
+	claim: MemoryClaim,
+	outcome: "applied" | "no-op" | "cancelled" | "error",
+): Promise<void> {
+	const workerSessionFile = claim.traceSessionFile;
+	if (claim.traceSuppressed || !workerSessionFile?.endsWith(".jsonl")) return;
+	const workerArtifactTrace = path.join(
+		path.dirname(workerSessionFile),
+		path.basename(workerSessionFile, ".jsonl"),
+		AGENT_TRACE_FILENAME,
+	);
+	const bySourceFile = new Map<string, MemoryBatchSource[]>();
+	for (const source of claim.sources) {
+		if (!source.sessionFile || source.sessionFile === workerSessionFile) continue;
+		const batch = bySourceFile.get(source.sessionFile) ?? [];
+		batch.push(source);
+		bySourceFile.set(source.sessionFile, batch);
+	}
+	await Promise.all(
+		[...bySourceFile].map(async ([sourceSessionFile, sources]) => {
+			const recorder = new AgentTraceRecorder(() => sourceSessionFile);
+			const sourceArtifactDir = path.join(
+				path.dirname(sourceSessionFile),
+				path.basename(sourceSessionFile, ".jsonl"),
+			);
+			recorder.record({
+				agent: "memory",
+				agentId: runner.agentId ?? "memory",
+				event: "queue.trace-link",
+				traceId: claim.batchId,
+				...(sources.length === 1 && sources[0]?.sessionFile && sources[0]?.traceId
+					? { parentTraceId: sources[0].traceId }
+					: {}),
+				details: {
+					outcome,
+					sourceChangeIds: sources.map(source => source.changeId),
+					sourceTraceIds: sources.flatMap(source => (source.traceId ? [source.traceId] : [])),
+					workerTraceFile: path.relative(sourceArtifactDir, workerArtifactTrace),
+				},
+			});
+			await recorder.close();
+		}),
+	);
+}
+
+function recordQueueTrace(
+	runner: QueueRunner,
+	claim: MemoryClaim,
+	event: string,
+	extra: Record<string, AgentTraceValue> = {},
+): void {
+	(claim.traceSuppressed ? undefined : (claim.trace ?? runner.trace))?.record({
+		agent: "memory",
+		agentId: runner.agentId ?? "memory",
+		event,
+		traceId: claim.batchId,
+		...(claim.sources.length === 1 && claim.sources[0]?.sessionFile && claim.sources[0]?.traceId
+			? { parentTraceId: claim.sources[0].traceId }
+			: {}),
+		details: {
+			scope: editorScope(claim.scope),
+			documentScope: claim.scope,
+			documentPath: claim.documentPath,
+			attempt: claim.attempt,
+			sources: claim.sources.map(source => ({
+				changeId: source.changeId,
+				...(source.sessionId ? { sessionId: source.sessionId } : {}),
+				...(source.sessionFile ? { sessionFile: source.sessionFile } : {}),
+				...(source.toolCallId ? { toolCallId: source.toolCallId } : {}),
+				...(source.traceId ? { traceId: source.traceId } : {}),
+			})),
+			...extra,
+		},
+	});
 }
 
 function refreshClaimLease(agentDir: string, claim: MemoryClaim): void {
@@ -512,14 +772,14 @@ WHERE document_path = ? AND owner_token = ?
 	}
 }
 
-function commitOutput(agentDir: string, claim: MemoryClaim, temporaryPath: string): void {
+function commitOutput(agentDir: string, claim: MemoryClaim, temporaryPath: string): boolean {
 	const db = openQueueDb(agentDir);
 	try {
-		withImmediateTransaction(db, () => {
+		return withImmediateTransaction(db, () => {
 			const owned = db
 				.prepare("SELECT 1 AS owned FROM memory_queue_documents WHERE document_path = ? AND owner_token = ?")
 				.get(claim.documentPath, claim.ownerToken);
-			if (!owned) return;
+			if (!owned) return false;
 
 			fs.renameSync(temporaryPath, claim.documentPath);
 			db.prepare("DELETE FROM memory_queue_changes WHERE document_path = ? AND id <= ?").run(
@@ -541,6 +801,7 @@ WHERE document_path = ? AND owner_token = ?
 					claim.ownerToken,
 				);
 			}
+			return true;
 		});
 	} finally {
 		db.close();

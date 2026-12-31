@@ -8,6 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { AGENT_TRACE_FILENAME, AgentTraceRecorder } from "../../src/session/agent-trace-recorder";
 import {
 	COMPACT_MEMORY_DOCUMENT_CHARS,
 	MAX_MEMORY_DOCUMENT_CHARS,
@@ -27,7 +28,11 @@ function promptText(context: Context): string {
 		.join("\n");
 }
 
-async function setup(models: ReturnType<typeof createMockModel>[], memoryRole = `mock/${models.at(-1)!.id}`) {
+async function setup(
+	models: ReturnType<typeof createMockModel>[],
+	memoryRole = `mock/${models.at(-1)!.id}`,
+	trace?: AgentTraceRecorder,
+) {
 	const id = ++nextTestId;
 	const tempDir = await TempDir.create("omp-memory-editor-test-");
 	const authStorage = await AuthStorage.create(":memory:");
@@ -49,7 +54,7 @@ async function setup(models: ReturnType<typeof createMockModel>[], memoryRole = 
 
 	const sessionId = `memory-editor-${id}`;
 	return {
-		editor: createMemoryEditor({ settings, modelRegistry, sessionId }),
+		editor: createMemoryEditor({ settings, modelRegistry, sessionId, trace, agentId: sessionId }),
 		sessionId,
 	};
 }
@@ -112,6 +117,98 @@ describe("local memory editor", () => {
 		expect(result).toBe(
 			"# Project memory\n\n- Updated preference.\n- Retained project fact.\n- Credential: [REDACTED]\n",
 		);
+	});
+
+	it("writes the exact redacted model request, response, and usage to the originating session trace", async () => {
+		const model = createMockModel({
+			id: "memory-editor",
+			handler: () => ({
+				content: [
+					"# Project memory\n\n- Repeatable preference.\n- Credential: ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+				],
+				usage: { input: 17, output: 9, cacheRead: 3, cacheWrite: 1, totalTokens: 30 },
+			}),
+		});
+		const tempDir = await TempDir.create("omp-memory-trace-test-");
+		const sourceSessionFile = tempDir.join("origin.jsonl");
+		const trace = new AgentTraceRecorder(() => sourceSessionFile);
+		cleanups.push(() => tempDir.remove());
+		const { editor } = await setup([model], undefined, trace);
+
+		await editor(
+			"project",
+			"# Project memory\n\n- Existing project fact.\n- Credential: ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+			[{ memory: "Repeatable preference.", context: "A durable lesson." }],
+			new AbortController().signal,
+			undefined,
+			{
+				batchId: "memory-batch-7",
+				attempt: 1,
+				sources: [
+					{
+						changeId: 42,
+						sessionId: "origin-session",
+						sessionFile: sourceSessionFile,
+						toolCallId: "learn-call-3",
+						traceId: "queued-change-42",
+					},
+				],
+			},
+		);
+		await trace.close();
+
+		const tracePath = tempDir.join("origin", AGENT_TRACE_FILENAME);
+		const records = (await Bun.file(tracePath).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		const request = records.find(record => record.event === "model.request");
+		const response = records.find(record => record.event === "model.response");
+		expect(request).toMatchObject({
+			agent: "memory",
+			agentId: expect.any(String),
+			traceId: "memory-batch-7",
+			sessionFile: "origin.jsonl",
+			details: {
+				model: "mock/memory-editor",
+				userPrompt: expect.stringContaining("Repeatable preference."),
+				sources: [expect.objectContaining({ sessionId: "origin-session", toolCallId: "learn-call-3" })],
+			},
+		});
+		expect(request.details.userPrompt).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz1234567890");
+		expect(request.details.systemPrompt).toContain("You edit one local Markdown memory document");
+		expect(response).toMatchObject({
+			event: "model.response",
+			traceId: "memory-batch-7",
+			details: {
+				stopReason: "stop",
+				usage: { input: 17, output: 9, cacheRead: 3, cacheWrite: 1, totalTokens: 30 },
+			},
+		});
+		expect(response.details.response).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz1234567890");
+	});
+
+	it("does not fall back to an unrelated session trace for a sessionless batch", async () => {
+		const model = createMockModel({
+			id: "memory-editor",
+			handler: () => ({ content: ["# Project memory\n\n- Existing fact."] }),
+		});
+		const tempDir = await TempDir.create("omp-memory-sessionless-trace-test-");
+		const unrelatedTrace = new AgentTraceRecorder(() => tempDir.join("unrelated.jsonl"));
+		cleanups.push(() => tempDir.remove());
+		const { editor } = await setup([model], undefined, unrelatedTrace);
+
+		await editor(
+			"project",
+			"# Project memory\n\n- Existing fact.",
+			[{ memory: "No source session." }],
+			new AbortController().signal,
+			undefined,
+			{ batchId: "sessionless-batch", attempt: 1, sources: [], traceSuppressed: true },
+		);
+		await unrelatedTrace.close();
+
+		expect(await Bun.file(tempDir.join("unrelated", AGENT_TRACE_FILENAME)).exists()).toBe(false);
 	});
 
 	it("compacts oversized legacy input in bounded chunks and applies new changes once after retaining the tail", async () => {

@@ -800,6 +800,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	reloadContext: (publisher, keepCache) => settle(publisher, publisher.session.reloadContext(keepCache)),
 	inheritableContext: publisher => settle(publisher, publisher.session.inheritableContext()),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
+	observeIrcCommunication: (publisher, record) => publisher.session.observeIrcCommunication?.(record),
 	watch: (publisher, on) => publisher.watch(on),
 	settleInFlightMessagePersistence: async publisher =>
 		settle(publisher, publisher.session.settleInFlightMessagePersistence()),

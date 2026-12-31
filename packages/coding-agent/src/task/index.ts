@@ -1052,24 +1052,29 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return { effort: params.effort };
 	}
 
-	#selectableAgentNames(): string[] | undefined {
-		const presetAgents = this.#presetAgentNames();
-		if (presetAgents === undefined) return undefined;
+	#availableAgents(presetAgents: readonly string[] | undefined): AgentDefinition[] {
 		const agents = [
 			...(discoverySnapshots.get(discoveryCacheKey(this.session.cwd)) ?? this.#discoveredAgents),
 			...(this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? []),
 		];
-		return [
-			...new Set(
-				filterAgentRoster(
-					agents,
-					cfgTaskDisabledAgents.get(this.session.settings),
-					this.session.getSessionSpawns(),
-					presetAgents,
-					this.#blockedAgent,
-				).map(agent => agent.name),
-			),
-		];
+		return filterAgentRoster(
+			agents,
+			cfgTaskDisabledAgents.get(this.session.settings),
+			this.session.getSessionSpawns(),
+			presetAgents,
+			this.#blockedAgent,
+		);
+	}
+
+	#selectableAgentNames(): string[] | undefined {
+		const presetAgents = this.#presetAgentNames();
+		if (presetAgents === undefined) return undefined;
+		return [...new Set(this.#availableAgents(presetAgents).map(agent => agent.name))];
+	}
+
+	/** The roles a caller can choose and what they do, without their system prompts. */
+	get availableAgentRoles(): Pick<AgentDefinition, "name" | "description">[] {
+		return this.#availableAgents(this.#presetAgentNames()).map(({ name, description }) => ({ name, description }));
 	}
 
 	#presetAgentNames(): readonly string[] | undefined {

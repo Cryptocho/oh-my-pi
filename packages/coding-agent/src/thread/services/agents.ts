@@ -305,6 +305,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		reloadContext: (_bridge, session, keepCache) => session.reloadContext(keepCache),
 		inheritableContext: (_bridge, session) => session.inheritableContext(),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
+		observeIrcCommunication: (_bridge, session, record) => session.observeIrcCommunication?.(record),
 	};
 }
 
@@ -354,7 +355,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
-		send: (bus, msg) => bus.send(msg),
+		send: (bus, msg, metadata) => bus.send(msg, metadata),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
 		lastMessageAt: (bus, from, to) => bus.lastMessageAt(from, to),
@@ -368,7 +369,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 				options,
 			),
 		take: (bus, agentId, from) => bus.take(agentId, from),
-		park: (bus, msg) => bus.park(msg),
+		park: (bus, msg, metadata) => bus.park(msg, metadata),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
 		recordReply: (bus, from, to) => bus.recordReply(from, to),
 		// A dead worker's receiver must not keep refusing (or swallowing) its agent's messages, and the agent its

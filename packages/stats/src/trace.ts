@@ -10,7 +10,9 @@
  */
 
 import * as fs from "node:fs/promises";
+import { constants } from "node:fs";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getBundledModel, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
@@ -21,6 +23,10 @@ import type {
 	SessionEntry,
 	SessionSummary,
 	SessionTrace,
+	TraceAgentEvent,
+	TraceAgentEventSummary,
+	TraceAgentInvocation,
+	TraceAgentUsage,
 	TraceMarker,
 	TraceSpan,
 	TraceSummary,
@@ -32,16 +38,16 @@ import type {
 export class TracePathError extends Error {}
 /**
  * Trace payload schema/assembly revision, folded into the HTTP ETag. Bump when
- * span assembly changes so browsers don't revalidate stale cached bodies
- * against an unchanged transcript mtime.
+ * trace assembly changes so browsers don't revalidate stale cached bodies.
  */
-export const TRACE_ETAG_VERSION = 6;
+export const TRACE_ETAG_VERSION = 7;
 
 const MAX_TRACK_DEPTH = 6;
 const LABEL_MAX = 80;
 const DETAIL_MAX = 160;
 const TITLE_SCAN_BYTES = 4096;
 const LIST_FOLD_LIMIT = 300;
+const AGENT_TRACE_FILENAME = "__agent-trace.ndjson";
 
 /** Async job statuses after which no async-result delivery follows a `wait` or cancel handover. */
 const SETTLED_JOB_STATUSES: Record<string, true> = { completed: true, failed: true, cancelled: true };
@@ -680,6 +686,358 @@ function transcriptStem(file: string): string {
 	return file.endsWith(".jsonl.gz") ? file.slice(0, -".jsonl.gz".length) : file.slice(0, -".jsonl".length);
 }
 
+interface AgentTraceRecordView extends TraceAgentEvent {
+	schemaVersion: 1;
+	traceTrackId: string;
+}
+
+function agentTraceSessionFileName(transcriptFile: string): string {
+	const base = path.basename(transcriptFile);
+	return base.endsWith(".jsonl.gz") ? base.slice(0, -".gz".length) : base;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Parse only the sidecar derived from a validated transcript path. */
+async function readAgentTraceRecords(
+	resolvedTranscript: string,
+	traceTrackId: string,
+	options: {
+		includeDetails?: boolean;
+		filter?: Pick<TraceAgentEvent, "agent" | "agentId" | "traceId">;
+	} = {},
+): Promise<AgentTraceRecordView[]> {
+	const sidecar = path.join(transcriptStem(resolvedTranscript), AGENT_TRACE_FILENAME);
+	const records: AgentTraceRecordView[] = [];
+	try {
+		const stat = await fs.lstat(sidecar);
+		if (!stat.isFile() || stat.isSymbolicLink()) return [];
+		const handle = await fs.open(
+			sidecar,
+			constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+		);
+		try {
+			if (!(await handle.stat()).isFile()) return [];
+			const lines = createInterface({
+				input: handle.createReadStream({ encoding: "utf8", autoClose: false }),
+				crlfDelay: Number.POSITIVE_INFINITY,
+			});
+			for await (const line of lines) {
+				if (!line) continue;
+				let value: unknown;
+				try {
+					value = JSON.parse(line);
+				} catch {
+					continue;
+				}
+				if (
+					!isRecord(value) ||
+					value.schemaVersion !== 1 ||
+					value.sessionFile !== agentTraceSessionFileName(resolvedTranscript)
+				)
+					continue;
+				if (value.agent !== "advisor" && value.agent !== "memory") continue;
+				if (
+					typeof value.agentId !== "string" ||
+					typeof value.event !== "string" ||
+					typeof value.traceId !== "string" ||
+					typeof value.timestamp !== "string" ||
+					!Number.isFinite(Date.parse(value.timestamp))
+				)
+					continue;
+				if (value.parentTraceId !== undefined && typeof value.parentTraceId !== "string") continue;
+				if (value.details !== undefined && !isRecord(value.details)) continue;
+				if (
+					options.filter &&
+					(value.agent !== options.filter.agent ||
+						value.agentId !== options.filter.agentId ||
+						value.traceId !== options.filter.traceId)
+				)
+					continue;
+				const sourceDetails = isRecord(value.details) ? value.details : undefined;
+				const details = options.includeDetails ? sourceDetails : summaryAgentDetails(sourceDetails);
+				records.push({
+					...(value as unknown as TraceAgentEvent),
+					...(details ? { details } : {}),
+					schemaVersion: 1,
+					traceTrackId,
+				});
+			}
+		} finally {
+			await handle.close().catch(() => {});
+		}
+	} catch (error) {
+		if (isEnoent(error) || (isRecord(error) && error.code === "ELOOP")) return [];
+		throw error;
+	}
+	return records;
+}
+
+/** Keep only the small fields needed for the overview; evidence loads on demand. */
+function summaryAgentDetails(details: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+	if (!details) return undefined;
+	const summary: Record<string, unknown> = {};
+	for (const key of ["model", "usage", "outcome", "decision", "silent", "status", "reviewed"]) {
+		if (Object.hasOwn(details, key)) summary[key] = details[key];
+	}
+	const sourceTraceIds = new Set<string>();
+	if (Array.isArray(details.sourceTraceIds)) {
+		for (const traceId of details.sourceTraceIds) {
+			if (typeof traceId === "string") sourceTraceIds.add(traceId);
+		}
+	}
+	if (Array.isArray(details.sources)) {
+		for (const source of details.sources) {
+			if (isRecord(source) && typeof source.traceId === "string") sourceTraceIds.add(source.traceId);
+		}
+	}
+	if (sourceTraceIds.size > 0) summary.sourceTraceIds = [...sourceTraceIds];
+	return summary;
+}
+
+function eventOutcome(event: AgentTraceRecordView): string | undefined {
+	const details = event.details ?? {};
+	const outcome = typeof details.outcome === "string" ? details.outcome : undefined;
+	switch (event.event) {
+		case "queue.commit":
+			return outcome ?? (details.decision === "no-change" ? "no-op" : "applied");
+		case "queue.trace-link":
+			return outcome;
+		case "queue.reject":
+			return "rejected";
+		case "decision.skipped":
+		case "review.skipped":
+			return "skipped";
+		case "decision.failed":
+			return "failed";
+		case "model.error":
+			return outcome === "cancelled" ? "cancelled" : "failed";
+		case "publication.published":
+			return details.reviewed === false ? "published without review" : "published";
+		case "review.abandoned":
+			return "abandoned";
+		case "publication.cancelled":
+			return "cancelled";
+		case "review.failed":
+			return "failed";
+		case "review.coalesced":
+			return "coalesced";
+		case "review.succeeded":
+			return details.silent === true ? "silent" : "completed";
+		case "model.response":
+			return details.status === "succeeded" ? "completed" : undefined;
+		default:
+			return undefined;
+	}
+}
+
+function effectiveDelivery(events: readonly AgentTraceRecordView[]): string | undefined {
+	const effectiveEvents = events.filter(
+		event =>
+			event.event.startsWith("delivery.") ||
+			event.event === "advice.rejected" ||
+			event.event.startsWith("publication."),
+	);
+	const last = effectiveEvents.at(-1);
+	if (!last) return undefined;
+	switch (last.event) {
+		case "delivery.attempted":
+			return "pending";
+		case "delivery.accepted":
+			return "delivered";
+		case "delivery.dropped":
+			return "dropped";
+		case "delivery.failed":
+			return "failed";
+		case "advice.rejected":
+		case "publication.rejected":
+			return "rejected";
+		case "publication.published":
+			return last.details?.reviewed === false ? "published without review" : "published";
+		case "publication.cancelled":
+			return "cancelled";
+		default:
+			return undefined;
+	}
+}
+
+function recoveredFailure(events: readonly AgentTraceRecordView[]): TraceAgentEventSummary | undefined {
+	const failureEvents = new Set([
+		"decision.failed",
+		"review.failed",
+		"model.error",
+		"delivery.failed",
+		"publication.rejected",
+	]);
+	let failureIndex = -1;
+	for (let index = 0; index < events.length; index++) {
+		if (failureEvents.has(events[index]?.event ?? "")) failureIndex = index;
+	}
+	if (failureIndex < 0) return undefined;
+	const recovered = events
+		.slice(failureIndex + 1)
+		.some(
+			event =>
+				event.event === "review.succeeded" ||
+				event.event === "delivery.accepted" ||
+				(event.event === "publication.published" && event.details?.reviewed !== false) ||
+				(event.event === "model.response" && event.details?.status === "succeeded"),
+		);
+	const failure = events[failureIndex];
+	return recovered && failure ? { event: failure.event, timestamp: Date.parse(failure.timestamp) } : undefined;
+}
+
+function modelLabel(details: Record<string, unknown> | undefined): string | undefined {
+	if (!details) return undefined;
+	if (typeof details.model === "string") return details.model;
+	if (isRecord(details.model)) {
+		const provider = typeof details.model.provider === "string" ? details.model.provider : undefined;
+		const id = typeof details.model.id === "string" ? details.model.id : undefined;
+		if (provider && id) return `${provider}/${id}`;
+		if (id) return id;
+	}
+	if (typeof details.provider === "string" && typeof details.modelId === "string") {
+		return `${details.provider}/${details.modelId}`;
+	}
+	return undefined;
+}
+
+function traceUsage(value: unknown): TraceAgentUsage | undefined {
+	if (!isRecord(value)) return undefined;
+	const number = (key: string) => (typeof value[key] === "number" && Number.isFinite(value[key]) ? value[key] : 0);
+	const usage: TraceAgentUsage = {
+		input: number("input"),
+		output: number("output"),
+		cacheRead: number("cacheRead"),
+		cacheWrite: number("cacheWrite"),
+		totalTokens: number("totalTokens"),
+	};
+	if (usage.totalTokens === 0) {
+		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+	}
+	return usage;
+}
+
+function buildAgentInvocations(records: readonly AgentTraceRecordView[]): TraceAgentInvocation[] {
+	const groups = new Map<string, AgentTraceRecordView[]>();
+	for (const record of records) {
+		const key = JSON.stringify([record.traceTrackId, record.agent, record.agentId, record.traceId]);
+		const group = groups.get(key);
+		if (group) group.push(record);
+		else groups.set(key, [record]);
+	}
+
+	const invocations: TraceAgentInvocation[] = [];
+	for (const events of groups.values()) {
+		events.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+		const first = events[0];
+		if (!first) continue;
+		let outcome = "in progress";
+		let model: string | undefined;
+		let usage: TraceAgentUsage | undefined;
+		for (const event of events) {
+			const nextOutcome = eventOutcome(event);
+			if (nextOutcome) outcome = nextOutcome;
+			model ??= modelLabel(event.details);
+			const nextUsage = traceUsage(event.details?.usage);
+			if (nextUsage) {
+				usage ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+				usage.input += nextUsage.input;
+				usage.output += nextUsage.output;
+				usage.cacheRead += nextUsage.cacheRead;
+				usage.cacheWrite += nextUsage.cacheWrite;
+				usage.totalTokens += nextUsage.totalTokens;
+			}
+		}
+		const last = events[events.length - 1] ?? first;
+		const delivery = effectiveDelivery(events);
+		const lastFailure = recoveredFailure(events);
+		invocations.push({
+			id: JSON.stringify([first.traceTrackId, first.agent, first.agentId, first.traceId]),
+			agent: first.agent,
+			agentId: first.agentId,
+			traceId: first.traceId,
+			...(first.parentTraceId ? { parentTraceId: first.parentTraceId } : {}),
+			trackId: first.traceTrackId,
+			start: Date.parse(first.timestamp),
+			end: Date.parse(last.timestamp),
+			eventCount: events.length,
+			events: events.map(event => ({ event: event.event, timestamp: Date.parse(event.timestamp) })),
+			outcome,
+			...(delivery ? { effectiveDelivery: delivery } : {}),
+			...(lastFailure ? { lastFailure } : {}),
+			...(model ? { model } : {}),
+			...(usage ? { usage } : {}),
+		});
+	}
+	for (const events of groups.values()) {
+		const first = events[0];
+		if (!first || first.agent !== "memory") continue;
+		const sourceIds = new Set<string>();
+		for (const event of events) {
+			if (event.parentTraceId) sourceIds.add(event.parentTraceId);
+			if (Array.isArray(event.details?.sourceTraceIds)) {
+				for (const sourceTraceId of event.details.sourceTraceIds) {
+					if (typeof sourceTraceId === "string") sourceIds.add(sourceTraceId);
+				}
+			}
+		}
+		if (sourceIds.size === 0) continue;
+		const outcome = [...events]
+			.reverse()
+			.map(eventOutcome)
+			.find(value => value && value !== "in progress");
+		if (!outcome) continue;
+		for (const sourceTraceId of sourceIds) {
+			const source = invocations.find(
+				item =>
+					item.agent === "memory" &&
+					item.trackId === first.traceTrackId &&
+					item.traceId === sourceTraceId &&
+					groups
+						.get(JSON.stringify([item.trackId, item.agent, item.agentId, item.traceId]))
+						?.some(event => event.event === "queue.enqueue"),
+			);
+			if (!source) continue;
+			source.outcome = outcome;
+			source.linkedTraceIds = [...new Set([...(source.linkedTraceIds ?? []), first.traceId])];
+		}
+	}
+	return invocations.sort(
+		(a, b) => a.start - b.start || a.agent.localeCompare(b.agent) || a.traceId.localeCompare(b.traceId),
+	);
+}
+
+function publicAgentTraceEvent(event: AgentTraceRecordView): TraceAgentEvent {
+	const publicEvent: TraceAgentEvent = {
+		agent: event.agent,
+		agentId: event.agentId,
+		event: event.event,
+		traceId: event.traceId,
+		...(event.parentTraceId ? { parentTraceId: event.parentTraceId } : {}),
+		timestamp: event.timestamp,
+		sessionFile: event.sessionFile,
+		...(event.details ? { details: event.details } : {}),
+	};
+	if (!event.details || typeof event.details.workerTraceFile !== "string") return publicEvent;
+	const location = event.details.workerTraceFile.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 512);
+	const isRelativeLocation =
+		location.length > 0 &&
+		!path.isAbsolute(location) &&
+		!/^(?:[a-z]:|[\\/])/i.test(location) &&
+		!location.includes("://");
+	return {
+		...publicEvent,
+		details: {
+			...event.details,
+			workerTraceFile: isRelativeLocation ? location : "(non-relative location suppressed)",
+			workerTraceNotFollowed: true,
+		},
+	};
+}
+
 /**
  * Build the track for one transcript and recurse into its artifacts directory.
  * Appends tracks to `out` in DFS order and places subagent spans on parents.
@@ -796,10 +1154,10 @@ function linkChildTracks(scan: TrackScan, childrenById: ReadonlyMap<string, Trac
 // Public surface
 
 // Single-entry memo: the dashboard polls one open trace every 15s. Keyed on
-// the root file's mtime PLUS a fingerprint of the child-transcript SET under
-// the root's artifacts tree (one cheap readdir+stat walk, no parse). A
+// the root file's mtime PLUS a fingerprint of child transcripts and their
+// agent sidecars under the root's artifacts tree (readdir+stat, no parse). A
 // high-water mark alone is blind to deletions and to older-mtime
-// replacements, so the fingerprint encodes every child's (name, mtimeMs)
+// replacements, so the fingerprint encodes every child's (name, mtimeMs, size)
 // pair: any append, delete, rename, or content swap changes the key and the
 // memo misses. Membership diffs are bounded (depth + file count caps) so a
 // pathological artifacts tree cannot blow the key.
@@ -812,9 +1170,10 @@ interface TraceMemoEntry {
 let traceMemo: { file: string; entry: TraceMemoEntry } | undefined;
 
 /**
- * Fingerprint of the child-transcript set: per-directory file COUNT plus
- * sorted `name@mtimeMs` pairs, mirroring buildTrackTree's discovery (stats
- * only, no parse). The count makes an empty directory distinguishable from a
+ * Fingerprint of the session's child transcripts and paired agent sidecars:
+ * per-directory transcript COUNT, sorted `name@mtimeMs:size` pairs, and each
+ * sidecar's `mtimeMs:size`, mirroring buildTrackTree's discovery (stats only,
+ * no parse). The count makes an empty directory distinguishable from a
  * missing one and keeps renames visible. The walk is depth-capped; the raw
  * string still grows with child count, but the wire ETag hashes it, so a large
  * tree cannot inflate the request header. Best-effort: a raced gc deletion is
@@ -827,10 +1186,18 @@ async function childTranscriptsFingerprint(rootFile: string, depth = 0): Promise
 	try {
 		names = await fs.readdir(transcriptStem(rootFile));
 	} catch {
-		return "";
+		names = [];
 	}
 	names.sort();
 	const dir = transcriptStem(rootFile);
+	let sidecarStamp = "missing";
+	try {
+		const sidecar = await fs.lstat(path.join(dir, AGENT_TRACE_FILENAME));
+		sidecarStamp = sidecar.isFile() && !sidecar.isSymbolicLink() ? `${sidecar.mtimeMs}:${sidecar.size}` : "blocked";
+	} catch {
+		// Missing sidecars are normal; unreadable ones still force an ordinary
+		// read attempt in the builder rather than exposing an alternate path.
+	}
 	const transcriptNames = names.filter(name => name.endsWith(".jsonl") || name.endsWith(".jsonl.gz"));
 	const childParts = await Promise.all(
 		transcriptNames.map(async name => {
@@ -839,16 +1206,16 @@ async function childTranscriptsFingerprint(rootFile: string, depth = 0): Promise
 				const stat = await fs.stat(childFile);
 				// Recurse like the builder (nested subagents), without parsing.
 				const nested = await childTranscriptsFingerprint(childFile, depth + 1);
-				return nested ? `${name}@${stat.mtimeMs},${name}/{${nested}}` : `${name}@${stat.mtimeMs}`;
+				return `${name}@${stat.mtimeMs}:${stat.size},${name}/{${nested}}`;
 			} catch {
 				return `${name}@gone`;
 			}
 		}),
 	);
-	return [`n=${transcriptNames.length}`, ...childParts].join(",");
+	return [`trace=${sidecarStamp}`, `n=${transcriptNames.length}`, ...childParts].join(",");
 }
 
-/** Freshness of a root trace: root mtime+size plus the child-transcript set fingerprint. */
+/** Freshness of a root trace: root mtime+size plus child-transcript and agent-sidecar fingerprints. */
 export interface TraceFingerprint {
 	rootMtimeMs: number;
 	rootSize: number;
@@ -872,7 +1239,7 @@ export function traceEtagForFingerprint(fingerprint: TraceFingerprint): string {
 	return traceEtagKey(fingerprint.rootMtimeMs, fingerprint.rootSize, fingerprint.childFingerprint);
 }
 
-/** Stat the root and walk its child transcripts (readdir+stat, no parse). */
+/** Stat the root and walk its artifact transcripts and sidecars (readdir+stat, no parse). */
 async function readTraceFingerprint(resolved: string): Promise<TraceFingerprint> {
 	const stat = await fs.stat(resolved);
 	const childFingerprint = await childTranscriptsFingerprint(resolved);
@@ -924,9 +1291,12 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 	if (!rootScan) {
 		throw Object.assign(new Error(`ENOENT: session not found: ${resolved}`), { code: "ENOENT" });
 	}
+	const agentRecords = (await Promise.all(tracks.map(track => readAgentTraceRecords(track.file, track.id)))).flat();
+	const agentTraces = buildAgentInvocations(agentRecords);
 	// Re-collect the fingerprint AFTER the parse: a child append landing
 	// between the pre-build check and now would otherwise be baked into
-	// neither the trace nor the key.
+	// neither the trace nor the key. This includes every sidecar paired with
+	// a transcript already inside this session's artifact tree.
 	const childFingerprint = await childTranscriptsFingerprint(resolved);
 	// Root rewritten mid-build: same no-cache rule as the child race below.
 	const rootChanged = (await fs.stat(resolved).catch(() => null))?.mtimeMs !== rootMtimeMs;
@@ -945,6 +1315,7 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 		scans,
 		rootMtimeMs,
 		traceEtagKey(rootMtimeMs, rootSize, etagFingerprint),
+		agentTraces,
 	);
 	if (!raced && !rootChanged) {
 		traceMemo = {
@@ -1029,6 +1400,7 @@ function assembleSessionTrace(
 	scans: TrackScan[],
 	rootMtimeMs: number,
 	etag: string,
+	agentTraces: TraceAgentInvocation[] = [],
 ): SessionTrace {
 	rootScan.track.label = "Main";
 
@@ -1111,6 +1483,7 @@ function assembleSessionTrace(
 		mtimeMs: rootMtimeMs,
 		etag,
 		tracks,
+		agentTraces,
 		summary,
 	};
 }
@@ -1129,6 +1502,24 @@ export async function getTraceEntry(fileParam: string, entryId: string): Promise
 		if ("id" in entry && entry.id === entryId) return entry;
 	}
 	return null;
+}
+
+/** Fetch one session-local sidecar invocation on demand; worker paths are never opened. */
+export async function getSessionAgentTraceEvents(
+	fileParam: string,
+	agent: "advisor" | "memory",
+	agentId: string,
+	traceId: string,
+	trackId: string,
+): Promise<TraceAgentEvent[]> {
+	const rootTrace = await buildSessionTrace(fileParam);
+	const track = rootTrace.tracks.find(candidate => candidate.id === trackId);
+	if (!track) return [];
+	const records = await readAgentTraceRecords(track.file, track.id, {
+		includeDetails: true,
+		filter: { agent, agentId, traceId },
+	});
+	return records.map(publicAgentTraceEvent);
 }
 
 // ---------------------------------------------------------------------------

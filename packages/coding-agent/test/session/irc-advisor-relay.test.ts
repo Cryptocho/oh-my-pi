@@ -1,9 +1,12 @@
 import { afterEach, expect, it } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
+
+const MODEL = getBundledModel("openai", "gpt-4o-mini")!;
 
 function relay(body: string): CustomMessage {
 	return {
@@ -11,23 +14,24 @@ function relay(body: string): CustomMessage {
 		customType: "irc:relay",
 		content: `[IRC \`worker-a\` → \`worker-b\`]\n\n${body}`,
 		display: true,
-		details: { from: "worker-a", to: "worker-b", body },
+		details: { id: body, from: "worker-a", to: "worker-b", body },
 		attribution: "agent",
 		timestamp: 1,
 	};
 }
 
-it("adds subagent IRC relays to the next ordinary Main advisor prompt only", async () => {
+it("does not review or count peer-only IRC relays", async () => {
 	const advisorModel = createMockModel({ handler: { content: ["reviewed"] } });
 	const {
 		session,
 		agent,
 		mock: primaryModel,
 	} = createTestSession({
+		model: MODEL,
 		mock: { handler: { content: ["primary response"] } },
 		config: { advisorStreamFn: advisorModel.stream },
 	});
-	session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	session.settings.setModelRole("advisor", "openai/gpt-4o-mini");
 	expect(session.setAdvisorEnabled(true)).toBe(true);
 
 	const body =
@@ -43,7 +47,7 @@ it("adds subagent IRC relays to the next ordinary Main advisor prompt only", asy
 	expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
 	expect(advisorModel.calls).toHaveLength(1);
 	const firstPrompt = JSON.stringify(advisorModel.calls[0]?.context.messages);
-	expect(firstPrompt).toContain(body);
+	expect(firstPrompt).not.toContain(body);
 	expect(firstPrompt?.split("Main primary turn one").length).toBe(2);
 
 	// The observation is advisor-only: it is neither persisted in Main state nor
@@ -53,23 +57,23 @@ it("adds subagent IRC relays to the next ordinary Main advisor prompt only", asy
 	);
 	expect(JSON.stringify(primaryModel.calls)).not.toContain(body);
 
-	// A later ordinary update retains the advisor's historical context but does
-	// not append/replay the relay as a new update.
+	// A later ordinary update still cannot import the peer-only relay.
 	await session.prompt("Main primary turn two");
 	await session.waitForIdle();
 	expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
 	expect(advisorModel.calls).toHaveLength(2);
 	const secondPrompt = JSON.stringify(advisorModel.calls[1]?.context.messages);
-	expect(secondPrompt?.split(body).length).toBe(2);
+	expect(secondPrompt).not.toContain(body);
 });
 
-it("carries pending relays across advisor rebuilds but drops them on reset or disable", async () => {
+it("never carries peer-only relays across advisor rebuild, reset, or disable", async () => {
 	const advisorModel = createMockModel({ handler: { content: ["reviewed"] } });
 	const { session } = createTestSession({
+		model: MODEL,
 		mock: { handler: { content: ["primary response"] } },
 		config: { advisorStreamFn: advisorModel.stream },
 	});
-	session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	session.settings.setModelRole("advisor", "openai/gpt-4o-mini");
 	expect(session.setAdvisorEnabled(true)).toBe(true);
 
 	const rebuiltBody = "RELAY_CARRIED_THROUGH_REBUILD";
@@ -79,7 +83,7 @@ it("carries pending relays across advisor rebuilds but drops them on reset or di
 	await session.waitForIdle();
 	expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
 	expect(advisorModel.calls).toHaveLength(1);
-	expect(JSON.stringify(advisorModel.calls[0]?.context.messages)).toContain(rebuiltBody);
+	expect(JSON.stringify(advisorModel.calls[0]?.context.messages)).not.toContain(rebuiltBody);
 
 	const resetBody = "RELAY_DROPPED_BY_SESSION_RESET";
 	session.emitIrcRelayObservation(relay(resetBody));

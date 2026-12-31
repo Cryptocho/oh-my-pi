@@ -74,16 +74,18 @@ A classifier refusal by the advisor's primary model (for example Anthropic's `Re
 
 When no `WATCHDOG.yml` roster is present, the default advisor uses these settings from the Model tab:
 
-- `advisor.reviewMode` — review cadence: `turn` (default) reviews every primary turn; `agent-end` reviews only final yields.
+- `advisor.reviewMode` — review cadence: `turn` (default) reviews each eligible update; for top-level Main, each Main model turn and each actual inbound/outbound IRC event count toward `reviewInterval`. `agent-end` carries evidence forward and reviews at the run's final yield.
 - `advisor.reviewInterval` — review every Nth eligible update (default `1`). Skipped updates are captured as the primary saw them and sent with the next scheduled review.
 - `advisor.maxNotesPerUpdate` — maximum non-blocker advice notes accepted per advisor update (default `4`, range 1–32). Blockers are exempt.
-- `advisor.syncBacklog` — catch-up policy (default `off`); numeric thresholds are bounded, while `strict` waits without a wall-clock cap.
+- `advisor.syncBacklog` — ordinary catch-up policy (default `off`); numeric thresholds are bounded, while `strict` waits without a wall-clock cap.
 
 Edits to these settings apply to the running advisor at its next primary boundary without rebuilding it.
 
 Roster entries set their own cadence: an omitted `reviewMode` means `turn` and an omitted `reviewInterval` means `1`, regardless of the settings above. An omitted `syncBacklog` inherits `advisor.syncBacklog`, and an omitted `maxNotesPerUpdate` inherits the shared `WATCHDOG.yml` top-level value, then `advisor.maxNotesPerUpdate`. An explicit `syncBacklog: off` overrides a global `strict`.
 
 Rebuilding advisors (saving `/advisor configure`, model-role or context changes) keeps updates the cadence skipped: each rebuilt advisor receives them with its next scheduled review.
+
+When the advisor is enabled on top-level Main, each `Unpublished final candidate:` (a no-tool candidate awaiting user-facing publication) is reviewed once regardless of normal cadence. `off` skips ordinary waits, not this gate; a non-`strict` final wait is capped at 30 seconds. A failure, quota pause, or timeout does not block publication indefinitely, and `/trace` marks the candidate unreviewed or evidence gaps. A note at or above `advisor.continueSeverity` (default `concern`) rejects the candidate and returns merged corrections privately for up to three retries; lower-severity notes allow publication and remain visible as cards. This Main-only gate also applies to print-mode Main; subagents use their own yield contract.
 
 ### Headless runs
 
@@ -94,7 +96,7 @@ persisting `advisor.enabled`:
 omp -p --advisor "Review this task."
 ```
 
-While a primary prompt is running, eligible advisor notes can steer that run. After the final prompt settles, print mode preserves late advisor notes without starting hidden primary turns, sends updates the review cadence skipped (so an `agent-end` or interval reviewer still reviews the final answer), then waits up to ten minutes for final reviews before disposing the session. That wait covers a failing advisor's retries and [backup reviewer](#backup-reviewer) switch, so a review that fails on the advisor's model finishes on its fallback instead of being abandoned. Error exits use a 30-second drain budget so failed automation can terminate. An advisor whose catch-up policy is `strict` is waited on without either budget; aborts, halts, and quota pauses still end its wait. If a budget expires, or the advisor stops for good (halted or quota-paused), OMP logs the reviews that disposal will abandon; completed reviews retain their transcript and token/cost usage.
+While a primary prompt is running, eligible advisor notes can steer that run. After the final prompt settles, print mode preserves late advisor notes and drains additional undelivered backlog without starting hidden primary turns. This shutdown drain is separate from the Main publication gate above; it does not review a candidate that gate already covered. It waits up to ten minutes for pending reviews before disposing the session. That wait covers a failing advisor's retries and [backup reviewer](#backup-reviewer) switch, so a review that fails on the advisor's model finishes on its fallback instead of being abandoned. Error exits use a 30-second drain budget so failed automation can terminate. An advisor whose catch-up policy is `strict` is waited on without either budget; aborts, halts, and quota pauses still end its wait. If a budget expires, or the advisor stops for good (halted or quota-paused), OMP logs the reviews that disposal will abandon; completed reviews retain their transcript and token/cost usage.
 
 Slash commands:
 
@@ -105,7 +107,7 @@ Slash commands:
 | `/advisor off`       | Disable the advisor subsystem for this session and stop its runtimes. Session-scoped; not persisted to config.                        |
 | `/advisor status`    | Show each advisor's runtime state, model, context usage, token usage, and cost.                                                       |
 | `/advisor dump`      | In the TUI, copy the compact transcript (all active advisors when a roster is present) to the clipboard; other hosts return the text. |
-| `/advisor dump raw`  | Copy/return the full dump, including system prompt, tools, thinking, and calls.                                                       |
+| `/advisor dump raw`  | Copy/return the full dump, including system prompt, tools, any reasoning exposed to the advisor, and calls.                             |
 | `/advisor configure` | Open the interactive TUI editor for project- or user-level `WATCHDOG.yml`. Non-TUI command hosts report that the editor is TUI-only.  |
 
 To pick up changes made outside the editor, run `/advisor off` then `/advisor on`. Enabling reloads the `WATCHDOG.yml` roster and its imported instruction files from disk.
@@ -116,11 +118,11 @@ Entries left at `no_model` during startup are retried after background model dis
 
 ## What the advisor sees
 
-At each primary update, `AdvisorRuntime` receives only the new transcript delta since its previous update. Deltas are rendered with reasoning, tool intent, watched-role markers, and expanded primary constraint context, so advisors can review assistant reasoning as well as user-visible text, tool calls, and tool results. Provider-bound messages and tool arguments/results are passed through the session secret obfuscator before reaching the advisor model.
+At each update, `AdvisorRuntime` receives the new transcript delta since its previous update. Main reviews also receive actual inbound/outbound IRC, visible assistant interim text, tool `i` intent and full arguments/assignments, agent messages, and the same post-Spotlight tool results Main sees. Role context includes role responsibilities and actual dispatch. Reasoning is included only when present and exposed by the model and `includeReasoning`; do not assume hidden reasoning is available. Provider-bound messages and tool arguments/results are passed through the session secret obfuscator before reaching the advisor model. If the assembled context exceeds the model window, evidence is reduced and `/trace` marks gaps; missing or truncated content is not evidence of absence.
 
 Most hidden `custom` messages collapse to a one-line summary in the delta. The primary agent's injected constraint context is instead rendered verbatim inside an XML-escaped `<primary-context kind="…">` wrapper, while repeated copies are deduplicated. Advisors also receive the primary's discovered project context files (`AGENTS.md` and related standing instructions) in a `<project-context>` system-prompt block and the active memory backend's shared developer instructions. Those instructions do not grant tools; explicit tool lists remain unchanged. If the session cwd is outside Git with exactly one direct child repository, an additional watchdog block tells the advisor which child is the active project.
 
-Advisor messages already injected into the primary transcript are filtered out before the next delta is rendered. This prevents the advisor from recursively reviewing its own advice.
+Advisor messages already injected into the primary transcript are filtered out before the next delta is rendered. This prevents the advisor from recursively reviewing its own advice. Use `/trace` to open the session in TraceView and inspect advisor review/delivery events, including unreviewed candidates and evidence gaps.
 
 When the primary transcript is rewritten, the advisor runtime is reset:
 
@@ -130,6 +132,8 @@ When the primary transcript is rewritten, the advisor runtime is reset:
 - context-maintenance re-prime when the advisor's own context cannot fit
 
 Reset clears the advisor's private in-memory transcript and rewinds its cursor. The next advisor update replays the current bounded primary transcript instead of continuing from stale pre-rewrite context.
+
+Each advisor also has a private, branch-scoped `advisor_working_note`, separate from transcript evidence and Main/global notes. On a `Pre-compaction:` update, replace or clear it only when continuity needs it, using unresolved commitments and evidence tied to their sources and corrections that are not already covered. This is a continuity aid, not evidence or a final candidate; verify facts against the current visible transcript. It is restored for the current branch after continuation/compaction; do not append history or rewrite it without new uncovered evidence.
 
 When the advisor is enabled mid-session, the cursor seeds to the current primary transcript length. That avoids replaying the whole old conversation on the first enabled turn.
 
@@ -167,7 +171,7 @@ When you deliberately interrupt the agent (Esc, or a cancel from ACP, RPC, or th
 
 A normal yield the agent drove itself is treated differently from a deliberate interrupt, but it is not a blanket "always steers and resumes". The loop state and completed turn first determine the normal delivery path:
 
-- **While the loop is still streaming**, blockers can steer into the live turn. Nits and concerns from an in-progress review remain deferred until a final boundary.
+- **While the loop is still streaming**, a concrete WIP concern can be emitted immediately: blockers steer into the live turn, while other notes ride asides to the next safe boundary rather than waiting for terminal. Unfinished work alone is not a blocker.
 - **Once the loop has yielded and gone idle**, delivery keys on how the turn ended:
    - If the primary's tail is a **terminal text answer with no queued work**, `advisor.continueSeverity` (default `concern`) decides: a note at or above it requests one continuation; a note below it is preserved as a visible card at the end of the transcript rather than waking the agent to restate a completed turn (#4840), and reaches the agent with your next message. All stop, cooldown, and client constraints still apply; a continuation they block is preserved as a card.
    - Otherwise (the agent yielded mid-work, no terminal answer), an idle `concern`/`blocker` normally triggers a fresh turn so the advice is acted on immediately.
@@ -180,7 +184,7 @@ So the advisor can steer and resume a run the agent ended on its own **while it 
 
 `advisor.immuneTurns` limits concern interruption frequency independently of review cadence. After the advisor successfully delivers a `concern` or `blocker` through the steering channel, later concerns are routed as non-interrupting asides until the configured number of primary turns has completed. Tool-loop continuations count toward that cooldown even for an `agent-end` reviewer. The default is `3`. Blockers are exempt from this cooldown, but still obey preservation constraints such as deliberate interrupts. `nit` notes are unchanged.
 
-While an advisor update reviews work still in progress, `AdviseTool` defers `nit` and `concern` calls until a final boundary; only a `blocker` may interrupt partial work. Deferred notes pass the emission guard before reservation. A higher-severity note may displace a pending lower-severity note from the same review, but cannot displace notes from earlier reviews or retract routed advice. A final boundary flushes pending notes even when cadence skips a new review, without resetting the current review's budget.
+While an advisor update reviews work still in progress, `AdviseTool` runs notes through the emission guard; non-blockers are delivered as asides at the next safe boundary, while a blocker may steer immediately. A higher-severity note may displace a pending lower-severity note from the same review, but cannot displace notes from earlier reviews or retract routed advice. A final boundary flushes pending notes even when cadence skips a new review, without resetting the current review's budget.
 
 ### Emission guard
 
@@ -371,11 +375,11 @@ Fields:
 - `advisors[].enabled`: optional per-advisor switch, default `true`. `false` leaves the advisor visible as paused in status/configuration.
 - `advisors[].model`: optional model selector with optional `:level` thinking suffix (e.g. `x-ai/grok-code-fast:high`). Omitted → the advisor uses `modelRoles.advisor`.
 - `advisors[].tools`: optional list of built-in tool names to grant. Omitted → `read`/`grep`/`glob`; explicit `[]` → no investigative tools. Any name in [`BUILTIN_TOOL_NAMES`](../packages/coding-agent/src/tools/builtin-names.ts) is accepted, including mutating tools. Legacy aliases (`search`→`grep`, `find`→`glob`) are normalized. Unknown names are dropped with a warning; if that leaves a nonempty input with no valid names, the implementation currently treats the result as omitted and uses the default subset.
-- `advisors[].reviewMode`: optional cadence mode. `turn` (default) reviews every primary turn — every tool-call round, including `willContinue: true` tool-loop continuations; `agent-end` reviews only final yields where `willContinue` is not true, i.e. once per run.
+- `advisors[].reviewMode`: optional cadence mode. For top-level Main, `turn` (default) counts each Main model turn and actual inbound/outbound IRC event; `agent-end` retains evidence and reviews at the run's final yield. An advised subagent uses its own session's turn/final-yield cadence.
 - `advisors[].reviewInterval`: optional positive safe integer (at most `9007199254740991`), default `1`. Reviews every Nth eligible update; skipped updates accumulate and are sent in the next scheduled review. For a review every Nth completed run, combine `reviewMode: agent-end` with this field. Deferred advice still becomes eligible for delivery at final boundaries even when cadence skips that review.
-- `advisors[].syncBacklog`: optional `off`, `1`, `3`, `5`, or `strict`. Numeric thresholds may be unquoted YAML numbers. Omitted → inherit the current global `advisor.syncBacklog`; explicit `off` always disables waiting for this advisor. The editor shows the effective policy and offers `inherit` to remove an override.
+- `advisors[].syncBacklog`: optional `off`, `1`, `3`, `5`, or `strict`. Numeric thresholds may be unquoted YAML numbers. Omitted → inherit the current global `advisor.syncBacklog`; explicit `off` disables ordinary backlog waits, not the top-level Main final-candidate gate. The editor shows the effective policy and offers `inherit` to remove an override.
 - `advisors[].scope`: optional `main`, `subagent`, or `all` (default `all`). Restricts which session kinds build this advisor: `main` attaches only to the top-level session, while `subagent` attaches only to advised spawned subagent sessions.
-- `advisors[].includeReasoning`: optional boolean, default `true`. When `false`, assistant `_thinking:_` blocks from the primary transcript are omitted from deltas sent to this advisor so reviews evaluate observable actions, tool I/O, and outputs without anchoring on the primary model's chain-of-thought.
+- `advisors[].includeReasoning`: optional boolean, default `true`. When `false`, assistant `_thinking:_` blocks present in the primary transcript are omitted from deltas. The setting does not guarantee that a provider/model exposes reasoning; do not assume hidden reasoning is available.
 - `maxNotesPerUpdate` (top level or per advisor): accepted non-blocker notes per prompt update, default `4`. A per-advisor value overrides the top-level value, which overrides the `advisor.maxNotesPerUpdate` setting.
 - `advisors[].instructions`: this advisor's specialization, appended after the shared baseline. Both instruction fields expand `@path` imports like `WATCHDOG.md`.
 
@@ -396,7 +400,7 @@ Subagents run unadvised by default; advisors are opted in **per agent** instead 
 
 The legacy `advisor.subagents: true` setting migrates to `task.agentAdvisor: { task: "on" }` — the bundled generic `task` agent keeps its advisor, other agents start unadvised.
 
-An advised subagent session builds its own advisor subsystem with the same settings/model-role resolution (an explicit pattern lands on the spawned session's `modelRoles.advisor`), then reruns both `WATCHDOG.md` and `WATCHDOG.yml` discovery for that subagent session's `cwd` and agent directory. Subagent advisors remain isolated from the subagent's primary tool session in the same way the main advisor is isolated from the main agent.
+An advised subagent session builds its own advisor subsystem with the same settings/model-role resolution (an explicit pattern lands on the spawned session's `modelRoles.advisor`), then reruns both `WATCHDOG.md` and `WATCHDOG.yml` discovery for that subagent session's `cwd` and agent directory. Subagent advisors remain isolated from the subagent's primary tool session in the same way the main advisor is isolated from the main agent. The Main unpublished-candidate gate does not apply to subagent outputs; each subagent follows its own yield contract.
 
 ## Cost and context behavior
 

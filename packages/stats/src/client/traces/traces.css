@@ -224,6 +224,153 @@
 	background: var(--hover);
 }
 
+/* Compact session-local Memory/Advisor invocations; full evidence stays in the drawer. */
+.agent-trace-list {
+	display: flex;
+	flex-direction: column;
+	max-height: 360px;
+	overflow-y: auto;
+}
+
+.agent-trace-row {
+	display: block;
+	width: 100%;
+	padding: 10px 0;
+	background: transparent;
+	border: 0;
+	border-bottom: 1px solid var(--line-1);
+	color: inherit;
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+
+.agent-trace-row:last-child {
+	border-bottom: 0;
+}
+
+.agent-trace-row:hover,
+.agent-trace-row:focus-visible {
+	background: var(--hover);
+	outline: none;
+}
+
+.agent-trace-row-main {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	min-width: 0;
+}
+
+.agent-trace-title,
+.agent-trace-meta {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+	min-width: 0;
+}
+
+.agent-trace-name {
+	font-weight: 600;
+	color: var(--ink-1);
+}
+
+.agent-trace-id {
+	max-width: 280px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--ink-3);
+	font-size: 11px;
+}
+
+.agent-trace-meta,
+.agent-trace-events {
+	color: var(--ink-3);
+	font-size: 11px;
+}
+
+.agent-trace-events {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.agent-trace-rail {
+	position: relative;
+	display: block;
+	width: 100%;
+	height: 4px;
+	margin-top: 2px;
+	border-radius: 99px;
+	background: var(--line-1);
+}
+
+.agent-trace-bar {
+	position: absolute;
+	top: 0;
+	height: 100%;
+	border-radius: inherit;
+	background: var(--chart-secondary);
+}
+
+.agent-trace-drawer {
+	gap: 14px;
+}
+
+.agent-trace-note {
+	margin: 0;
+	font-size: 12px;
+}
+
+.agent-trace-event-list,
+.agent-trace-detail-stack {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.agent-trace-text {
+	max-height: 320px;
+	overflow: auto;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.agent-trace-raw > summary {
+	cursor: pointer;
+	color: var(--ink-2);
+	font-size: 12px;
+}
+
+.agent-trace-event {
+	min-width: 0;
+	padding-top: 10px;
+	border-top: 1px solid var(--line-1);
+}
+
+.agent-trace-event > header {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 12px;
+	font-size: 12px;
+}
+
+.agent-trace-event > header time {
+	flex: 0 0 auto;
+	color: var(--ink-3);
+	font-size: 11px;
+}
+
+.agent-trace-json {
+	max-height: 420px;
+	overflow: auto;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
 .traces-row:focus-visible {
 	outline: 2px solid var(--focus);
 	outline-offset: -2px;

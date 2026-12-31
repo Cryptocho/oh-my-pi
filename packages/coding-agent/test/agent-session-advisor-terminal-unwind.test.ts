@@ -2,11 +2,12 @@ import { afterEach, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { createTestRegistry, disposeTestSessions, onDispose, sonnet } from "./helpers/t-agent-session-7";
+import { createTestRegistry, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
 
@@ -43,7 +44,11 @@ function advisorSession(options: AdvisorSessionOptions) {
 	};
 	const agent = new Agent({
 		getApiKey: () => "test-key",
-		initialState: { model: sonnet(), systemPrompt: ["terminal unwind regression"], tools: [step] },
+		initialState: {
+			model: getBundledModel("openai", "gpt-4o-mini")!,
+			systemPrompt: ["terminal unwind regression"],
+			tools: [step],
+		},
 		convertToLlm,
 		streamFn: primaryMock.stream,
 	});
@@ -58,12 +63,15 @@ function advisorSession(options: AdvisorSessionOptions) {
 			await options.onTerminalTurnEnd();
 		});
 	const settings = Settings.isolated({ "advisor.syncBacklog": "off", ...options.settings });
-	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	settings.setModelRole("advisor", "openai/gpt-4o-mini");
 	const session = new AgentSession({
 		agent,
+		// Only a subagent can still unwind a terminal answer without waiting for
+		// the review. Main's publication gate is covered in advisor-main-review.
+		agentKind: "sub",
 		sessionManager: SessionManager.inMemory(),
 		settings,
-		modelRegistry: createTestRegistry().modelRegistry,
+		modelRegistry: createTestRegistry("openai").modelRegistry,
 		advisorStreamFn: advisorMock.stream,
 	});
 	onDispose(() => session.dispose());
@@ -95,7 +103,7 @@ const cases: Case[] = [
 	["blocker", {}, "concern", true],
 ];
 
-it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async (severity, settings, live, stop) => {
+it.each(cases)("subagent: late %s advice (%j), live %p, stop %p", async (severity, settings, live, stop) => {
 	const terminalCalls = live === undefined ? 2 : stop ? 3 : 4;
 	const marker = `LIVE_${live}_MARKER`;
 	const review = hold({

@@ -6,6 +6,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelRoleAlias } from "../config/model-roles";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
+import type { AgentTraceRecorder, AgentTraceValue } from "../session/agent-trace-recorder";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import editorChunkInputTemplate from "../prompts/memories/editor_chunk_input.md" with { type: "text" };
@@ -38,6 +39,8 @@ export interface MemoryEditorOptions {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sessionId: string;
+	trace?: AgentTraceRecorder;
+	agentId?: string;
 }
 
 /**
@@ -46,8 +49,14 @@ export interface MemoryEditorOptions {
  * Every request contains only this document and its scoped changes; it does not
  * inherit a Main session's messages, tools, or other memory documents.
  */
-export function createMemoryEditor({ settings, modelRegistry, sessionId }: MemoryEditorOptions): MemoryEditor {
-	return async (scope, current, changes, signal, memoryName) => {
+export function createMemoryEditor({
+	settings,
+	modelRegistry,
+	sessionId,
+	trace,
+	agentId = sessionId,
+}: MemoryEditorOptions): MemoryEditor {
+	return async (scope, current, changes, signal, memoryName, batch) => {
 		signal.throwIfAborted();
 		if (scope !== "global" && scope !== "project") {
 			throw new TypeError("Memory editor received an invalid scope");
@@ -84,6 +93,8 @@ export function createMemoryEditor({ settings, modelRegistry, sessionId }: Memor
 		const modelMaxTokens = model.maxTokens !== null && model.maxTokens > 0 ? model.maxTokens : MAX_OUTPUT_TOKENS;
 		const memoryIdentity = memoryName === undefined ? "" : `:${normalizeMemoryName(memoryName)}`;
 		const requestSessionId = `${sessionId}:memory:${scope}${memoryIdentity}`;
+		const traceId = batch?.batchId ?? crypto.randomUUID();
+		const batchTrace = batch?.traceSuppressed ? undefined : (batch?.trace ?? trace);
 		const tokenizer = new Tokenizer(model);
 		const maxChunkTokens = Math.min(MAX_CHUNK_OUTPUT_TOKENS, modelMaxTokens, Math.floor(contextWindow / 4));
 		if (maxChunkTokens < 512) {
@@ -110,32 +121,98 @@ export function createMemoryEditor({ settings, modelRegistry, sessionId }: Memor
 				);
 			}
 			requestCount++;
-
-			const response = await completeSimple(
-				model,
-				{
-					systemPrompt: [systemPrompt],
-					messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
-				},
-				{
-					apiKey: modelRegistry.resolver(model, sessionId),
-					sessionId: requestSessionId,
+			const requestId = `${traceId}:model:${requestCount}`;
+			const reasoning = clampThinkingLevelForModel(model, requestedReasoning);
+			if (batchTrace) {
+				const traceDetails: Record<string, AgentTraceValue> = {
+					requestId,
+					scope,
+					model: `${model.provider}/${model.id}`,
+					systemPrompt: redactMemorySecrets(systemPrompt),
+					userPrompt: redactMemorySecrets(input),
 					maxTokens,
-					reasoning: clampThinkingLevelForModel(model, requestedReasoning),
+					...(batch
+						? {
+								batchId: batch.batchId,
+								attempt: batch.attempt,
+								sources: batch.sources.map(source => ({
+									changeId: source.changeId,
+									...(source.sessionId ? { sessionId: source.sessionId } : {}),
+									...(source.sessionFile ? { sessionFile: source.sessionFile } : {}),
+									...(source.toolCallId ? { toolCallId: source.toolCallId } : {}),
+									...(source.traceId ? { traceId: source.traceId } : {}),
+								})),
+							}
+						: {}),
+					...(reasoning ? { reasoning } : {}),
 					...(disableReasoning ? { disableReasoning: true } : {}),
-					signal,
-				},
-			);
+				};
+				batchTrace.record({
+					agent: "memory",
+					agentId,
+					event: "model.request",
+					traceId,
+					details: traceDetails,
+				});
+			}
+
+			let response;
+			try {
+				response = await completeSimple(
+					model,
+					{
+						systemPrompt: [systemPrompt],
+						messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
+					},
+					{
+						apiKey: modelRegistry.resolver(model, sessionId),
+						sessionId: requestSessionId,
+						maxTokens,
+						reasoning,
+						...(disableReasoning ? { disableReasoning: true } : {}),
+						signal,
+					},
+				);
+			} catch (error) {
+				if (batchTrace) {
+					batchTrace.record({
+						agent: "memory",
+						agentId,
+						event: "model.error",
+						traceId,
+						details: {
+							requestId,
+							outcome: signal.aborted ? "cancelled" : "error",
+							error: redactMemorySecrets(String(error)),
+						},
+					});
+				}
+				throw error;
+			}
+			const responseText = response.content
+				.filter((block): block is { type: "text"; text: string } => block.type === "text")
+				.map(block => block.text)
+				.join("\n");
+			if (batchTrace) {
+				batchTrace.record({
+					agent: "memory",
+					agentId,
+					event: "model.response",
+					traceId,
+					details: {
+						requestId,
+						stopReason: response.stopReason,
+						response: redactMemorySecrets(responseText),
+						usage: response.usage as unknown as AgentTraceValue,
+					},
+				});
+			}
 			if (response.stopReason !== "stop") {
 				throw new Error(
 					`Memory editor returned an incomplete response (${response.stopReason}); no changes were saved`,
 				);
 			}
-			const markdown = response.content
-				.filter((block): block is { type: "text"; text: string } => block.type === "text")
-				.map(block => block.text)
-				.join("\n")
-				.trim();
+			const markdown = responseText.trim();
 			if (!markdown) {
 				throw new Error("Memory editor returned an empty document; no changes were saved");
 			}

@@ -31,6 +31,7 @@ import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" wit
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
 import { replaceFileAtomically } from "../utils/atomic-file";
+import { AGENT_TRACE_FILENAME } from "./agent-trace-recorder";
 import { BLOB_HASH_RE, BlobStore } from "./blob-store";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
@@ -234,6 +235,9 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
 		}
 		entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 		for (const entry of entries) {
+			// Trace sidecars contain redacted private prompts and visible output;
+			// normal session-transfer archives do not carry them to another host.
+			if (entry.name === AGENT_TRACE_FILENAME) continue;
 			const child = relative ? `${relative}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) await walk(child);
 			else if (entry.isFile()) files.push(child);

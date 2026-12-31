@@ -7,6 +7,7 @@ import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/setti
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { memoryDocumentPath } from "@oh-my-pi/pi-coding-agent/memories/documents";
+import { AGENT_TRACE_FILENAME, AgentTraceRecorder } from "@oh-my-pi/pi-coding-agent/session/agent-trace-recorder";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 let temp: TempDir;
@@ -91,6 +92,112 @@ describe("local LearnTool", () => {
 			expect(global?.memory).toBe("This cross-project preference is durable.");
 		} finally {
 			stop();
+		}
+	});
+
+	it("traces repeated learns as applied then no-op and links the source session to a remote worker trace", async () => {
+		const sourceSessionFile = temp.join("source.jsonl");
+		const workerSessionFile = temp.join("worker.jsonl");
+		const current = {
+			...session(),
+			getSessionFile: () => sourceSessionFile,
+			getSessionId: () => "origin-session",
+		};
+		const workerTrace = new AgentTraceRecorder(() => workerSessionFile);
+		const stop = startMemoryQueue(
+			agentDir,
+			cwd,
+			async (_scope, document, changes) => {
+				const lesson = changes[0]!.memory.trim();
+				return document.includes(lesson) ? document : `${document}${document ? "\n" : ""}${lesson}\n`;
+			},
+			{
+				trace: workerTrace,
+				agentId: "memory-worker",
+				traceSessionFile: () => workerSessionFile,
+			},
+		);
+		try {
+			const tool = new LearnTool(current);
+			const lesson = "Prefer compact durable memory facts.";
+			await tool.execute("learn-first", { memory: lesson, scope: "project" });
+			const projectPath = memoryDocumentPath(agentDir, cwd, "project");
+			await withTimeout(
+				(async () => {
+					while (
+						(await Bun.file(projectPath)
+							.text()
+							.catch(() => "")) !== `${lesson}\n`
+					)
+						await Bun.sleep(10);
+				})(),
+				3_000,
+				"the first lesson was not applied",
+			);
+			await tool.execute("learn-repeat", { memory: lesson, scope: "project" });
+
+			cfgMemoryBackend.override(current.settings, "off");
+			await expect(
+				tool.execute("learn-rejected", { memory: "This must not be queued.", scope: "project" }),
+			).rejects.toThrow(/local memory is disabled/i);
+
+			const workerTracePath = temp.join("worker", AGENT_TRACE_FILENAME);
+			await withTimeout(
+				(async () => {
+					while (
+						!(
+							await Bun.file(workerTracePath)
+								.text()
+								.catch(() => "")
+						).includes('"outcome":"no-op"')
+					) {
+						await Bun.sleep(10);
+					}
+				})(),
+				3_000,
+				"the repeated lesson should be recorded as a no-op",
+			);
+			await workerTrace.close();
+			const workerRecords = (await Bun.file(workerTracePath).text())
+				.trim()
+				.split("\n")
+				.map(line => JSON.parse(line));
+			expect(workerRecords).toContainEqual(
+				expect.objectContaining({
+					event: "queue.commit",
+					details: expect.objectContaining({ outcome: "applied" }),
+				}),
+			);
+			expect(workerRecords).toContainEqual(
+				expect.objectContaining({ event: "queue.commit", details: expect.objectContaining({ outcome: "no-op" }) }),
+			);
+
+			const sourceTracePath = temp.join("source", AGENT_TRACE_FILENAME);
+			await withTimeout(
+				(async () => {
+					while (
+						!(
+							await Bun.file(sourceTracePath)
+								.text()
+								.catch(() => "")
+						).includes('"event":"queue.trace-link"')
+					) {
+						await Bun.sleep(10);
+					}
+				})(),
+				3_000,
+				"the source session should receive the worker trace link",
+			);
+			const sourceText = await Bun.file(sourceTracePath).text();
+			expect(sourceText).toContain('"event":"queue.enqueue"');
+			expect(sourceText).toContain('"event":"queue.reject"');
+			expect(sourceText).toContain('"event":"queue.trace-link"');
+			expect(sourceText).toContain("../worker/__agent-trace.ndjson");
+			expect(sourceText).not.toContain(lesson);
+			expect(sourceText).not.toContain("This must not be queued");
+		} finally {
+			stop();
+			await workerTrace.close();
 		}
 	});
 

@@ -544,113 +544,28 @@ describe("advisor", () => {
 			expect(delivered).toHaveLength(4);
 		});
 
-		it("defers non-blockers per update and flushes the backlog on the next completed update", async () => {
+		it("immediately reports WIP findings to the host for safe routing", async () => {
 			const { tool, delivered, say } = adviseHarness();
 			const note = "The result still needs a focused regression test.";
 			tool.beginUpdate(true);
-			expect(await say(note)).toContain("Queued for the end of the turn");
-			await say(note);
-			await say("A destructive command is running.", "blocker");
-			expect(delivered).toEqual([{ note: "A destructive command is running.", severity: "blocker" }]);
-
-			tool.beginUpdate(true);
-			await say("Minor naming cleanup.", "nit");
-			await say("Minor   naming cleanup.", "concern");
-			tool.beginUpdate(false);
-			expect(delivered.slice(1)).toEqual([
-				{ note, severity: "concern" },
-				{ note: "Minor naming cleanup.", severity: "concern" },
-			]);
-			await say(note);
-			expect(delivered).toHaveLength(3);
+			expect(await say(note)).toContain("Delivered.");
+			expect(delivered).toEqual([{ note, severity: "concern" }]);
 		});
 
-		it("flushes every deferred concern past the per-update budget on a late catch-up (#10271)", async () => {
-			const { tool, notes, say } = adviseHarness();
-			const concerns = ["Scope navigation.", "BFS has no pill controls.", "Dispatched KeyboardEvent is untrusted."];
-			for (const note of concerns) {
-				tool.beginUpdate(true);
-				await say(note);
-			}
-			expect(notes()).toEqual([]);
-			tool.beginUpdate(false);
-			expect(notes()).toEqual(concerns);
-		});
-
-		it("drops in-progress notes past the budget without promising delivery (#3520)", async () => {
+		it("applies the same per-update budget to WIP findings while exempting blockers", async () => {
 			const { tool, notes, say } = adviseHarness(1);
 			tool.beginUpdate(true);
-			expect(await say("First mid-turn concern.")).toContain("Queued for the end of the turn");
-			for (const note of ["Second mid-turn concern.", "Third mid-turn concern."]) {
-				const text = await say(note);
-				expect(text).toContain("Dropped:");
-				expect(text).toContain("budget");
-				expect(text).not.toContain("delivered automatically");
-				expect(text).not.toContain("queued");
-			}
-			tool.beginUpdate(false);
-			expect(notes()).toEqual(["First mid-turn concern."]);
+			expect(await say("First mid-turn concern.")).toContain("Delivered.");
+			expect(await say("Second mid-turn concern.")).toContain("budget");
+			expect(await say("The write path is broken.", "blocker")).toContain("Delivered.");
+			expect(notes()).toEqual(["First mid-turn concern.", "The write path is broken."]);
 		});
 
-		it("lets a concern displace a pending nit of the same update while blockers deliver live", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			await say("Nit: rename the helper.", "nit");
-			await say("Concern: the helper drops the lock early.");
-			await say("Blocker: the write path is broken.", "blocker");
-			expect(delivered).toEqual([{ note: "Blocker: the write path is broken.", severity: "blocker" }]);
-			tool.beginUpdate(false);
-			expect(delivered[1]).toEqual({ note: "Concern: the helper drops the lock early.", severity: "concern" });
-			expect(delivered).toHaveLength(2);
-		});
-
-		it("keeps a prior update's pending reservation when the current update displaces its own", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			await say("Nit from the first review.", "nit");
-			tool.beginUpdate(true);
-			await say("Nit from the second review.", "nit");
-			expect(await say("Concern from the second review.")).toContain("Queued for the end of the turn");
-			tool.beginUpdate(false);
-			expect(delivered).toEqual([
-				{ note: "Nit from the first review.", severity: "nit" },
-				{ note: "Concern from the second review.", severity: "concern" },
-			]);
-		});
-
-		it("evicts the lowest-rank pending note at capacity", async () => {
-			const { tool, notes, say } = adviseHarness(3);
-			tool.beginUpdate(true);
-			await say("Nit: naming.", "nit");
-			await say("Nit: formatting.", "nit");
-			await say("Concern: lock leak.");
-			await say("Concern: null deref.");
-			tool.beginUpdate(false);
-			expect(notes()).toHaveLength(3);
-			expect(notes()).toEqual(expect.arrayContaining(["Concern: lock leak.", "Concern: null deref."]));
-			expect(notes().filter(n => n.startsWith("Nit:"))).toHaveLength(1);
-		});
-
-		it("rate-limits an equal-rank newcomer after a pending note escalates in place", async () => {
-			const { tool, delivered, say } = adviseHarness(2);
-			tool.beginUpdate(true);
-			await say("Issue A.", "nit");
-			await say("Issue A.");
-			await say("Issue B.");
-			expect(await say("Issue C.")).toContain("Dropped:");
-			tool.beginUpdate(false);
-			expect(delivered).toEqual([
-				{ note: "Issue A.", severity: "concern" },
-				{ note: "Issue B.", severity: "concern" },
-			]);
-		});
-
-		it("does not let a suppressed phrase burn the deferred slot ahead of a real concern", async () => {
+		it("does not let a suppressed phrase burn the WIP update budget", async () => {
 			const { tool, notes, say } = adviseHarness(1);
 			tool.beginUpdate(true);
 			expect(await say("Stop.")).toContain("nothing actionable");
 			await say("The migration drops the users table without a backup.");
-			tool.beginUpdate(false);
 			expect(notes()).toEqual(["The migration drops the users table without a backup."]);
 		});
 
@@ -667,41 +582,86 @@ describe("advisor", () => {
 			expect(delivered).toEqual([{ note: "First live nit.", severity: "nit" }]);
 		});
 
-		it("delivers a blocker escalation of a reserved note live and does not re-flush the reservation", async () => {
+		it("delivers a blocker escalation of an already routed note", async () => {
 			const { tool, delivered, say } = adviseHarness(1);
 			const escalated = { note: "THE MIGRATION DROPS THE USERS TABLE WITHOUT A BACKUP!", severity: "blocker" };
 			tool.beginUpdate(true);
 			await say("The migration drops the users table without a backup.");
-			expect(delivered).toEqual([]);
+			expect(delivered).toEqual([
+				{ note: "The migration drops the users table without a backup.", severity: "concern" },
+			]);
 			tool.beginUpdate(true);
 			await say(escalated.note, "blocker");
-			expect(delivered).toEqual([escalated]);
-			tool.beginUpdate(false);
-			expect(delivered).toEqual([escalated]);
+			expect(delivered).toEqual([
+				{ note: "The migration drops the users table without a backup.", severity: "concern" },
+				escalated,
+			]);
 		});
 
-		it("flushDeferredNotes delivers the backlog without resetting the update budget", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
+		it("keeps flushDeferredNotes as a harmless compatibility hook", async () => {
+			const { tool, delivered, say } = adviseHarness();
 			tool.beginUpdate(true);
-			await say("Nit held behind the turn.", "nit");
+			await say("Finding sent for host routing.", "nit");
 			tool.flushDeferredNotes();
-			expect(delivered).toEqual([{ note: "Nit held behind the turn.", severity: "nit" }]);
-			expect(await say("Concern after the flush.")).toContain("budget");
-			expect(delivered).toHaveLength(1);
-			tool.beginUpdate(false);
-			await say("Concern after the flush.");
-			expect(delivered).toHaveLength(2);
+			expect(delivered).toEqual([{ note: "Finding sent for host routing.", severity: "nit" }]);
 		});
 
-		it("resetDeliveredNotes resets the guard and the pending backlog together", async () => {
+		it("resetDeliveredNotes allows a discarded delivery to be raised in a fresh conversation", async () => {
 			const { tool, notes, say } = adviseHarness(1);
 			tool.beginUpdate(true);
-			await say("Queued but never flushed.");
+			await say("Finding from the old conversation.");
+			expect(notes()).toEqual(["Finding from the old conversation."]);
 			tool.resetDeliveredNotes();
 			tool.flushDeferredNotes();
-			expect(notes()).toEqual([]);
-			await say("Queued but never flushed.");
-			expect(notes()).toEqual(["Queued but never flushed."]);
+			await say("Finding after reset.");
+			expect(notes()).toEqual(["Finding from the old conversation.", "Finding after reset."]);
+		});
+
+		it("releases only the exact dropped admission, even after update rollover or escalation", async () => {
+			const delivered: string[] = [];
+			const releases = new Map<string, () => void>();
+			const tool = new AdviseTool((note, _severity, _turn, releaseIfDropped) => {
+				delivered.push(note);
+				if (releaseIfDropped) releases.set(note, releaseIfDropped);
+			});
+			tool.beginUpdate(true, 1, "decision-1");
+			await tool.execute("tc-1", { note: "First dropped finding." });
+			tool.beginUpdate(false, 2, "decision-2");
+			releases.get("First dropped finding.")?.();
+			await tool.execute("tc-2", { note: "First dropped finding." });
+			await tool.execute("tc-3", { note: "Finding escalated after delivery.", severity: "concern" });
+			const releaseConcern = releases.get("Finding escalated after delivery.");
+			await tool.execute("tc-4", { note: "Finding escalated after delivery.", severity: "blocker" });
+			releaseConcern?.();
+			expect(
+				(await tool.execute("tc-5", { note: "Finding escalated after delivery.", severity: "blocker" })).content,
+			).toEqual([{ type: "text", text: "Dropped: already raised." }]);
+			expect(delivered).toEqual([
+				"First dropped finding.",
+				"First dropped finding.",
+				"Finding escalated after delivery.",
+				"Finding escalated after delivery.",
+			]);
+		});
+
+		it("reports cancellation and suppression outcomes without the note body", async () => {
+			const outcomes: Array<{ reason: string; severity?: string; traceId?: string }> = [];
+			const tool = new AdviseTool(
+				() => {},
+				undefined,
+				(reason, severity, traceId) => outcomes.push({ reason, severity, traceId }),
+			);
+			tool.beginUpdate(true, 3, "decision-3");
+			await tool.execute("tc-noise", { note: "Stop.", severity: "concern" });
+			await tool.execute(
+				"tc-cancelled",
+				{ note: "Secret rejection body.", severity: "blocker" },
+				AbortSignal.abort(),
+			);
+			expect(outcomes).toEqual([
+				{ reason: "noise", severity: "concern", traceId: "decision-3" },
+				{ reason: "cancelled", severity: "blocker", traceId: "decision-3" },
+			]);
 		});
 
 		it("emits and admits nothing from a cancelled review", async () => {
@@ -916,6 +876,182 @@ describe("advisor", () => {
 			expect(h.sent(1)).toContain("third");
 		});
 
+		it("reviews an IRC message with only the new operator request and suppresses both later echoes", async () => {
+			const h = advisorHarness({ messages: [user("old task", 1, { attribution: "user" })] });
+			await h.review();
+			const request = user("new operator request", 2, { attribution: "user" });
+			const irc = custom("irc:incoming", "", {
+				timestamp: 3,
+				details: { id: "irc-in-1", from: "peer", message: "check the new route" },
+			});
+			h.messages.push(request);
+			h.runtime.observeMessage(irc);
+			h.runtime.onTurnEnd(h.messages, { source: "irc", traceId: "irc-review-1" });
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent()).toContain("new operator request");
+			expect(h.sent()).toContain("check the new route");
+
+			h.messages.push(irc, user("follow-up operator request", 4, { attribution: "user" }));
+			h.runtime.onTurnEnd(h.messages, { traceId: "main-turn-2" });
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent(2)).toContain("follow-up operator request");
+			expect(h.sent(2)).not.toContain("new operator request");
+			expect(h.sent(2)).not.toContain("check the new route");
+		});
+
+		it("keeps an unpublished final candidate review-only until accepted", async () => {
+			const h = advisorHarness({ messages: [user("answer the question", 1, { attribution: "user" })] });
+			h.runtime.seedTo(h.messages.length);
+			const candidate = assistant("The answer is 42.", { timestamp: 2 });
+			h.runtime.onTurnEnd([...h.messages, candidate], { source: "final", traceId: "final-decision-1" });
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent()).toContain("Unpublished final candidate:");
+			expect(h.sent()).toContain("The answer is 42.");
+
+			h.runtime.acceptFinal(candidate, [...h.messages, candidate]);
+			const acceptedClone = assistant("The answer is 42.", { timestamp: 2 });
+			h.messages.push(acceptedClone, assistant("next safe step", { timestamp: 3 }));
+			h.runtime.onTurnEnd(h.messages, { willContinue: true, traceId: "main-turn-after-final" });
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent(1)).toContain("next safe step");
+			expect(h.sent(1)).not.toContain("The answer is 42.");
+		});
+
+		it("discards a timed-out final candidate but keeps unrelated evidence held", async () => {
+			const gate = heldPrompt();
+			const h = advisorHarness({
+				messages: [user("publish this answer", 1, { attribution: "user" })],
+				prompt: gate.prompt,
+			});
+			h.runtime.seedTo(h.messages.length);
+			const candidate = assistant("Candidate body.", { timestamp: 2 });
+			h.runtime.onTurnEnd([...h.messages, candidate], { source: "final", traceId: "final-discard-1" });
+			await gate.started;
+			const wait = h.runtime.waitForCatchup(undefined, 1, undefined, { traceId: "final-discard-1" });
+			h.runtime.discardFinal("final-discard-1");
+			gate.release();
+			expect(await wait).toBe(false);
+
+			h.messages.push(user("follow-up task", 3, { attribution: "user" }));
+			h.runtime.onTurnEnd(h.messages, { traceId: "follow-up-1" });
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent(1)).toContain("follow-up task");
+			expect(h.sent(1)).not.toContain("Candidate body.");
+		});
+
+		it("preserves pre-compaction framing when IRC arrives during maintenance and coalesces its trace", async () => {
+			const maintenance = heldMaintenance();
+			const events: Array<{ event: string; traceId: string; details: Record<string, unknown> }> = [];
+			const h = advisorHarness({
+				messages: [user("old task", 1, { attribution: "user" })],
+				host: {
+					maintainContext: maintenance.maintainContext,
+					trace: (event, traceId, details) => events.push({ event, traceId, details }),
+				},
+			});
+			h.runtime.seedTo(h.messages.length);
+			h.messages.push(assistant("new work before compaction", { timestamp: 2 }));
+			h.runtime.onTurnEnd(h.messages, { source: "precompact", traceId: "precompact-1" });
+			await maintenance.started;
+			const irc = custom("irc:incoming", "", {
+				timestamp: 3,
+				details: { id: "irc-in-2", from: "peer", message: "review this before compaction" },
+			});
+			h.runtime.observeMessage(irc);
+			h.runtime.onTurnEnd(h.messages, { source: "irc", traceId: "irc-review-2" });
+			maintenance.release(false);
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.inputs).toHaveLength(1);
+			expect(h.sent()).toContain("Pre-compaction:");
+			expect(h.sent()).toContain("review this before compaction");
+			expect(events).toContainEqual({
+				event: "review.coalesced",
+				traceId: "precompact-1",
+				details: {
+					targetTraceId: "irc-review-2",
+					outcome: "coalesced",
+					source: "precompact",
+					independentRequest: false,
+					independentUsage: false,
+				},
+			});
+		});
+
+		it("uses a fitted prompt for model.request tracing and fails safely if no fit is possible", async () => {
+			const events: Array<{ event: string; traceId: string; details: Record<string, unknown> }> = [];
+			const h = advisorHarness({
+				messages: [user("large request", 1, { attribution: "user" })],
+				host: {
+					fitReview: input => `fit:${promptText(input)}`,
+					trace: (event, traceId, details) => events.push({ event, traceId, details }),
+				},
+			});
+			h.runtime.seedTo(h.messages.length);
+			h.runtime.onTurnEnd([...h.messages, assistant("new work", { timestamp: 2 })], {
+				traceId: "fit-review-1",
+			});
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent()).toContain("fit:");
+			expect(events).toContainEqual(
+				expect.objectContaining({
+					event: "model.request",
+					traceId: "fit-review-1",
+					details: expect.objectContaining({ userPrompt: expect.stringContaining("fit:") }),
+				}),
+			);
+
+			const failedEvents: string[] = [];
+			const cannotFit = advisorHarness({
+				messages: [user("too large", 1, { attribution: "user" })],
+				host: {
+					fitReview: () => undefined,
+					trace: event => failedEvents.push(event),
+				},
+			});
+			cannotFit.runtime.seedTo(cannotFit.messages.length);
+			cannotFit.runtime.onTurnEnd([...cannotFit.messages, assistant("new work", { timestamp: 2 })], {
+				traceId: "fit-review-2",
+			});
+			expect(await cannotFit.runtime.waitForCatchup(1_000, 1)).toBe(false);
+			expect(cannotFit.inputs).toHaveLength(0);
+			expect(failedEvents).toContain("review.failed");
+		});
+
+		it("dedupes a successful IRC/write body across Advisor batches", async () => {
+			const h = advisorHarness({ messages: [user("coordinate the edit", 1, { attribution: "user" })] });
+			h.runtime.seedTo(h.messages.length);
+			const outgoing = custom("irc:outgoing", "", {
+				timestamp: 2,
+				details: { id: "irc-out-1", toolCallId: "write-1", body: "same operation body" },
+			});
+			await h.review(outgoing);
+			expect(h.sent(0)).toContain("same operation body");
+
+			const write = toolCall("write-1", "write", { to: "agent://peer", content: "same operation body" });
+			await h.review(write);
+			expect(h.sent(1)).toContain("write");
+			expect(h.sent(1)).not.toContain("same operation body");
+		});
+
+		it("transfers cross-batch IRC body IDs across runtime rebuild", async () => {
+			const original = advisorHarness({ messages: [user("coordinate the edit", 1, { attribution: "user" })] });
+			original.runtime.seedTo(original.messages.length);
+			await original.review(
+				custom("irc:outgoing", "", {
+					timestamp: 2,
+					details: { id: "irc-out-rebuild", toolCallId: "write-rebuild", body: "already sent" },
+				}),
+			);
+			const carried = original.runtime.releaseObservations();
+
+			const rebuilt = advisorHarness({ messages: [user("continue the edit", 1, { attribution: "user" })] });
+			rebuilt.runtime.seedTo(rebuilt.messages.length);
+			rebuilt.runtime.adoptObservations(carried);
+			await rebuilt.review(toolCall("write-rebuild", "write", { to: "agent://peer", content: "already sent" }));
+			expect(rebuilt.sent()).toContain("Tool arguments:");
+			expect(rebuilt.sent()).not.toContain("already sent");
+		});
+
 		it("clears the review latch on reset so a re-primed advisor is not yielded (#10463)", async () => {
 			let idle = 0;
 			const h = advisorHarness({ reply: "no issues", host: { notifyIdle: () => idle++ } });
@@ -976,6 +1112,21 @@ describe("advisor", () => {
 				gate.release();
 				vi.useRealTimers();
 			}
+		});
+
+		it("reports an already-aborted catch-up as false even after the queue drained", async () => {
+			const h = advisorHarness();
+			await h.review();
+			expect(await h.runtime.waitForCatchup(undefined, 1, AbortSignal.abort())).toBe(false);
+		});
+
+		it("does not dispatch an empty pre-compaction capture", async () => {
+			const h = advisorHarness({ messages: [user("already reviewed", 1, { attribution: "user" })] });
+			h.runtime.seedTo(h.messages.length);
+			h.runtime.onTurnEnd(h.messages, { source: "precompact", traceId: "empty-precompact" });
+			await Promise.resolve();
+			expect(h.inputs).toHaveLength(0);
+			expect(h.runtime.backlog).toBe(0);
 		});
 
 		it("reviews a cadence-held tool result as the primary saw it after an in-place prune", async () => {
@@ -1301,10 +1452,6 @@ describe("advisor", () => {
 					"hidden custom payloads",
 					[custom("extension-payload", "tok_abc123", { details: { payload: "tok_abc123" } })],
 				],
-				[
-					"tool arguments hidden by the preview",
-					[toolCall("c1", "write", { path: "a.ts", content: "tok_abc123" })],
-				],
 			])("does not scan %s", async (_label, hidden) => {
 				const obfuscator = colliding();
 				const obfuscate = vi.spyOn(obfuscator, "obfuscate");
@@ -1313,6 +1460,20 @@ describe("advisor", () => {
 				expect(h.sent()).toContain("$$TOKABC123_");
 				expect(h.sent()).not.toContain("tok_abc123");
 				expect(obfuscate).not.toHaveBeenCalledWith("tok_abc123", expect.anything());
+			});
+
+			it("redacts full Advisor tool arguments now included in the request", async () => {
+				const h = advisorHarness({
+					messages: [
+						"remember OTHERSECRET for later",
+						toolCall("c1", "write", { path: "a.ts", content: "tok_abc123" }),
+					],
+					host: { obfuscator: colliding() },
+				});
+				await h.review();
+				expect(h.sent()).toContain("Tool arguments:");
+				expect(h.sent()).not.toContain("tok_abc123");
+				expect(h.sent()).not.toContain("TOKABC123_");
 			});
 
 			it.each([
@@ -1329,7 +1490,7 @@ describe("advisor", () => {
 			});
 		});
 
-		it("redacts expanded tool results and edit diffs before middle truncation", async () => {
+		it("redacts full tool results and structured diffs without truncating them", async () => {
 			const plain = `BEGIN_SECRET_${"x".repeat(5_000)}_END_SECRET`;
 			// One giant diff line whose secret straddles the tail window's cut.
 			const straddling = distinctSecret(2_000);
@@ -1351,11 +1512,13 @@ describe("advisor", () => {
 			expect(h.sent()).toContain(obfuscator.obfuscate(plain));
 			expect(h.sent()).not.toContain("BEGIN_SECRET_");
 			expect(h.sent()).not.toContain("_END_SECRET");
-			expect(h.sent()).toContain("elided");
+			expect(h.sent()).toContain("Tool result");
+			expect(h.sent()).toContain("Tool diff (structured detail):");
+			expect(h.sent()).not.toContain("elided");
 			expect(leakedSecretPieces(h.sent(), straddling)).toEqual([]);
 		});
 
-		it("redacts one-line command previews before truncating them", async () => {
+		it("redacts full tool arguments and user-command previews", async () => {
 			// Both secrets start inside the ~120-char preview and end past its cut.
 			const toolSecret = distinctSecret(120);
 			const userSecret = distinctSecret(240).slice(120);
@@ -1379,15 +1542,15 @@ describe("advisor", () => {
 				},
 			});
 			await h.review();
-			expect(h.sent()).toContain("→ bash(cd /srv/app/releases/current && env DEPLOY_TOKEN=");
+			expect(h.sent()).toContain("Tool arguments:");
+			expect(h.sent()).toContain("cd /srv/app/releases/current && env DEPLOY_TOKEN=");
 			expect(h.sent()).toContain("→ user-bash! curl -sS https://api.example.com/v1/rotate");
 			expect(leakedSecretPieces(h.sent(), toolSecret)).toEqual([]);
 			expect(leakedSecretPieces(h.sent(), userSecret)).toEqual([]);
 		});
 
-		it("redacts preview secrets that cross the cut at a space or run past any fixed window", async () => {
-			// A two-word secret straddling the cut, a >8 KiB regex secret, lookahead context past the cut,
-			// and a short replacement that pulls a later secret into view.
+		it("redacts full command arguments and user-command previews", async () => {
+			// A two-word secret, a >8 KiB regex secret, lookahead context, and a replacement that pulls in a later secret.
 			const spaced = "SECRETONE SECRETTWO";
 			const pulledIn = `SECRET_${"b".repeat(200)}`;
 			const h = advisorHarness({
@@ -1433,7 +1596,7 @@ describe("advisor", () => {
 				},
 			});
 			await h.review();
-			expect(h.sent()).toContain(`→ bash(${"p".repeat(110)}`);
+			expect(h.sent()).toContain("Tool arguments:");
 			expect(h.sent()).toContain(`→ user-bash! ${"q".repeat(100)}`);
 			for (const leak of ["SECRETONE", "LOOKSECRET", "tok_zzz", "SECRET_b"]) expect(h.sent()).not.toContain(leak);
 		});
@@ -1867,10 +2030,6 @@ describe("advisor", () => {
 						providerPayload: { items: [{ note: "tok_abc123" }] } as never,
 					}),
 				],
-			],
-			[
-				"tool arguments omitted by the primary-argument preview",
-				["remember OTHERSECRET for later", toolCall("call-1", "read", { type: "image", value: "tok_abc123" })],
 			],
 		])("ignores %s when collecting regex collision values", async (_label, messages) => {
 			const h = advisorHarness({ messages, host: { obfuscator: colliding() } });
@@ -2411,7 +2570,7 @@ describe("advisor", () => {
 				h.messages[148] = toolResult("call-split", "read", "result-body");
 				h.turn();
 				await settleUntil(() => h.inputs.length >= 1, 10_000);
-				expect(h.sent()).toContain("read(");
+				expect(h.sent()).toContain("→ read");
 				expect(h.sent()).toContain("⇒ ok");
 				expect(h.sent()).not.toContain("⇒ pending");
 				h.runtime.dispose();

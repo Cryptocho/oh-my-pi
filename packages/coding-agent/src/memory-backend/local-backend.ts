@@ -10,6 +10,8 @@ import {
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { MemoryBackend } from "./types";
+import { redactMemorySecrets } from "./redact";
+import { recordMemoryTrace } from "../memories/trace";
 
 interface SessionMemoryQueues {
 	stops: Map<string, () => void>;
@@ -92,7 +94,19 @@ export const localBackend: MemoryBackend = {
 	},
 	async save(context, input) {
 		const change = sanitizeMemoryChange({ memory: input.content, context: input.context });
-		if (!change.memory) return { backend: "local", stored: 0, message: "Empty memory change; nothing was queued." };
+		if (!change.memory) {
+			await recordMemoryTrace(context.session?.sessionManager.getSessionFile?.(), {
+				agent: "memory",
+				agentId: context.session?.sessionId ?? "memory",
+				event: "queue.reject",
+				traceId: crypto.randomUUID(),
+				details: {
+					outcome: "rejected",
+					reason: redactMemorySecrets("Empty memory change; nothing was queued."),
+				},
+			});
+			return { backend: "local", stored: 0, message: "Empty memory change; nothing was queued." };
+		}
 		const scope = input.scope ?? "project";
 		const memoryName =
 			scope !== "global"
@@ -100,7 +114,19 @@ export const localBackend: MemoryBackend = {
 				: context.promptPresetMemory !== undefined
 					? (context.promptPresetMemory ?? undefined)
 					: context.session?.promptPresetMemory;
-		enqueueMemoryChange(context.agentDir, context.cwd, scope, change, memoryName);
+		const queued = enqueueMemoryChange(context.agentDir, context.cwd, scope, change, memoryName, {
+			sessionId: context.session?.sessionId,
+			sessionFile: context.session?.sessionManager.getSessionFile?.() ?? undefined,
+		});
+		if (queued?.traceId) {
+			await recordMemoryTrace(context.session?.sessionManager.getSessionFile?.(), {
+				agent: "memory",
+				agentId: context.session?.sessionId ?? "memory",
+				event: "queue.enqueue",
+				traceId: queued.traceId,
+				details: { changeId: queued.changeId, scope, outcome: "queued" },
+			});
+		}
 		return {
 			backend: "local",
 			stored: 0,

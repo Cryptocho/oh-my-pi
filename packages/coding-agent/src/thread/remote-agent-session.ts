@@ -621,6 +621,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#notify("emitIrcRelayObservation", record);
 	}
 
+	observeIrcCommunication(record: CustomMessage): void {
+		this.#notify("observeIrcCommunication", record);
+	}
+
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[] {
 		return [...this.#activeUpdates.values()];
 	}

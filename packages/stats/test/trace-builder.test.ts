@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import {
 	buildSessionTrace,
 	buildSessionTraceFromSnapshots,
+	getSessionAgentTraceEvents,
 	getTraceEntry,
 	listSessionSummaries,
 	TracePathError,
@@ -50,7 +52,7 @@ function assistant(
 	timing: [number, number] | { at: number },
 	model: string,
 	[tokens, cost]: [number, number],
-	content: { type: string }[],
+	content: ({ type: string } & Record<string, unknown>)[],
 	extra: Record<string, unknown> = {},
 ) {
 	const at = Array.isArray(timing) ? timing[1] : timing.at;
@@ -206,6 +208,10 @@ async function writeFixture(): Promise<string> {
 	await writeSession("1700000000000_test/Scout1.jsonl", CHILD_ENTRIES);
 	await writeSession("1700000000000_test/Orphan7.jsonl", ORPHAN_ENTRIES);
 	return writeSession("1700000000000_test.jsonl", ROOT_ENTRIES);
+}
+
+async function writeAgentTrace(file: string, records: Array<Record<string, unknown>>): Promise<void> {
+	await Bun.write(path.join(file.slice(0, -".jsonl".length), "__agent-trace.ndjson"), jsonl(records));
 }
 
 /** A bare assistant issuing one tool call `c<id>`, and its result. */
@@ -469,6 +475,411 @@ describe("buildSessionTraceFromSnapshots", () => {
 			end: T + 30_000,
 		});
 		expect(snapshot.summary).toMatchObject({ requests: 1, subagents: 1, totalTokens: 500 });
+	});
+
+	it("assembles Memory and Advisor sidecar timelines while loading full evidence only on demand", async () => {
+		const file = await writeFixture();
+		const sidecar = (record: Record<string, unknown>) => ({
+			schemaVersion: 1,
+			timestamp: iso(T + 70_000),
+			sessionFile: path.basename(file),
+			...record,
+		});
+		const records = [
+			sidecar({
+				agent: "memory",
+				agentId: "memory-session",
+				event: "queue.start",
+				traceId: "memory-noop",
+				details: { outcome: "started" },
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "memory-session",
+				event: "model.request",
+				traceId: "memory-noop",
+				details: { model: "provider/memory", systemPrompt: "private memory evidence", userPrompt: "private input" },
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "memory-session",
+				event: "model.response",
+				traceId: "memory-noop",
+				details: {
+					response: "unchanged",
+					usage: { input: 4, output: 2, cacheRead: 3, cacheWrite: 1, totalTokens: 10 },
+				},
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "memory-session",
+				event: "queue.commit",
+				traceId: "memory-noop",
+				details: { outcome: "no-op", decision: "no-change" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "decision.scheduled",
+				traceId: "advisor-1",
+				details: { source: "turn" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "model.request",
+				traceId: "advisor-1",
+				details: { requestId: "request-1", model: "provider/advisor", userPrompt: "private advisor input" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "model.response",
+				traceId: "advisor-1",
+				details: {
+					requestId: "request-1",
+					status: "succeeded",
+					visibleOutput: "private visible output",
+					usage: { input: 12, output: 5, totalTokens: 17 },
+				},
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "review.succeeded",
+				traceId: "advisor-1",
+				details: { silent: false },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "delivery.accepted",
+				traceId: "advisor-1",
+				details: { boundary: "revision" },
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "memory-session",
+				event: "queue.trace-link",
+				traceId: "worker-batch",
+				parentTraceId: "source-change",
+				details: {
+					outcome: "applied",
+					sourceChangeIds: [41],
+					sourceTraceIds: ["source-change"],
+					workerTraceFile: "../different-session/__agent-trace.ndjson",
+				},
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "decision.skipped",
+				traceId: "advisor-silent",
+				details: { reason: "interval" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "review.abandoned",
+				traceId: "advisor-abandoned",
+				details: { outcome: "cancelled", reason: "superseded" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "review.coalesced",
+				traceId: "advisor-coalesced",
+				details: { outcome: "coalesced", mergedIntoTraceId: "advisor-1" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "advice.rejected",
+				traceId: "advisor-rejected",
+				details: { reason: "duplicate", severity: "nit" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "review.succeeded",
+				traceId: "advisor-rejected",
+				details: { silent: true },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "review.failed",
+				traceId: "advisor-failed",
+				details: { outcome: "failed", reason: "provider-error" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "review.succeeded",
+				traceId: "advisor-silent-success",
+				details: { silent: true },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "review.failed",
+				traceId: "advisor-recovered",
+				details: { outcome: "failed", reason: "retryable" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "model.response",
+				traceId: "advisor-recovered",
+				details: { status: "succeeded", usage: { input: 1, output: 1, totalTokens: 2 } },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "review.succeeded",
+				traceId: "advisor-recovered",
+				details: { silent: false },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "delivery.accepted",
+				traceId: "advisor-recovered",
+				details: { boundary: "transcript" },
+			}),
+			sidecar({
+				agent: "advisor",
+				agentId: "workflow",
+				event: "publication.published",
+				traceId: "advisor-unreviewed",
+				details: { reviewed: false },
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "same-session",
+				event: "queue.enqueue",
+				traceId: "same-source-a",
+				details: { outcome: "queued" },
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "same-session",
+				event: "queue.enqueue",
+				traceId: "same-source-b",
+				details: { outcome: "queued" },
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "same-session",
+				event: "queue.start",
+				traceId: "same-session-batch",
+				details: { sources: [{ traceId: "same-source-a" }, { traceId: "same-source-b" }] },
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "same-session",
+				event: "queue.commit",
+				traceId: "same-session-batch",
+				details: {
+					outcome: "applied",
+					sources: [{ traceId: "same-source-a" }, { traceId: "same-source-b" }],
+				},
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "source-session",
+				event: "queue.enqueue",
+				traceId: "source-change",
+				details: { outcome: "queued" },
+			}),
+			sidecar({
+				agent: "memory",
+				agentId: "other-session",
+				event: "model.response",
+				traceId: "other-session-trace",
+				details: { response: "not this session" },
+				sessionFile: "other-session.jsonl",
+			}),
+		];
+		await writeAgentTrace(file, records);
+		const childFile = path.join(file.slice(0, -".jsonl".length), "Scout1.jsonl");
+		await writeAgentTrace(childFile, [
+			{
+				schemaVersion: 1,
+				timestamp: iso(T + 71_000),
+				sessionFile: "Scout1.jsonl",
+				agent: "memory",
+				agentId: "child-memory",
+				event: "queue.reject",
+				traceId: "child-reject",
+				details: { outcome: "rejected", reason: "empty" },
+			},
+		]);
+		await Bun.write(
+			path.join(path.dirname(file), "different-session", "__agent-trace.ndjson"),
+			jsonl([
+				sidecar({
+					agent: "memory",
+					agentId: "memory-session",
+					event: "model.response",
+					traceId: "worker-batch",
+					details: { response: "must not follow this path" },
+				}),
+			]),
+		);
+
+		const trace = await buildSessionTrace(file);
+		expect(trace.agentTraces.some(item => item.traceId === "other-session-trace")).toBe(false);
+		expect(trace.agentTraces).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					agent: "memory",
+					traceId: "memory-noop",
+					outcome: "no-op",
+					usage: { input: 4, output: 2, cacheRead: 3, cacheWrite: 1, totalTokens: 10 },
+				}),
+				expect.objectContaining({
+					agent: "advisor",
+					traceId: "advisor-1",
+					outcome: "completed",
+					effectiveDelivery: "delivered",
+					usage: { input: 12, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 17 },
+				}),
+				expect.objectContaining({ agent: "advisor", traceId: "advisor-silent", outcome: "skipped" }),
+				expect.objectContaining({ agent: "advisor", traceId: "advisor-abandoned", outcome: "abandoned" }),
+				expect.objectContaining({ agent: "advisor", traceId: "advisor-coalesced", outcome: "coalesced" }),
+				expect.objectContaining({
+					agent: "advisor",
+					traceId: "advisor-rejected",
+					outcome: "silent",
+					effectiveDelivery: "rejected",
+				}),
+				expect.objectContaining({ agent: "advisor", traceId: "advisor-failed", outcome: "failed" }),
+				expect.objectContaining({ agent: "advisor", traceId: "advisor-silent-success", outcome: "silent" }),
+				expect.objectContaining({
+					agent: "advisor",
+					traceId: "advisor-recovered",
+					outcome: "completed",
+					effectiveDelivery: "delivered",
+					lastFailure: { event: "review.failed", timestamp: T + 70_000 },
+				}),
+				expect.objectContaining({
+					agent: "advisor",
+					traceId: "advisor-unreviewed",
+					outcome: "published without review",
+					effectiveDelivery: "published without review",
+				}),
+				expect.objectContaining({
+					agent: "memory",
+					traceId: "worker-batch",
+					parentTraceId: "source-change",
+					outcome: "applied",
+				}),
+				expect.objectContaining({
+					agent: "memory",
+					traceId: "source-change",
+					outcome: "applied",
+					linkedTraceIds: ["worker-batch"],
+				}),
+				expect.objectContaining({
+					agent: "memory",
+					traceId: "same-source-a",
+					outcome: "applied",
+					linkedTraceIds: ["same-session-batch"],
+				}),
+				expect.objectContaining({
+					agent: "memory",
+					traceId: "same-source-b",
+					outcome: "applied",
+					linkedTraceIds: ["same-session-batch"],
+				}),
+				expect.objectContaining({
+					agent: "memory",
+					traceId: "child-reject",
+					trackId: "Scout1",
+					outcome: "rejected",
+				}),
+			]),
+		);
+		expect(JSON.stringify(trace.agentTraces)).not.toContain("private memory evidence");
+		expect(JSON.stringify(trace.agentTraces)).not.toContain("private visible output");
+		const coalesced = trace.agentTraces.find(item => item.traceId === "advisor-coalesced");
+		expect(coalesced?.outcome).toBe("coalesced");
+		expect(coalesced?.usage).toBeUndefined();
+
+		const advisorEvents = await getSessionAgentTraceEvents(file, "advisor", "workflow", "advisor-1", "main");
+		expect(advisorEvents.map(event => event.event)).toEqual([
+			"decision.scheduled",
+			"model.request",
+			"model.response",
+			"review.succeeded",
+			"delivery.accepted",
+		]);
+		expect(advisorEvents[1]?.details?.userPrompt).toBe("private advisor input");
+		expect(advisorEvents[2]?.details?.visibleOutput).toBe("private visible output");
+
+		const memoryEvents = await getSessionAgentTraceEvents(file, "memory", "memory-session", "worker-batch", "main");
+		expect(memoryEvents).toHaveLength(1);
+		expect(memoryEvents[0]?.details).toMatchObject({
+			workerTraceFile: "../different-session/__agent-trace.ndjson",
+			workerTraceNotFollowed: true,
+		});
+		expect(JSON.stringify(memoryEvents)).not.toContain("must not follow this path");
+		const childEvents = await getSessionAgentTraceEvents(file, "memory", "child-memory", "child-reject", "Scout1");
+		expect(childEvents).toMatchObject([{ event: "queue.reject", details: { reason: "empty" } }]);
+		await expect(getSessionAgentTraceEvents("/etc/passwd.jsonl", "memory", "x", "y", "main")).rejects.toThrow(
+			TracePathError,
+		);
+	});
+
+	it("does not follow a session-sidecar symlink outside the artifact directory", async () => {
+		const file = await writeSession("1700000000000_symlink.jsonl", [header("symlink")]);
+		const external = path.join(path.dirname(file), "external-trace.ndjson");
+		await Bun.write(
+			external,
+			`${JSON.stringify({
+				schemaVersion: 1,
+				timestamp: iso(T + 1000),
+				sessionFile: path.basename(file),
+				agent: "memory",
+				agentId: "external",
+				event: "model.response",
+				traceId: "must-not-load",
+			})}\n`,
+		);
+		const sidecar = path.join(file.slice(0, -".jsonl".length), "__agent-trace.ndjson");
+		await fs.mkdir(path.dirname(sidecar), { recursive: true });
+		await fs.symlink(path.relative(path.dirname(sidecar), external), sidecar);
+
+		const trace = await buildSessionTrace(file);
+		expect(trace.agentTraces).toEqual([]);
+	});
+
+	it("matches the stored uncompressed session basename for archived transcripts", async () => {
+		const file = path.join(getSessionsDir(), PROJECT, "1700000000000_archived.jsonl.gz");
+		await Bun.write(file, Bun.gzipSync(jsonl([header("archived")])));
+		const sidecar = path.join(file.slice(0, -".jsonl.gz".length), "__agent-trace.ndjson");
+		await Bun.write(
+			sidecar,
+			`${JSON.stringify({
+				schemaVersion: 1,
+				timestamp: iso(T + 1000),
+				sessionFile: path.basename(file).slice(0, -".gz".length),
+				agent: "memory",
+				agentId: "archived-memory",
+				event: "queue.commit",
+				traceId: "archive-commit",
+				details: { outcome: "applied" },
+			})}\n`,
+		);
+
+		const trace = await buildSessionTrace(file);
+		expect(trace.agentTraces).toMatchObject([
+			{ agent: "memory", agentId: "archived-memory", traceId: "archive-commit", outcome: "applied" },
+		]);
+		expect(
+			await getSessionAgentTraceEvents(file, "memory", "archived-memory", "archive-commit", "main"),
+		).toHaveLength(1);
 	});
 });
 

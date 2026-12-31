@@ -37,6 +37,7 @@ import {
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	isFinalReviewPrefix,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -144,6 +145,7 @@ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import { buildAdvisorEvidence } from "../advisor/evidence";
 import {
 	expandUnwrappedPastes,
 	type MentionChipHost,
@@ -2712,9 +2714,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isStreaming: () => this.isStreaming,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			wakeForIrc: records => this.#wakeForIrc(records),
-			observeRelay: record => {
-				if (this.#agentKind === "main") this.#advisors.observeIrcRelay(record);
-			},
+			observeCommunication: record => this.observeIrcCommunication(record),
 		};
 		this.#irc = new IrcBridge(ircHost);
 		const todoHost: TodoTrackerHost = {
@@ -3023,7 +3023,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
 			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
-			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
+			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal, context?.message);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
 		});
 		this.yieldQueue = new YieldQueue({
@@ -3522,6 +3522,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
+			reviewContext: (visibleRequests, previousRoster) => {
+				const task = this.getEnabledToolNames().includes("task") ? this.getToolByName("task") : undefined;
+				const available = task && "availableAgentRoles" in task ? task.availableAgentRoles : undefined;
+				const roles = Array.isArray(available)
+					? available.flatMap(role =>
+							isRecord(role) && typeof role.name === "string" && typeof role.description === "string"
+								? [{ name: role.name, description: role.description }]
+								: [],
+						)
+					: [];
+				const roster = JSON.stringify(roles);
+				const text = buildAdvisorEvidence(
+					this.sessionManager.getBranchView(),
+					this.sessionManager.getResetStartIndex(),
+					this.#activeOperatorRequestStartedAt(),
+					{
+						imagineModeEnabled: this.imagineModeEnabled,
+						roles: roster === previousRoster ? undefined : roles,
+						messages: this.agent.state.messages,
+						visibleRequests,
+						includeActiveRequests: previousRoster === undefined,
+					},
+				);
+				return { text, roster };
+			},
 		};
 		this.#sentImages = config.sentImages;
 		const sharedTransformProviderContext = config.transformProviderContext;
@@ -3544,6 +3569,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				config.createAdvisorTransformProviderContext ??
 				(sharedTransformProviderContext ? () => sharedTransformProviderContext : undefined),
 		});
+		if (this.#agentKind === "main") {
+			this.agent.setFinalReview({
+				enabled: () => this.#advisors.isAdvisorActive(),
+				review: (messages, candidate, signal) => this.#advisors.reviewFinal(messages, candidate, signal),
+				onDiscard: (candidate, retryingWithFeedback) => {
+					this.#advisors.recordDiscardedFinal(candidate, retryingWithFeedback);
+					this.#reportBrokerUsage(candidate);
+				},
+				onFeedback: feedback => {
+					for (const message of feedback) this.#advisors.observeDelivery(message, "revision");
+				},
+			});
+		}
 
 		const maintenanceHost: SessionMaintenanceHost = {
 			agent: this.agent,
@@ -3679,6 +3717,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#todo.syncFromBranch();
 				this.#syncBranchRegistries();
 			},
+			prepareAdvisorCompaction: signal => this.#advisors.prepareCompaction(signal),
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: () => {
@@ -5387,6 +5426,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Exactly one of message_end and onDiscard accounts for each completed
+	 *  request. The credential broker does not charge the local cost gate. */
+	#reportBrokerUsage(message: AssistantMessage): void {
+		// A visible prefix of a withheld response is not a separate request,
+		// even though it carries a zeroed usage record.
+		if (isFinalReviewPrefix(message)) return;
+		const { provider, model, timestamp, usage } = message;
+		this.#modelRegistry.authStorage.usage.observe({
+			provider,
+			model,
+			at: timestamp,
+			usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite },
+			costUsd: usage.cost.total,
+		});
+	}
+
 	/** Internal handler for agent events - shared by subscribe and reconnect.
 	 *
 	 * `agent_end` handling schedules deferred post-prompt recovery work
@@ -5428,6 +5483,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type !== "agent_end") {
 			const processing = this.#processAgentEvent(event);
 			if ((event.type === "message_start" || event.type === "message_end") && isAdvisorCard(event.message)) {
+				if (event.type === "message_end") this.#advisors.observeDelivery(event.message, "transcript");
 				this.#advisors.trackCardEvent(processing);
 			}
 			return processing;
@@ -6047,6 +6103,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (event.type === "agent_end") {
 			this.requests.release();
+			this.#advisors.onPrimaryAgentEnd();
 			// A model call the run captured but never sent leaves its head and fold as they were.
 			this.#replyPendingFor = undefined;
 			this.#tools.clearHeadInFlight();
@@ -6056,6 +6113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.onPrimaryTurnStart();
 			this.#goalRuntime.onTurnStart(`turn-${++this.#goalTurnCounter}`, this.#goalUsage());
 		}
+		if (event.type === "turn_end") this.#advisors.onPublishedTurn(event.message);
 
 		if (event.type === "tool_execution_start") {
 			this.#recordToolExecutionStart(event);
@@ -6205,20 +6263,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#skippedPostTurnSpeculationCompletion = speculativeHandoff;
 				}
 				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
-				// Broker deployments: report this request's burn so the broker can
-				// attribute token usage per install. No-op with a local auth store.
-				this.#modelRegistry.authStorage.usage.observe({
-					provider: assistantMsg.provider,
-					model: assistantMsg.model,
-					at: assistantMsg.timestamp,
-					usage: {
-						input: assistantMsg.usage.input,
-						output: assistantMsg.usage.output,
-						cacheRead: assistantMsg.usage.cacheRead,
-						cacheWrite: assistantMsg.usage.cacheWrite,
-					},
-					costUsd: assistantMsg.usage.cost.total,
-				});
+				this.#reportBrokerUsage(assistantMsg);
 				// Persist which account served this turn so a resumed process can
 				// re-pin it and keep the provider's account-scoped prompt cache
 				// warm (broker-mode sticky routing is process-local).
@@ -14823,6 +14868,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
 		this.#abortInProgress = true;
+		this.#advisors.cancelCompactionWait();
 		this.#dropQueuedCompactionSelfChecks();
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
@@ -16690,6 +16736,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
+	}
+
+	/** Actual Main sends and receipts, not the display-only relay of a peer conversation. */
+	observeIrcCommunication(record: CustomMessage): void {
+		if (this.#agentKind === "main") this.#advisors.observeIrcCommunication(record);
 	}
 
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */

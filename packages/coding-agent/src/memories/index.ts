@@ -2,6 +2,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgMemoriesSummaryInjectionTokenLimit } from "./settings";
 import type { Settings } from "../config/settings";
+import { AgentTraceRecorder } from "../session/agent-trace-recorder";
 import { createMemoryEditor } from "./editor";
 import { clearMemoryQueue, startMemoryQueue } from "./queue";
 import { getMemoryRoot, memoryDocumentPath, normalizeMemoryName, readMemoryDocument } from "./documents";
@@ -251,17 +252,27 @@ export function startMemoryStartupTask(options: {
 }): () => void {
 	if (options.session.isDisposed) return () => {};
 	const cwd = options.session.sessionManager.getCwd();
-	const edit = createMemoryEditor({
+	const trace = new AgentTraceRecorder(() => options.session.sessionManager.getSessionFile?.());
+	const memoryName = Object.hasOwn(options, "memoryName") ? options.memoryName : options.session.promptPresetMemory;
+	const tracedEdit = createMemoryEditor({
 		settings: options.settings,
 		modelRegistry: options.modelRegistry,
 		sessionId: options.session.sessionId,
+		trace,
+		agentId: options.session.sessionId,
 	});
-	const memoryName = Object.hasOwn(options, "memoryName") ? options.memoryName : options.session.promptPresetMemory;
-	return startMemoryQueue(options.agentDir, cwd, edit, {
+	const stop = startMemoryQueue(options.agentDir, cwd, tracedEdit, {
 		memoryName,
 		includeProject: options.taskDepth === 0,
 		compactOnStart: options.taskDepth === 0,
+		trace,
+		agentId: options.session.sessionId,
+		traceSessionFile: () => options.session.sessionManager.getSessionFile?.(),
 	});
+	return () => {
+		stop();
+		void trace.close();
+	};
 }
 
 /** Clear one scoped editable document; legacy files remain preserved on disk. */

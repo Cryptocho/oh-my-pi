@@ -92,7 +92,7 @@ describe("advisor tool-call loop guard", () => {
 	beforeAll(() => {
 		tempDir = TempDir.createSync("pi-advisor-tool-call-loop-guard-");
 		authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 	});
 
 	afterEach(async () => {
@@ -132,16 +132,17 @@ describe("advisor tool-call loop guard", () => {
 	 */
 	function createAdvisor(
 		options: {
+			agentKind?: "main" | "sub";
 			settings?: Record<string, unknown>;
 			repeats?: number;
 			configs?: AdvisorConfig[];
 			primaryToolSteps?: number;
 			advice?: AdviceArgs[] | ((context: Context) => AdviceArgs | undefined);
 		} = {},
-	): { advisor: Agent; contexts: Context[]; reviewStarts: Context[] } {
+	) {
 		const { repeats = 8, primaryToolSteps = 0, advice } = options;
 		const primaryMock = createMockModel({
-			provider: "anthropic",
+			provider: "openai",
 			responses: [
 				...Array.from({ length: primaryToolSteps }, (_, index) => ({
 					content: [{ ...READ_MISSING, id: `primary-read-${index}` }],
@@ -149,7 +150,7 @@ describe("advisor tool-call loop guard", () => {
 				...Array.from({ length: 3 }, () => ({ content: ["primary complete"] })),
 			],
 		});
-		const advisorMock = createMockModel({ provider: "anthropic" });
+		const advisorMock = createMockModel({ provider: "openai" });
 		const contexts: Context[] = [];
 		const reviewStarts: Context[] = [];
 		let turn = 0;
@@ -181,6 +182,7 @@ describe("advisor tool-call loop guard", () => {
 			return stream;
 		};
 		session = createAdvisedSession({
+			agentKind: options.agentKind,
 			authStorage,
 			dir: tempDir,
 			primary: primaryMock,
@@ -193,15 +195,15 @@ describe("advisor tool-call loop guard", () => {
 		});
 		const advisor = session.getAdvisorAgent()!;
 		advisor.setModel(advisorMock);
-		return { advisor, contexts, reviewStarts };
+		return { advisor, contexts, reviewStarts, primaryMock };
 	}
 
-	/** Run `advise` as a concern delivered into a live primary, which must queue one steer. */
+	/** A blocker is the only live severity that interrupts running tools. */
 	async function steerLive(advisor: Agent, note: string): Promise<void> {
 		const advise = advisor.state.tools.find(tool => tool.name === "advise")!;
 		live().agent.state.isStreaming = true;
 		try {
-			await advise.execute(note, { note, severity: "concern" });
+			await advise.execute(note, { note, severity: "blocker" });
 			await new Promise<void>(resolve => setImmediate(resolve));
 			expect(live().agent.peekSteeringQueue()).toHaveLength(1);
 			live().agent.clearSteeringQueue();
@@ -215,7 +217,7 @@ describe("advisor tool-call loop guard", () => {
 		const readStarted = Promise.withResolvers<void>();
 		let bytes = "old";
 		advisor.streamFn = createMockModel({
-			provider: "anthropic",
+			provider: "openai",
 			responses: [
 				{
 					content: [
@@ -273,7 +275,7 @@ describe("advisor tool-call loop guard", () => {
 		const advisorAborts = spyOn(advisor, "abort");
 		let seenToolNames: string[] | undefined;
 		advisor.streamFn = createMockModel({
-			provider: "anthropic",
+			provider: "openai",
 			responses: [
 				{ content: [{ type: "toolCall", id: "cancel", name: "ask", arguments: {} }] },
 				{ content: ["done"] },
@@ -391,38 +393,39 @@ describe("advisor tool-call loop guard", () => {
 		// A concern at the default threshold deserves one steering turn.
 		{ severity: "concern", settings: {}, completions: 2 },
 	] as const)("routes a terminal-boundary $severity note %j", async ({ severity, settings, ...expected }) => {
-		const { reviewStarts } = createAdvisor({ settings, repeats: 0, advice: [{ note: "looks fine", severity }] });
+		const { reviewStarts, primaryMock } = createAdvisor({
+			settings,
+			repeats: 0,
+			advice: [{ note: "looks fine", severity }],
+		});
 
 		await promptAndCatchUp("only update");
 
-		expect(reviewStarts).toHaveLength(1);
-		expect(completions()).toBe(expected.completions);
-		expect(cards("looks fine")).toBe(1);
+		expect(reviewStarts).toHaveLength(expected.completions);
+		expect(primaryMock.calls).toHaveLength(expected.completions);
+		expect(completions()).toBe(1);
+		expect(cards("looks fine")).toBe(expected.completions === 1 ? 1 : 0);
 	});
 
-	it("lets a terminal blocker steer one continuation that schedules no review of its own", async () => {
-		const { reviewStarts } = createAdvisor({ repeats: 0, advice: [{ note: "broken handoff", severity: "blocker" }] });
+	it("reviews the replacement for a rejected answer exactly once", async () => {
+		const { reviewStarts, primaryMock } = createAdvisor({
+			repeats: 0,
+			advice: [{ note: "broken handoff", severity: "blocker" }],
+		});
 
 		await promptAndCatchUp("only update");
-		// Exactly one continuation, which must not schedule another review, or
-		// advisor and primary keep waking each other up.
-		expect(completions()).toBe(2);
-		expect(reviewStarts).toHaveLength(1);
+		expect(completions()).toBe(1);
+		expect(primaryMock.calls).toHaveLength(2);
+		expect(reviewStarts).toHaveLength(2);
 
 		await promptAndCatchUp("second update");
-		expect(reviewStarts).toHaveLength(2);
-		// The next review receives the continuation's captured delta and the fresh input.
-		const delivered = JSON.stringify(reviewStarts[1]!.messages);
+		expect(reviewStarts).toHaveLength(3);
+		const delivered = JSON.stringify(reviewStarts[2]!.messages);
 		expect(delivered).toContain("primary complete");
 		expect(delivered).toContain("second update");
 	});
 
-	it("cancels reviews of the handoff a deferred concern continues and reviews the fix instead", async () => {
-		// A concern deferred during the run steers a continuation at the final
-		// boundary while the review of the pre-fix handoff is still queued
-		// (catch-up off). That review would re-raise the issue as a blocker
-		// against the fix in progress; it is cancelled, and the continuation's
-		// boundary reviews pre- and post-fix work together.
+	it("publishes only one answer when a mid-run concern and a final blocker overlap", async () => {
 		const seen = (context: Context) => JSON.stringify(context.messages).split("primary complete").length - 1;
 		const { reviewStarts } = createAdvisor({
 			settings: { "advisor.syncBacklog": "off" },
@@ -442,7 +445,7 @@ describe("advisor tool-call loop guard", () => {
 		expect(
 			live().agent.state.messages.some(message => JSON.stringify(message).includes("hash pin still present")),
 		).toBe(false);
-		expect(completions()).toBe(2);
+		expect(completions()).toBe(1);
 		expect(seen(reviewStarts.at(-1)!)).toBe(2);
 	});
 
@@ -465,13 +468,13 @@ describe("advisor tool-call loop guard", () => {
 		await reminderRunEnded.promise;
 		expect(await live().waitForAdvisorCatchup(2_000)).toBe(true);
 
-		// The reminder's own final yield is reviewed too, unlike an advisor-started continuation.
+		// The reminder's own final yield is reviewed too.
 		expect(reviewStarts).toHaveLength(2);
 		expect(JSON.stringify(reviewStarts[1]!.messages)).toContain("incomplete todo");
 	});
 
 	it("merges simultaneous terminal blockers into one continuation turn", async () => {
-		createAdvisor({
+		const { primaryMock } = createAdvisor({
 			repeats: 0,
 			configs: [{ name: "Reviewer A" }, { name: "Reviewer B" }],
 			advice: [
@@ -483,20 +486,18 @@ describe("advisor tool-call loop guard", () => {
 		await promptAndCatchUp("only update");
 
 		// Two blockers at one boundary steer ONE merged continuation, not one turn each.
-		expect(completions()).toBe(2);
-		const advisorMessages = live().agent.state.messages.filter(
-			message => message.role === "custom" && JSON.stringify(message).includes("broken handoff"),
-		);
-		expect(advisorMessages).toHaveLength(1);
-		const merged = JSON.stringify(advisorMessages[0]);
+		expect(completions()).toBe(1);
+		expect(primaryMock.calls).toHaveLength(2);
+		const merged = JSON.stringify(primaryMock.calls[1]!.context.messages);
 		for (const part of ["first broken handoff", "second broken handoff", "Reviewer A", "Reviewer B"]) {
 			expect(merged).toContain(part);
 		}
-		expect(merged).toContain("aggregated review from other models");
+		expect(cards("broken handoff")).toBe(0);
 	});
 
-	it("steers one continuation for a concern that lands after the boundary with catch-up off", async () => {
+	it("steers a subagent continuation for a concern that lands after its boundary with catch-up off", async () => {
 		createAdvisor({
+			agentKind: "sub",
 			settings: { "advisor.syncBacklog": "off" },
 			repeats: 0,
 			advice: [{ note: "finished work has a null deref", severity: "concern" }],
@@ -516,8 +517,8 @@ describe("advisor tool-call loop guard", () => {
 	it.each<[string, AdvisorConfig[] | undefined]>([
 		["a final reviewer's interval", [{ name: "Final reviewer", reviewMode: "agent-end", reviewInterval: 2 }]],
 		["an advisor.reviewInterval edit to the default advisor", undefined],
-	])("accumulates cadence-skipped updates under %s", async (_name, configs) => {
-		const { reviewStarts } = createAdvisor({ repeats: 0, configs });
+	])("accumulates cadence-skipped subagent updates under %s", async (_name, configs) => {
+		const { reviewStarts } = createAdvisor({ agentKind: "sub", repeats: 0, configs });
 		if (!configs) cfgAdvisorReviewInterval.set(live().settings, 2);
 
 		await promptAndCatchUp("first update");
@@ -531,6 +532,7 @@ describe("advisor tool-call loop guard", () => {
 
 	it("keeps a cadence-skipped update across an advisor roster rebuild", async () => {
 		const { reviewStarts } = createAdvisor({
+			agentKind: "sub",
 			repeats: 0,
 			configs: [{ name: "Interval reviewer", reviewInterval: 2 }],
 		});
@@ -562,7 +564,7 @@ describe("advisor tool-call loop guard", () => {
 		expect(delivered).toContain("ENOENT: no such file or directory");
 	});
 
-	it("expires interruption immunity across tool-loop steps even for an agent-end reviewer", async () => {
+	it("routes a live concern as an aside even after interruption immunity expires", async () => {
 		const { advisor } = createAdvisor({
 			settings: { "advisor.immuneTurns": 1 },
 			repeats: 0,
@@ -596,7 +598,8 @@ describe("advisor tool-call loop guard", () => {
 					severity: "concern",
 				});
 			await new Promise<void>(resolve => setImmediate(resolve));
-			expect(live().agent.peekSteeringQueue()).toHaveLength(1);
+			expect(live().agent.peekSteeringQueue()).toHaveLength(0);
+			expect(live().yieldQueue.has("advisor")).toBe(true);
 		} finally {
 			live().agent.clearSteeringQueue();
 			releaseLiveRun.resolve();
@@ -604,10 +607,8 @@ describe("advisor tool-call loop guard", () => {
 		}
 	});
 
-	it("holds a final-review continuation during the post-interrupt cooldown", async () => {
-		// Inside the post-interrupt immune window a final-review concern
-		// preserves as a card instead of steering a second consecutive continuation.
-		const { advisor } = createAdvisor({
+	it("does not let live-tool interruption cooldown bypass Main's publication gate", async () => {
+		const { advisor, primaryMock } = createAdvisor({
 			repeats: 0,
 			configs: [{ name: "Final reviewer", reviewMode: "agent-end" }],
 			advice: [{ note: "finished work drops the audit row", severity: "concern" }],
@@ -617,10 +618,11 @@ describe("advisor tool-call loop guard", () => {
 		await promptAndCatchUp("only update");
 
 		expect(completions()).toBe(1);
-		expect(cards("drops the audit row")).toBe(1);
+		expect(primaryMock.calls).toHaveLength(2);
+		expect(cards("drops the audit row")).toBe(0);
 	});
 
-	it("releases deferred advice at a terminal boundary skipped by cadence", async () => {
+	it("delivers non-interrupting advice at the next decision even between intervals", async () => {
 		const note = "The missing file still needs a fallback path before this change is safe.";
 		createAdvisor({
 			settings: { "advisor.syncBacklog": "strict" },
@@ -651,10 +653,10 @@ describe("advisor tool-call loop guard", () => {
 		// Global policy is strict, but the turn reviewer overrides to "off": its
 		// review starts, yet the boundary never waits for it. The final
 		// reviewer's own "strict" override IS waited.
-		const primaryMock = createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] });
+		const primaryMock = createMockModel({ provider: "openai", responses: [{ content: ["primary complete"] }] });
 		let parkedReviewStarted = false;
 		const parkedMock = createMockModel({
-			provider: "anthropic",
+			provider: "openai",
 			responses: [
 				() => {
 					parkedReviewStarted = true;
@@ -663,7 +665,7 @@ describe("advisor tool-call loop guard", () => {
 			],
 		});
 		const finalMock = createMockModel({
-			provider: "anthropic",
+			provider: "openai",
 			responses: [
 				{
 					content: [
@@ -677,6 +679,7 @@ describe("advisor tool-call loop guard", () => {
 			],
 		});
 		session = createAdvisedSession({
+			agentKind: "sub",
 			authStorage,
 			dir: tempDir,
 			primary: primaryMock,
@@ -716,14 +719,15 @@ describe("advisor tool-call loop guard", () => {
 		reviewDelayMs: number,
 	): Promise<{ held: AgentSession; reviews: Context[] }> {
 		const advisorMock = createMockModel({
-			provider: "anthropic",
+			provider: "openai",
 			responses: [{ content: ["Reviewed."], delayMs: reviewDelayMs }],
 		});
 		const reviews: Context[] = [];
 		const held = createAdvisedSession({
+			agentKind: "sub",
 			authStorage,
 			dir: tempDir,
-			primary: createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] }),
+			primary: createMockModel({ provider: "openai", responses: [{ content: ["primary complete"] }] }),
 			settings: { "advisor.syncBacklog": "strict" },
 			advisorStreamFn: (streamModel, context, options) => {
 				reviews.push(context);

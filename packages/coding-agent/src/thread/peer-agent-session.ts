@@ -202,6 +202,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		mainBridge().remote.notify("emitIrcRelayObservation", this, record);
 	}
 
+	observeIrcCommunication(record: CustomMessage): void {
+		mainBridge().remote.notify("observeIrcCommunication", this, record);
+	}
+
 	subscribe(listener: AgentSessionEventListener): () => void {
 		this.#listeners.add(listener);
 		if (!this.#unsubscribe) {

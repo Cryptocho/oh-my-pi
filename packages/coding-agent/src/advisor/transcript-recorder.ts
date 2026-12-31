@@ -12,6 +12,7 @@ export {
 	advisorTranscriptFilename,
 	isAdvisorTranscriptName,
 } from "./transcript-names";
+export * from "../session/agent-trace-recorder";
 export * from "./transcript-costs";
 
 /**

@@ -20,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
+import { AGENT_TRACE_FILENAME } from "../session/agent-trace-recorder";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
@@ -219,6 +220,10 @@ async function addDirectoryToArchive(
 		return;
 	}
 	for (const entry of entries) {
+		// Agent traces can contain redacted prompts and visible model output. Keep
+		// them in the session-local sidecar unless the operator explicitly reads
+		// that file; a generic support bundle must not publish them by default.
+		if (entry.name === AGENT_TRACE_FILENAME) continue;
 		const entryPath = path.join(dirPath, entry.name);
 		const archivePath = `${archivePrefix}/${entry.name}`;
 		if (entry.isDirectory()) {

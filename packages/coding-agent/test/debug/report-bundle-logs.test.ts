@@ -10,6 +10,7 @@ import { RawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffe
 import { createReportBundle, type ReportBundleOptions } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { AGENT_TRACE_FILENAME } from "@oh-my-pi/pi-coding-agent/session/agent-trace-recorder";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { getConfigRootDir, getLogsDir, localDay, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
@@ -167,6 +168,20 @@ describe("report bundle logs", () => {
 });
 
 describe("report bundle contents", () => {
+	it("keeps private agent trace sidecars out of generic report bundles", async () => {
+		const root = await isolatedRoot();
+		const sessionFile = path.join(root, "session-main.jsonl");
+		const traceText = '{"event":"model.request","details":{"userPrompt":"private fixture"}}\n';
+		await Bun.write(sessionFile, '{"type":"session","version":3,"id":"main-session","cwd":"/"}\n');
+		await Bun.write(path.join(root, "session-main", AGENT_TRACE_FILENAME), traceText);
+
+		const { result, members } = await bundle({ sessionFile });
+
+		expect(result.files).not.toContain(`artifacts/${AGENT_TRACE_FILENAME}`);
+		expect([...members.keys()].some(name => name.endsWith(AGENT_TRACE_FILENAME))).toBe(false);
+		expect(await Bun.file(path.join(root, "session-main", AGENT_TRACE_FILENAME)).text()).toBe(traceText);
+	});
+
 	it("exports numeric memory diagnostics without live credentials or runtime type names", async () => {
 		await isolatedRoot();
 		const credential = `sk-ant-ort01-${crypto.randomUUID()}`;

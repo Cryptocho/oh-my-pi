@@ -48,6 +48,7 @@ import { getStatsByModel, getTimeSeries } from "./rollup";
 import { buildSpotlightDashboardJson, getSpotlightSessionContext } from "./spotlight-aggregator";
 import {
 	buildSessionTrace,
+	getSessionAgentTraceEvents,
 	getTraceEntry,
 	listSessionSummaries,
 	TRACE_ETAG_VERSION,
@@ -419,8 +420,8 @@ export async function handleApi(req: Request): Promise<Response> {
 			// (unchanged) poll returns 304 after stats only; only a changed
 			// tree pays the full re-read/re-parse/rebuild in
 			// buildSessionTrace (itself memoized for non-conditional polls).
-			// The fingerprint covers child transcripts, so a subagent-only
-			// append changes the ETag and never 304s stale.
+			// The fingerprint covers child transcripts and their agent sidecars,
+			// so an agent-only append changes the ETag and never 304s stale.
 			const clientEtag = req.headers.get("if-none-match");
 			let fingerprint: TraceFingerprint | undefined;
 			if (clientEtag) {
@@ -451,6 +452,28 @@ export async function handleApi(req: Request): Promise<Response> {
 			return Response.json({ entry });
 		} catch (err) {
 			if (err instanceof TracePathError) return Response.json({ error: err.message }, { status: 400 });
+			throw err;
+		}
+	}
+
+	if (path === "/api/session/agent-trace") {
+		const file = url.searchParams.get("file");
+		const agent = url.searchParams.get("agent");
+		const agentId = url.searchParams.get("agentId");
+		const traceId = url.searchParams.get("traceId");
+		const trackId = url.searchParams.get("trackId");
+		if (!file || !agent || !agentId || !traceId || !trackId) {
+			return Response.json({ error: "file, agent, agentId, traceId, and trackId required" }, { status: 400 });
+		}
+		if (agent !== "advisor" && agent !== "memory") {
+			return Response.json({ error: "unknown agent trace" }, { status: 400 });
+		}
+		try {
+			const events = await getSessionAgentTraceEvents(file, agent, agentId, traceId, trackId);
+			return Response.json({ events });
+		} catch (err) {
+			if (err instanceof TracePathError) return Response.json({ error: err.message }, { status: 400 });
+			if (isEnoent(err)) return Response.json({ error: "session not found" }, { status: 404 });
 			throw err;
 		}
 	}

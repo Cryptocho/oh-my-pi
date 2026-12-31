@@ -435,6 +435,7 @@ export type SessionHostProtocol = {
 	reloadContext: RpcMethod<[keepCache?: boolean], boolean>;
 	inheritableContext: RpcMethod<[], InheritedContext>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
+	observeIrcCommunication: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
 	settleInFlightMessagePersistence: RpcMethod<[], void>;
@@ -543,6 +544,7 @@ export type SessionBridgeProtocol = {
 	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], boolean>;
 	inheritableContext: RpcMethod<[session: AgentSessionHandle], InheritedContext>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
+	observeIrcCommunication: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
 
 /** Worker-side proxy of the main thread's bridge (remote-object kind `"agent-session-bridge"`). */

@@ -27,7 +27,7 @@ describe("advisor advise-only turn terminates the review", () => {
 	beforeAll(() => {
 		tempDir = TempDir.createSync("pi-advisor-advise-terminal-");
 		authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 	});
 
 	afterEach(async () => {
@@ -41,8 +41,8 @@ describe("advisor advise-only turn terminates the review", () => {
 	});
 
 	function createAdvisor(advisorResponses: MockResponse[]) {
-		const primaryMock = createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] });
-		const advisorMock = createMockModel({ provider: "anthropic", responses: advisorResponses });
+		const primaryMock = createMockModel({ provider: "openai", responses: [{ content: ["primary complete"] }] });
+		const advisorMock = createMockModel({ provider: "openai", responses: advisorResponses });
 		let readCalls = 0;
 		const readTool: AgentTool = {
 			name: "read",
@@ -56,6 +56,9 @@ describe("advisor advise-only turn terminates the review", () => {
 		};
 		const settings = Settings.isolated({
 			"advisor.syncBacklog": "1",
+			// Isolate the advisor tool loop: the concern is below this session's
+			// publication threshold, so it becomes a card rather than a revision.
+			"advisor.continueSeverity": "blocker",
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"todo.enabled": false,
@@ -72,7 +75,7 @@ describe("advisor advise-only turn terminates the review", () => {
 			advisorTools: fixedAdvisorTools(readTool),
 			advisorStreamFn: advisorMock.stream,
 		});
-		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		settings.setModelRole("advisor", "openai/gpt-4o-mini");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to be active");
@@ -112,6 +115,11 @@ describe("advisor advise-only turn terminates the review", () => {
 		expect(results.every(m => m.role === "toolResult" && !m.isError)).toBe(true);
 		if (!investigate) expect(advisor.state.messages.at(-1)).toMatchObject({ role: "toolResult", toolName: "advise" });
 		for (const note of notes.slice(0, noteCount)) expect(advisorCards(live).join("\n")).toContain(note);
+		const published = live.agent.state.messages.findIndex(message => message.role === "assistant");
+		const card = live.agent.state.messages.findIndex(
+			message => message.role === "custom" && message.customType === "advisor",
+		);
+		expect(card).toBeGreaterThan(published);
 	});
 });
 
@@ -169,7 +177,7 @@ describe("advisor silent review on Gemini", () => {
 				},
 				tools: [
 					{
-						functionDeclarations: [{ name: "advise" }],
+						functionDeclarations: [{ name: "advise" }, { name: "advisor_working_note" }],
 					},
 				],
 			});

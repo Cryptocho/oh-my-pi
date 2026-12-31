@@ -188,10 +188,11 @@ export async function createCleanseAgentRuntime(options: {
 		async followUp(worker: number, diagnostics: readonly CleanseDiagnostic[]): Promise<boolean> {
 			const agentId = workerAgentIds.get(worker);
 			if (!agentId) return false;
+			const body = prompt.render(followUpPrompt, { diagnostics: formatDiagnostics(diagnostics) });
 			const receipt = await IrcBus.global().send({
 				from: MAIN_AGENT_ID,
 				to: agentId,
-				body: prompt.render(followUpPrompt, { diagnostics: formatDiagnostics(diagnostics) }),
+				body,
 			});
 			if (receipt.outcome === "failed") return false;
 			sessionManager.appendCustomEntry("cleanse_follow_up", { worker, count: diagnostics.length });

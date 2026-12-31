@@ -10,6 +10,7 @@ import { getSessionTrace } from "../api";
 import { useQuery } from "../data/query";
 import type { SessionTrace, TraceSpan, TraceSpanKind, TraceTrack } from "../types";
 import { Card, ChartSkeleton, PageHeader, QueryView, SearchInput, Segmented } from "../ui";
+import { AgentTracePanel, type AgentTraceLoader } from "./AgentTracePanel";
 import { AggregatesPanel } from "./AggregatesPanel";
 import { Minimap } from "./Minimap";
 import { SpanDrawer, type TraceEntryLoader } from "./SpanDrawer";
@@ -85,6 +86,7 @@ export interface SessionTraceViewProps {
 	trace: SessionTrace;
 	view?: "timeline" | "full";
 	loadEntry?: TraceEntryLoader;
+	loadAgentTrace?: AgentTraceLoader | null;
 	/** Embedded viewers keep details inside their own layout, without a modal. */
 	embedded?: boolean;
 	onNavigate?: (trackId: string, entryId: string) => void;
@@ -95,6 +97,7 @@ export function SessionTraceView({
 	trace,
 	view = "full",
 	loadEntry,
+	loadAgentTrace,
 	embedded = false,
 	onNavigate,
 }: SessionTraceViewProps) {
@@ -387,6 +390,15 @@ export function SessionTraceView({
 				</div>
 			</Card>
 
+			{view === "full" && (
+				<AgentTracePanel
+					file={trace.file}
+					invocations={trace.agentTraces ?? []}
+					loadEvents={loadAgentTrace === undefined && embedded ? null : loadAgentTrace}
+					index={2}
+				/>
+			)}
+
 			<SpanDrawer
 				span={drawerOpen ? (selected?.span ?? null) : null}
 				track={selected?.track ?? null}
@@ -398,7 +410,7 @@ export function SessionTraceView({
 			/>
 
 			{view === "full" && (
-				<Card index={2} title="Transcript" description="Every span and marker in order; click to inspect" flush>
+				<Card index={3} title="Transcript" description="Every span and marker in order; click to inspect" flush>
 					<TranscriptList
 						tracks={tracks}
 						selection={selection}
@@ -409,7 +421,7 @@ export function SessionTraceView({
 					/>
 				</Card>
 			)}
-			{view === "full" && <AggregatesPanel toolStats={trace.summary.toolStats} index={3} />}
+			{view === "full" && <AggregatesPanel toolStats={trace.summary.toolStats} index={4} />}
 		</div>
 	);
 }

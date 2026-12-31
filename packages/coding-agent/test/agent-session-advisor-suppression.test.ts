@@ -415,7 +415,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
-	it("releases a strict final-review wait on user stop and preserves its blocker without restarting the run", async () => {
+	it("discards an unpublished answer and private feedback on user stop without restarting the run", async () => {
 		const reviewParked = Promise.withResolvers<void>();
 		const releaseReview = Promise.withResolvers<void>();
 		// The advise-only turn would end the review, so a sibling tool that waits for the advise
@@ -461,8 +461,8 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		await userInterrupt({ session, running });
 
 		expect(mock.calls).toHaveLength(1);
-		const cards = session.agent.state.messages.filter(isAdvisorCard);
-		expect(cards.some(card => card.content.includes("deletes the audit table"))).toBe(true);
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("FINAL ANSWER");
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("deletes the audit table");
 		releaseReview.resolve();
 		expect(await session.waitForAdvisorCatchup(1000)).toBe(true);
 		expect(mock.calls).toHaveLength(1);
@@ -510,17 +510,17 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		return { ...harness, running, release, events, catchupStarted: catchupStarted.promise };
 	}
 
-	it("announces a strict final-review wait after the answer and ends it before the run settles", async () => {
-		const { session, running, release, events, catchupStarted } = await finalAnswerWithParkedReview("strict");
+	it.each(["strict", "off"])("withholds the final answer until the review ends with syncBacklog=%s", async policy => {
+		const { session, running, release, events, catchupStarted } = await finalAnswerWithParkedReview(policy);
 		await catchupStarted;
-		expect(events).toEqual(["message_end", "advisor_catchup_start"]);
+		expect(events).toEqual(["advisor_catchup_start"]);
 		// A view returning mid-wait reads the parked wait from here; the default advisor has no name.
 		expect(session.advisorCatchup).toEqual([]);
 
 		release.resolve();
 		await session.waitForIdle();
 		await running;
-		expect(events).toEqual(["message_end", "advisor_catchup_start", "advisor_catchup_end", "agent_end"]);
+		expect(events).toEqual(["advisor_catchup_start", "advisor_catchup_end", "message_end", "agent_end"]);
 		expect(session.advisorCatchup).toBeUndefined();
 	});
 
@@ -530,15 +530,9 @@ describe("AgentSession advisor auto-resume suppression", () => {
 
 		await userInterrupt(harness);
 		harness.release.resolve();
-		expect(harness.events).toEqual(["message_end", "advisor_catchup_start", "advisor_catchup_end", "agent_end"]);
-	});
-
-	it("announces no review wait when the primary does not wait on its advisors", async () => {
-		const { session, running, release, events } = await finalAnswerWithParkedReview("off");
-		await session.waitForIdle();
-		await running;
-		release.resolve();
-		expect(events).toEqual(["message_end", "agent_end"]);
+		expect(harness.events.slice(0, 2)).toEqual(["advisor_catchup_start", "advisor_catchup_end"]);
+		expect(harness.events.at(-1)).toBe("agent_end");
+		expect(JSON.stringify(harness.session.agent.state.messages)).not.toContain("FINAL ANSWER");
 	});
 
 	it("wakes a turn for an IRC aside stranded across a user interrupt", async () => {

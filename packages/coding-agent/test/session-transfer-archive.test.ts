@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { AGENT_TRACE_FILENAME } from "@oh-my-pi/pi-coding-agent/session/agent-trace-recorder";
 import { BlobStore, isBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -48,6 +49,7 @@ describe("omp session pack/unpack archive", () => {
 		const artifacts = source.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "0-Explore.jsonl"), '{"type":"session","id":"sub","cwd":"/x"}\n');
 		await Bun.write(path.join(artifacts, "1.bash.log"), "build output");
+		await Bun.write(path.join(artifacts, AGENT_TRACE_FILENAME), '{"details":{"userPrompt":"private fixture"}}\n');
 		const archive = path.join(dirs.dir, "out", "session.tar");
 		expect((await packSession(source, archive)).missingBlobs).toEqual([]);
 		fs.mkdirSync(cloudCwd(), { recursive: true });
@@ -85,6 +87,7 @@ describe("omp session pack/unpack archive", () => {
 		const artifacts = result.sessionFile.slice(0, -".jsonl".length);
 		expect(await Bun.file(path.join(artifacts, "1.bash.log")).text()).toBe("build output");
 		expect(await Bun.file(path.join(artifacts, "0-Explore.jsonl")).text()).toContain('"id":"sub"');
+		expect(await Bun.file(path.join(artifacts, AGENT_TRACE_FILENAME)).exists()).toBe(false);
 
 		// The journal keeps a blob ref; the bytes come from this machine's blob store.
 		expect(isBlobRef(userImage(after)?.data ?? "")).toBe(true);

@@ -119,6 +119,30 @@ export interface AgentTurnEndContext {
 	unresolvedToolCallIds?: string[];
 }
 
+/**
+ * Optional host review for a terminal assistant candidate. Candidate events are
+ * withheld until review accepts them; a non-empty result becomes private input
+ * to a correction request and is not emitted as transcript events.
+ */
+export interface AgentFinalReview {
+	/** Whether a final candidate from the next model response should be reviewed. */
+	enabled: () => boolean;
+	/**
+	 * Review a candidate before any of its message/turn events are published.
+	 * `messages` excludes `candidate`. Return feedback to reject the candidate,
+	 * or nothing/empty feedback to accept it.
+	 */
+	review: (
+		messages: AgentMessage[],
+		candidate: AssistantMessage,
+		signal?: AbortSignal,
+	) => Promise<AgentMessage[] | undefined>;
+	/** Called once feedback is part of a provider-bound request about to dispatch. */
+	onFeedback?: (feedback: AgentMessage[]) => void;
+	/** Called when a withheld candidate is discarded; the retry flag is true only for feedback-driven continuation. */
+	onDiscard?: (candidate: AssistantMessage, retryingWithFeedback: boolean) => void;
+}
+
 export interface AgentPreModelCallStop {
 	/** Stop the agent loop before sending the next provider request. */
 	stop: true;
@@ -300,6 +324,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
+	/** Withhold terminal assistant candidates until the host accepts them. */
+	finalReview?: AgentFinalReview;
 	/** @internal Reuse the agent's cached context counts for live throughput estimates. */
 	tokenThroughputTokenizer?: Tokenizer;
 

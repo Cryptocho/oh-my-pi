@@ -5,8 +5,10 @@ import { sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skill
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { redactMemorySecrets } from "../memory-backend/redact";
 import { sanitizeMemoryChange } from "../memories/documents";
 import { enqueueMemoryChange, type MemoryScope } from "../memories/queue";
+import { recordMemoryTrace } from "../memories/trace";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
 
@@ -79,7 +81,23 @@ export class LearnTool implements AgentTool<typeof learnSchema> {
 	}
 
 	async execute(_toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
-		const memoryMessage = this.#queueLesson(params);
+		let memoryMessage: string;
+		try {
+			memoryMessage = await this.#queueLesson(params, _toolCallId);
+		} catch (error) {
+			await recordMemoryTrace(this.session.getSessionFile(), {
+				agent: "memory",
+				agentId: this.session.getSessionId?.() ?? _toolCallId,
+				event: "queue.reject",
+				traceId: crypto.randomUUID(),
+				details: {
+					toolCallId: _toolCallId,
+					outcome: "rejected",
+					reason: redactMemorySecrets(errorMessage(error)),
+				},
+			});
+			throw error;
+		}
 		const skill = params.skill;
 		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });
 
@@ -114,7 +132,7 @@ export class LearnTool implements AgentTool<typeof learnSchema> {
 	}
 
 	/** Durably queues a sanitized lesson; throws when empty, so no skill is written. */
-	#queueLesson(params: LearnParams): string {
+	async #queueLesson(params: LearnParams, toolCallId: string): Promise<string> {
 		if (cfgMemoryBackend.get(this.session.settings) !== "local") {
 			throw new Error("Local memory is disabled; no lesson was queued.");
 		}
@@ -125,13 +143,35 @@ export class LearnTool implements AgentTool<typeof learnSchema> {
 		const change = sanitizeMemoryChange({ memory: params.memory, context: params.context });
 		if (!change.memory) throw new Error("Lesson was empty after sanitization; nothing queued.");
 		const memoryName = this.session.getAgentSession?.()?.promptPresetMemory;
-		enqueueMemoryChange(
+		const sessionFile = this.session.getSessionFile();
+		const sessionId = this.session.getSessionId?.() ?? undefined;
+		const queued = enqueueMemoryChange(
 			this.session.settings.getAgentDir(),
 			this.session.cwd,
 			scope,
 			change,
 			scope === "global" ? memoryName : undefined,
+			{
+				sessionId,
+				sessionFile: sessionFile ?? undefined,
+				toolCallId,
+			},
 		);
+		if (!queued) throw new Error("Lesson was empty after sanitization; nothing queued.");
+		if (queued.traceId) {
+			await recordMemoryTrace(sessionFile, {
+				agent: "memory",
+				agentId: sessionId ?? toolCallId,
+				event: "queue.enqueue",
+				traceId: queued.traceId,
+				details: {
+					changeId: queued.changeId,
+					toolCallId,
+					scope,
+					outcome: "queued",
+				},
+			});
+		}
 		return `Lesson queued for ${scope} memory`;
 	}
 }

@@ -65,6 +65,12 @@ export interface HistoryFormatOptions {
 	 */
 	expandToolIO?: boolean;
 	/**
+	 * Render complete transformed tool arguments (with `i` shown separately),
+	 * intent, and result text. This deliberately has no per-field preview cap;
+	 * callers must apply their overall transcript/runtime budget.
+	 */
+	expandFullToolDetails?: boolean;
+	/**
 	 * Transform tool input/output — expanded bodies and one-line previews —
 	 * before any byte, line or character truncation. The advisor passes its
 	 * secret redaction here: a cut through a secret leaves a fragment that no
@@ -80,6 +86,13 @@ export interface HistoryFormatOptions {
 	 */
 	toolResultIndex?: ReadonlyMap<string, ToolResultMessage>;
 	consumedToolCallIds?: Set<string>;
+	/**
+	 * Per-reviewer set of agent:// call ids whose message body was already
+	 * delivered in an earlier Advisor batch.
+	 */
+	previouslyRenderedIrcToolCallIds?: ReadonlySet<string>;
+	/** IRC records whose body duplication was precomputed once for a full chunked batch. */
+	precomputedIrcBodyOmissions?: ReadonlySet<AgentMessage>;
 	/**
 	 * Chunked rendering state: a mutable holder for the watched-role label
 	 * (`**user**:` / `**agent**:`) that ended the previous chunk. Lets a caller
@@ -339,6 +352,16 @@ function boundedAdvisorBody(label: string, text: string, transform?: ToolIOTrans
 	return `${label}${bounded.truncated ? " (truncated here)" : ""}:\n${bounded.content}`;
 }
 
+function advisorBody(
+	label: string,
+	text: string,
+	transform: ToolIOTransform | undefined,
+	expandFullDetails: boolean,
+): string {
+	if (expandFullDetails) return `${label}:\n${fencedText(transform?.(text) ?? text, "text")}`;
+	return boundedAdvisorBody(label, text, transform);
+}
+
 function advisorTaskAssignment(args: Record<string, unknown>, transform?: ToolIOTransform): string | undefined {
 	try {
 		const json = JSON.stringify(
@@ -356,17 +379,23 @@ function toolCallLine(
 	name: string,
 	args: Record<string, unknown> | undefined,
 	result: ToolResultMessage | undefined,
+	callId?: string,
+	omitAgentMessageBody = false,
 	includeToolIntent?: boolean,
 	expandEditDiffs?: boolean,
 	expandToolIO?: boolean,
+	expandFullToolDetails?: boolean,
 	transformExpandedToolIO?: ToolIOTransform,
 	audience: HistoryAudience = "model",
 ): string {
-	const primaryArg =
-		audience === "advisor" && name === "task"
-			? "assignment"
-			: formatToolCallPrimaryArg(name, args, transformExpandedToolIO);
-	const head = `→ ${name}(${primaryArg})`;
+	let primaryArg = "";
+	if (!expandFullToolDetails) {
+		primaryArg =
+			audience === "advisor" && name === "task"
+				? "assignment"
+				: formatToolCallPrimaryArg(name, args, transformExpandedToolIO);
+	}
+	const head = expandFullToolDetails ? `→ ${name}` : `→ ${name}(${primaryArg})`;
 	const rawResultText = result ? contentToText(result.content) : undefined;
 	const visibleResultText =
 		rawResultText === undefined ? undefined : (transformExpandedToolIO?.(rawResultText) ?? rawResultText);
@@ -377,21 +406,72 @@ function toolCallLine(
 		const lines = lineCount(rawResultText ?? "");
 		const count = `${lines} ${lines === 1 ? "line" : "lines"}`;
 		if (result.isError) {
-			const firstLine = formatToolResultErrorPreview(visibleResultText ?? "");
+			const firstLine = expandFullToolDetails ? "" : formatToolResultErrorPreview(visibleResultText ?? "");
 			base = firstLine ? `${head} ⇒ error · ${count} — ${firstLine}` : `${head} ⇒ error · ${count}`;
 		} else {
 			base = `${head} ⇒ ok · ${count}`;
 		}
 	}
 
-	if (expandEditDiffs) {
+	if (expandEditDiffs && !expandFullToolDetails) {
 		const diff = (result?.details as { diff?: unknown } | undefined)?.diff;
 		if (typeof diff === "string" && diff.trim()) {
 			base = `${base}\n${boundedFencedToolContext(transformExpandedToolIO?.(diff) ?? diff, "diff", EXPANDED_DIFF_MAX_LINES).content}`;
 		}
 	}
 
-	if (expandToolIO) {
+	if (expandFullToolDetails) {
+		const sections: string[] = [];
+		if (args !== undefined) {
+			try {
+				const argumentsWithoutIntent =
+					args && typeof args === "object"
+						? Object.fromEntries(
+								Object.entries(args).filter(
+									([key]) =>
+										key !== INTENT_FIELD && !(omitAgentMessageBody && name === "write" && key === "content"),
+								),
+							)
+						: args;
+				const serialized = JSON.stringify(
+					argumentsWithoutIntent,
+					(_key, value) => (typeof value === "string" ? (transformExpandedToolIO?.(value) ?? value) : value),
+					2,
+				);
+				if (serialized !== undefined) sections.push(`Tool arguments:\n${fencedText(serialized, "json")}`);
+			} catch {
+				sections.push("Tool arguments: [unavailable]");
+			}
+		}
+		if (omitAgentMessageBody && name === "write") {
+			sections.push(`Agent message body for tool call ${callId ?? "?"} was already shown in an earlier IRC update.`);
+		}
+		const intent = args?.[INTENT_FIELD];
+		if (typeof intent === "string" && intent.trim()) {
+			sections.push(advisorBody("Tool intent", intent, transformExpandedToolIO, true));
+		}
+		if (result && visibleResultText !== undefined) {
+			const toolTruncated =
+				isRecord(result.details) && isRecord(result.details.meta) && result.details.meta.truncation !== undefined;
+			sections.push(
+				advisorBody(
+					toolTruncated ? "Tool result (the tool itself truncated its output)" : "Tool result",
+					visibleResultText,
+					undefined,
+					true,
+				),
+			);
+		}
+		if (expandEditDiffs) {
+			const diff = (result?.details as { diff?: unknown } | undefined)?.diff;
+			if (typeof diff === "string" && diff.trim() && !rawResultText?.includes(diff)) {
+				sections.push(
+					`Tool diff (structured detail):\n${fencedText(transformExpandedToolIO?.(diff) ?? diff, "diff")}`,
+				);
+			}
+		}
+		if (sections.length > 0) base = `${base}\n${sections.join("\n")}`;
+	} else if (expandToolIO) {
 		const sections: string[] = [];
 		if (audience === "advisor" && name === "task" && args) {
 			const assignment = advisorTaskAssignment(args, transformExpandedToolIO);
@@ -454,9 +534,99 @@ function toolCallLine(
 		if (sections.length > 0) base = `${base}\n${sections.join("\n")}`;
 	}
 
-	const formattedIntent = includeToolIntent ? formatToolCallIntentPreview(args, transformExpandedToolIO) : undefined;
+	const formattedIntent =
+		includeToolIntent && !expandFullToolDetails
+			? formatToolCallIntentPreview(args, transformExpandedToolIO)
+			: undefined;
 	if (formattedIntent) return `// ${formattedIntent}\n${base}`;
 	return base;
+}
+
+function messageDetails(message: AgentMessage): Record<string, unknown> | undefined {
+	if (message.role !== "custom" && message.role !== "hookMessage") return undefined;
+	const details = (message as CustomMessage | HookMessage).details;
+	return isRecord(details) ? details : undefined;
+}
+
+function agentWriteRecipient(args: Record<string, unknown> | undefined): string | undefined {
+	if (typeof args?.path !== "string") return undefined;
+	return /^agent:\/\/([^/?#]+)(?:[/?#]|$)/.exec(args.path)?.[1];
+}
+
+/**
+ * Collect stable agent:// call IDs from an Advisor update. The IRC producer
+ * attaches the same ID to its outgoing record, so either side can be delivered
+ * first without comparing message contents.
+ */
+export function collectRenderedAdvisorIrcToolCallIds(messages: readonly AgentMessage[]): ReadonlySet<string> {
+	const ids = new Set<string>();
+	for (const message of messages) {
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (
+					block.type === "toolCall" &&
+					block.name === "write" &&
+					agentWriteRecipient(block.arguments) &&
+					typeof block.arguments.content === "string"
+				) {
+					ids.add(block.id);
+				}
+			}
+		} else if (message.role === "custom" || message.role === "hookMessage") {
+			const details = messageDetails(message);
+			if (message.customType === "irc:outgoing" && typeof details?.toolCallId === "string") {
+				ids.add(details.toolCallId);
+			}
+		}
+	}
+	return ids;
+}
+
+/** Precompute exact-ID IRC body duplicates once for a logical Advisor batch. */
+export function findAdvisorIrcBodyOmissions(
+	messages: readonly AgentMessage[],
+	previouslyRenderedIrcToolCallIds: ReadonlySet<string> = new Set<string>(),
+): ReadonlySet<AgentMessage> {
+	const omitted = new Set<AgentMessage>();
+	const parentIrcIds = new Set<string>();
+	const currentWriteCallIds = new Set<string>();
+
+	for (const message of messages) {
+		if (message.role === "user" && isRecord(message) && isRecord(message.parentIrc)) {
+			const parent = message.parentIrc;
+			if (typeof parent.id === "string") parentIrcIds.add(parent.id);
+		}
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (
+					block.type === "toolCall" &&
+					block.name === "write" &&
+					agentWriteRecipient(block.arguments) &&
+					typeof block.arguments.content === "string"
+				) {
+					currentWriteCallIds.add(block.id);
+				}
+			}
+		}
+	}
+
+	for (const message of messages) {
+		const details = messageDetails(message);
+		if (!details) continue;
+		if (message.role !== "custom" && message.role !== "hookMessage") continue;
+		if (message.customType === "irc:incoming") {
+			if (typeof details.id === "string" && parentIrcIds.has(details.id)) omitted.add(message);
+		} else if (message.customType === "irc:outgoing") {
+			const toolCallId = details.toolCallId;
+			if (
+				typeof toolCallId === "string" &&
+				(currentWriteCallIds.has(toolCallId) || previouslyRenderedIrcToolCallIds.has(toolCallId))
+			) {
+				omitted.add(message);
+			}
+		}
+	}
+	return omitted;
 }
 
 /** One line for a user-initiated `!`/`$` execution. Always attributed to the
@@ -513,49 +683,82 @@ const CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES: Record<string, true> = {
 const LEGACY_IMAGE_ATTACHMENT_INDEX = /`(?:\[Image #(\d+)\]|\$\$IMG(\d+)\$\$)`/;
 const LEGACY_IMAGE_ATTACHMENT_PATH = /^Source path: `(.+)`$/m;
 
-/** One-liner for custom/hook messages: `[irc] A → B: body…`. */
+/** Compact custom/hook line, with an opt-in full body for advisor evidence. */
 function customOneLiner(
 	msg: CustomMessage | HookMessage,
 	transform?: ToolIOTransform,
 	audience: HistoryAudience = "model",
+	expandFullDetails = false,
+	omitDuplicateBody = false,
 ): string {
 	const details = (msg.details ?? {}) as Record<string, unknown>;
 	const str = (key: string): string => (typeof details[key] === "string" ? (details[key] as string) : "");
+	const shown = (key: string): string => transform?.(str(key)) ?? str(key);
+	const identity = (): string => (str("id") ? ` id=${shown("id")}` : "");
 	switch (msg.customType) {
 		case "irc:incoming": {
 			if (audience === "advisor") {
-				return boundedAdvisorBody(`[agent IRC] ${str("from") || "?"} → primary`, str("message"), transform);
+				const replyTo = str("replyTo");
+				const label = `[agent IRC${identity()}${replyTo ? ` replyTo=${shown("replyTo")}` : ""}] ${shown("from") || "?"} → primary`;
+				if (omitDuplicateBody) return `${label} (body is shown in the matching parent IRC message)`;
+				return advisorBody(label, str("message"), transform, expandFullDetails);
 			}
 			return `[irc] ${str("from") || "?"} → me: ${previewLine(str("message"), transform)}`;
 		}
 		case "irc:relay": {
 			if (audience === "advisor") {
-				return boundedAdvisorBody(
-					`[agent IRC relay] ${str("from") || "?"} → ${str("to") || "?"}`,
+				return advisorBody(
+					`[agent IRC relay${identity()}] ${shown("from") || "?"} → ${shown("to") || "?"}`,
 					str("body"),
 					transform,
+					expandFullDetails,
 				);
 			}
 			return `[irc] ${str("from") || "?"} → ${str("to") || "?"}: ${previewLine(str("body"), transform)}`;
+		}
+		case "irc:outgoing": {
+			if (audience === "advisor") {
+				const recipient = shown("to") || "?";
+				const body = str("message") || str("body");
+				const toolCallId = str("toolCallId");
+				const label = `[agent IRC outgoing${identity()}${toolCallId ? ` toolCallId=${shown("toolCallId")}` : ""}] primary → ${recipient}`;
+				if (omitDuplicateBody) {
+					return `${label} (body already shown for this agent:// call)`;
+				}
+				return advisorBody(label, body, transform, expandFullDetails);
+			}
+			return `[irc:outgoing] ${previewLine(contentToText(msg.content), transform)}`;
 		}
 		case "irc:workpool":
 			return `[pool] ${str("pool")} → ${str("to") || "?"}: ${previewLine(str("body"), transform)}`;
 		case "async-result": {
 			const jobs = Array.isArray(details.jobs) && details.jobs.length > 0 ? details.jobs : [details];
-			const labels = jobs
+			const jobLabels = jobs
 				.map(job => {
 					const j = (job ?? {}) as Record<string, unknown>;
 					return typeof j.label === "string" && j.label ? j.label : typeof j.jobId === "string" ? j.jobId : "job";
 				})
 				.join(", ");
+			const detailedJobLabels = jobs
+				.map(job => {
+					const j = (job ?? {}) as Record<string, unknown>;
+					const label = typeof j.label === "string" && j.label ? j.label : "job";
+					const jobId = typeof j.jobId === "string" && j.jobId ? j.jobId : undefined;
+					return jobId ? `${label} (${jobId})` : label;
+				})
+				.join(", ");
 			if (audience === "advisor") {
-				return boundedAdvisorBody(
-					`[agent async-result delivery] ${previewLine(labels, transform)}`,
+				const label = expandFullDetails
+					? (transform?.(detailedJobLabels) ?? detailedJobLabels)
+					: previewLine(detailedJobLabels, transform);
+				return advisorBody(
+					`[agent async-result delivery] ${label}`,
 					contentToText(msg.content),
 					transform,
+					expandFullDetails,
 				);
 			}
-			return `[async-result] ${previewLine(labels, transform)}`;
+			return `[async-result] ${previewLine(jobLabels, transform)}`;
 		}
 		case "image-attachment": {
 			// The notice body is model-facing boilerplate; its path would be cut by `oneLine`.
@@ -586,14 +789,17 @@ function customOneLiner(
 /**
  * One line for a message outside the user–assistant exchange: a user `!`/`$`
  * execution, a custom or hook message, a branch or compaction summary, a file
- * mention. `undefined` for exchange messages and for messages transcripts
- * hide. Shared by this serializer and the budgeted transcript view
+ * mention. In full advisor mode, coordination bodies use fenced blocks and
+ * retain source ids. `undefined` for exchange messages and hidden entries.
+ * Shared by this serializer and the budgeted transcript view
  * (`transcript-view.ts`).
  */
 export function formatHistoryEventLine(
 	msg: AgentMessage,
 	transform?: ToolIOTransform,
 	audience: HistoryAudience = "human",
+	expandFullDetails = false,
+	omitDuplicateBody = false,
 ): string | undefined {
 	switch (msg.role) {
 		case "bashExecution": {
@@ -613,6 +819,7 @@ export function formatHistoryEventLine(
 				audience === "advisor" &&
 				(custom.customType === "irc:incoming" ||
 					custom.customType === "irc:relay" ||
+					custom.customType === "irc:outgoing" ||
 					custom.customType === "async-result");
 			if (audience === "human" && custom.display && custom.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
 				return compactionMarkerLabel(custom.details, portableCompactionSymbols);
@@ -629,7 +836,7 @@ export function formatHistoryEventLine(
 			if (audience === "human" && custom.customType === "handoff") {
 				return `[${compactionLabel("handoff", "done", portableCompactionSymbols)}] ${previewLine(contentToText(custom.content), transform)}`;
 			}
-			return customOneLiner(custom, transform, audience);
+			return customOneLiner(custom, transform, audience, expandFullDetails, omitDuplicateBody);
 		}
 		case "branchSummary": {
 			const branchMsg = msg as BranchSummaryMessage;
@@ -659,6 +866,7 @@ export function formatHistoryEventLine(
 export function formatSessionHistoryMarkdown(messages: unknown[], opts?: HistoryFormatOptions): string {
 	const typed = messages as AgentMessage[];
 	const audience = opts?.audience ?? "model";
+	const expandFullToolDetails = opts?.expandFullToolDetails === true;
 	const lines: string[] = [];
 	if (opts?.title) {
 		lines.push(`# ${opts.title}`, "");
@@ -676,6 +884,12 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			}
 		}
 		resultsByCallId = local;
+	}
+	let omittedIrcBodies: ReadonlySet<AgentMessage> = new Set<AgentMessage>();
+	if (audience === "advisor" && expandFullToolDetails) {
+		omittedIrcBodies =
+			opts?.precomputedIrcBodyOmissions ??
+			findAdvisorIrcBodyOmissions(typed, opts?.previouslyRenderedIrcToolCallIds);
 	}
 	const consumed = opts?.consumedToolCallIds ?? new Set<string>();
 	// In watched mode, consecutive same-role messages collapse under one label
@@ -731,9 +945,12 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 								block.name,
 								block.arguments,
 								result,
+								block.id,
+								audience === "advisor" && opts?.previouslyRenderedIrcToolCallIds?.has(block.id) === true,
 								opts?.includeToolIntent,
 								opts?.expandEditDiffs,
 								opts?.expandToolIO,
+								expandFullToolDetails,
 								opts?.transformExpandedToolIO,
 								audience,
 							),
@@ -765,9 +982,12 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 						msg.toolName,
 						undefined,
 						msg,
+						msg.toolCallId,
+						false,
 						opts?.includeToolIntent,
 						opts?.expandEditDiffs,
 						opts?.expandToolIO,
+						expandFullToolDetails,
 						opts?.transformExpandedToolIO,
 						audience,
 					),
@@ -778,7 +998,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			}
 			case "bashExecution":
 			case "pythonExecution": {
-				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO, audience);
+				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO, audience, expandFullToolDetails);
 				if (line === undefined) break;
 				if (opts?.watchedRoles) {
 					pushWatchedRole("**user**:", line);
@@ -791,7 +1011,13 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			case "custom":
 			case "hookMessage": {
 				const custom = msg as CustomMessage | HookMessage;
-				const line = formatHistoryEventLine(custom, opts?.transformExpandedToolIO, audience);
+				const line = formatHistoryEventLine(
+					custom,
+					opts?.transformExpandedToolIO,
+					audience,
+					expandFullToolDetails,
+					omittedIrcBodies.has(custom),
+				);
 				if (line === undefined) break;
 				if (opts?.expandPrimaryContext && PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType)) {
 					const text = contentToText(custom.content).trim();
@@ -812,7 +1038,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			case "branchSummary":
 			case "compactionSummary":
 			case "fileMention": {
-				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO, audience);
+				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO, audience, expandFullToolDetails);
 				if (line !== undefined) lines.push(line, "");
 				lastWatchedLabel = undefined;
 				break;

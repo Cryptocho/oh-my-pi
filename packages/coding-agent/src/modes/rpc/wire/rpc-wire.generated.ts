@@ -114,6 +114,8 @@ export interface ParentIrc {
 	from: string;
 	/** Message body as the parent wrote it. */
 	body: string;
+	/** Stable IRC message id used to correlate duplicate transcript views. */
+	id?: string;
 }
 
 export interface UserMessage {

@@ -11,7 +11,10 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { renderAdvisorDeltaChunks } from "@oh-my-pi/pi-coding-agent/advisor/delta-split";
-import { formatSessionHistoryMarkdown } from "@oh-my-pi/pi-coding-agent/session/session-history-format";
+import {
+	collectRenderedAdvisorIrcToolCallIds,
+	formatSessionHistoryMarkdown,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-format";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
 /** An assistant tool call and its paired result; `result` overrides result fields (isError, details). */
@@ -301,6 +304,187 @@ describe("formatSessionHistoryMarkdown", () => {
 		expect(output).not.toContain('PRIVATE\\n\\"quoted\\"');
 	});
 
+	it("renders complete advisor tool details and keeps a matching IRC body only once", () => {
+		const secret = "PRIVATE_FULL_DETAIL";
+		const placeholder = "$$IMG42$$";
+		const intent = `Deliver the complete review ${"with context ".repeat(16)}\nwithout shortening it.`;
+		const body = `IRC_BODY_START ${secret} ${placeholder}\n${"body-line ".repeat(1_400)}IRC_BODY_END`;
+		const resultText = `TOOL_RESULT_START ${secret} ${placeholder}\n${"result-line ".repeat(1_400)}TOOL_RESULT_END`;
+		const delta = [
+			...toolPair("write", { path: "agent://Reviewer", content: body, [INTENT_FIELD]: intent }, resultText),
+			{
+				role: "custom",
+				customType: "irc:outgoing",
+				content: "The UI copy is not source evidence.",
+				display: false,
+				details: { id: "irc-42", toolCallId: "c1", from: "Main", to: "Reviewer", message: body },
+				attribution: "agent",
+				timestamp: 3,
+			},
+		] as AgentMessage[];
+		const output = formatSessionHistoryMarkdown(delta, {
+			audience: "advisor",
+			includeToolIntent: true,
+			expandToolIO: true,
+			expandFullToolDetails: true,
+			transformExpandedToolIO: text => text.replaceAll(secret, "[REDACTED]"),
+		});
+
+		expect(output).toContain(`→ write ⇒ ok · ${resultText.split("\n").length} lines`);
+		expect(output).toContain("Tool arguments:");
+		expect(output).toContain("Tool intent:");
+		expect(output).toContain(intent);
+		expect(output.match(/Deliver the complete review/g)).toHaveLength(1);
+		expect(output).not.toContain('"i":');
+		expect(output).toContain("IRC_BODY_END");
+		expect(output).toContain("TOOL_RESULT_END");
+		expect(output).toContain("[REDACTED]");
+		expect(output).toContain(placeholder);
+		expect(output).toContain("[agent IRC outgoing id=irc-42 toolCallId=c1] primary → Reviewer");
+		expect(output).toContain("body already shown for this agent:// call");
+		expect(output.match(/IRC_BODY_START/g)).toHaveLength(1);
+		expect(output).not.toContain(secret);
+		expect(output).not.toContain("Agent message to agent://Reviewer");
+		expect(output).not.toContain("truncated here");
+
+		const chunks = renderAdvisorDeltaChunks(delta, {
+			wip: false,
+			includeThinking: false,
+			advisorRegexSecretValues: new Set(),
+			obfuscator: { obfuscate: text => text.replaceAll(secret, "[REDACTED]") },
+		});
+		const chunked = (chunks ?? [])
+			.map(chunk => (chunk as { content: { text: string }[] }).content[0].text)
+			.join("\n");
+		expect(chunked).toContain("[agent IRC outgoing id=irc-42 toolCallId=c1] primary → Reviewer");
+		expect(chunked.match(/IRC_BODY_START/g)).toHaveLength(1);
+		expect(chunked).not.toContain(secret);
+
+		const ordinary = formatSessionHistoryMarkdown(delta);
+		expect(ordinary).toContain("→ write(agent://Reviewer) ⇒ ok");
+		expect(ordinary).not.toContain("IRC_BODY_END");
+
+		expect(collectRenderedAdvisorIrcToolCallIds(delta).has("c1")).toBe(true);
+
+		const previousBatch = renderAdvisorDeltaChunks(delta.slice(0, 2), {
+			wip: false,
+			includeThinking: false,
+			advisorRegexSecretValues: new Set(),
+			previouslyRenderedIrcToolCallIds: new Set(["c1"]),
+		});
+		const previousBatchText = (previousBatch ?? [])
+			.map(chunk => (chunk as { content: { text: string }[] }).content[0].text)
+			.join("\n");
+		expect(previousBatchText).not.toContain("IRC_BODY_START");
+		expect(previousBatchText).toContain("Agent message body for tool call c1 was already shown");
+		expect(previousBatchText).toContain("Tool intent:");
+		expect(previousBatchText).toContain("TOOL_RESULT_END");
+
+		const laterEvent = renderAdvisorDeltaChunks([delta[2]], {
+			wip: false,
+			includeThinking: false,
+			advisorRegexSecretValues: new Set(),
+			previouslyRenderedIrcToolCallIds: new Set(["c1"]),
+		});
+		const laterEventText = (laterEvent ?? [])
+			.map(chunk => (chunk as { content: { text: string }[] }).content[0].text)
+			.join("\n");
+		expect(laterEventText).toContain("[agent IRC outgoing id=irc-42 toolCallId=c1]");
+		expect(laterEventText).not.toContain("IRC_BODY_START");
+
+		const eventFirst = renderAdvisorDeltaChunks([delta[2]], {
+			wip: false,
+			includeThinking: false,
+			advisorRegexSecretValues: new Set(),
+		});
+		const eventFirstText = (eventFirst ?? [])
+			.map(chunk => (chunk as { content: { text: string }[] }).content[0].text)
+			.join("\n");
+		const seenFromEvent = collectRenderedAdvisorIrcToolCallIds([delta[2]]);
+		expect(eventFirstText).toContain("IRC_BODY_START");
+		expect(seenFromEvent.has("c1")).toBe(true);
+		const laterCall = renderAdvisorDeltaChunks(delta.slice(0, 2), {
+			wip: false,
+			includeThinking: false,
+			advisorRegexSecretValues: new Set(),
+			previouslyRenderedIrcToolCallIds: seenFromEvent,
+		});
+		const laterCallText = (laterCall ?? [])
+			.map(chunk => (chunk as { content: { text: string }[] }).content[0].text)
+			.join("\n");
+		expect(laterCallText).not.toContain("IRC_BODY_START");
+		expect(laterCallText).toContain("Agent message body for tool call c1 was already shown");
+
+		const distinctSend = {
+			...delta[2],
+			details: { id: "irc-43", toolCallId: "c2", from: "Main", to: "Reviewer", message: body },
+		} as AgentMessage;
+		const repeatedBodyOutput = formatSessionHistoryMarkdown([...delta.slice(0, 2), distinctSend], {
+			audience: "advisor",
+			expandFullToolDetails: true,
+		});
+		expect(repeatedBodyOutput.match(/IRC_BODY_START/g)).toHaveLength(2);
+	});
+
+	it("keeps full incoming IRC and async evidence bodies while preserving IDs and job labels", () => {
+		const ircBody = `INCOMING_BODY_START ${"irc-line ".repeat(1_300)}INCOMING_BODY_END`;
+		const asyncBody = `<system-notice>ASYNC_BODY_START ${"async-line ".repeat(1_300)}ASYNC_BODY_END</system-notice>`;
+		const messages = [
+			{
+				role: "user",
+				content: ircBody,
+				parentIrc: { id: "irc-in-7", from: "Reviewer", body: ircBody },
+				attribution: "agent",
+				timestamp: 1,
+			},
+			{
+				role: "custom",
+				customType: "irc:incoming",
+				content: "rendered prompt wrapper",
+				display: false,
+				details: { id: "irc-in-7", replyTo: "irc-parent-2", from: "Reviewer", message: ircBody },
+				attribution: "agent",
+				timestamp: 2,
+			},
+			{
+				role: "custom",
+				customType: "irc:relay",
+				content: "relay wrapper",
+				details: { id: "irc-relay-9", from: "Reviewer", to: "Scout", body: ircBody },
+				attribution: "agent",
+				timestamp: 3,
+			},
+			{
+				role: "custom",
+				customType: "irc:incoming",
+				content: "another distinct incoming record",
+				details: { id: "irc-in-8", from: "Reviewer", message: ircBody },
+				attribution: "agent",
+				timestamp: 3.5,
+			},
+			{
+				role: "custom",
+				customType: "async-result",
+				content: asyncBody,
+				details: { jobs: [{ jobId: "job-71", label: "long audit" }] },
+				attribution: "agent",
+				timestamp: 4,
+			},
+		] as AgentMessage[];
+		const output = formatSessionHistoryMarkdown(messages, {
+			audience: "advisor",
+			expandFullToolDetails: true,
+		});
+
+		expect(output).toContain("[agent IRC id=irc-in-7 replyTo=irc-parent-2] Reviewer → primary");
+		expect(output).toContain("[agent IRC relay id=irc-relay-9] Reviewer → Scout");
+		expect(output).toContain("[agent async-result delivery] long audit (job-71)");
+		expect(output).toContain("INCOMING_BODY_END");
+		expect(output).toContain("ASYNC_BODY_END");
+		expect(output.match(/INCOMING_BODY_START/g)).toHaveLength(3);
+		expect(output).not.toContain("rendered prompt wrapper");
+	});
+
 	it("keeps async-result labels redacted and within the existing one-line cap", () => {
 		const secret = "ASYNC_PRIVATE_LABEL";
 		const label = `${secret} ${"label ".repeat(40)}`;
@@ -433,6 +617,33 @@ describe("formatSessionHistoryMarkdown", () => {
 		}
 	});
 
+	it("keeps transformed structured diffs uncapped in full Advisor details without duplicating result text", () => {
+		const secret = "PRIVATE_STRUCTURED_DIFF";
+		const diff = ["--- a/big.ts", "+++ b/big.ts", "@@ -1 +1 @@", `-${secret}`, ...numberedLines("+row-", 400)].join(
+			"\n",
+		);
+		const output = formatSessionHistoryMarkdown(
+			toolPair("edit", { path: "big.ts" }, "Edited file.", { details: { diff } }),
+			{
+				audience: "advisor",
+				expandEditDiffs: true,
+				expandFullToolDetails: true,
+				transformExpandedToolIO: text => text.replaceAll(secret, "[REDACTED]"),
+			},
+		);
+		expect(output).toContain("Tool diff (structured detail):");
+		expect(output).toContain(`\`\`\`diff\n${diff.replace(secret, "[REDACTED]")}\n\`\`\``);
+		expect(output).not.toContain(secret);
+		expect(output).not.toContain("truncated here");
+
+		const diffAlreadyInResult = formatSessionHistoryMarkdown(
+			toolPair("edit", { path: "big.ts" }, diff, { details: { diff } }),
+			{ audience: "advisor", expandEditDiffs: true, expandFullToolDetails: true },
+		);
+		expect(diffAlreadyInResult).not.toContain("Tool diff (structured detail):");
+		expect(diffAlreadyInResult.match(/\+row-0001/g)).toHaveLength(1);
+	});
+
 	it("transforms one-line tool previews before truncating them", () => {
 		const secret = `SECRET_${"x".repeat(80)}`;
 		const args = { command: `${"p".repeat(100)}${secret}`, [INTENT_FIELD]: `${"i".repeat(65)}${secret}` };
@@ -509,14 +720,15 @@ describe("shortening label (#12777)", () => {
 		expect(output).toContain(label);
 	});
 
-	it("labels this view's cut on the chunked path the advisor receives", () => {
+	it("keeps the complete result on the chunked advisor path", () => {
 		const chunks = renderAdvisorDeltaChunks(readTranscript(complete) as AgentMessage[], {
 			wip: false,
 			includeThinking: false,
 			advisorRegexSecretValues: new Set(),
 		});
 		const text = (chunks ?? []).map(chunk => (chunk as { content: { text: string }[] }).content[0].text).join("\n");
-		expect(text).toContain(`Tool result (${ELIDED_HERE}):\n`);
-		expect(text).toMatch(/\[…\d+ln elided…\]/);
+		expect(text).toContain(`Tool result:\n\`\`\`text\n${complete}\n\`\`\``);
+		expect(text).not.toContain("shortened here");
+		expect(text).not.toMatch(/\[…\d+ln elided…\]/);
 	});
 });

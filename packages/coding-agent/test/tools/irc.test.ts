@@ -6,7 +6,7 @@ import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
@@ -28,6 +28,8 @@ interface FakeSession {
 	delivered: IrcMessage[];
 	/** Display-only relay observations emitted on this session. */
 	relayed: CustomMessage[];
+	/** Advisor-only observations of authentic Main IRC messages. */
+	communicated: CustomMessage[];
 	/** Outcome the fake reports (busy vs idle recipient). */
 	setOutcome: (outcome: "injected" | "woken") => void;
 	/** Cause the next deliverIrcMessage call to throw. */
@@ -39,6 +41,7 @@ function makeFakeSession(): FakeSession {
 	let nextError: Error | null = null;
 	const delivered: IrcMessage[] = [];
 	const relayed: CustomMessage[] = [];
+	const communicated: CustomMessage[] = [];
 	const session = {
 		isStreaming: true,
 		deliverIrcMessage: async (msg: IrcMessage) => {
@@ -53,11 +56,18 @@ function makeFakeSession(): FakeSession {
 		emitIrcRelayObservation: (record: CustomMessage) => {
 			relayed.push(record);
 		},
+		observeIrcCommunication: (record: CustomMessage) => {
+			const id = (record.details as { id?: string } | undefined)?.id;
+			if (!communicated.some(existing => (existing.details as { id?: string } | undefined)?.id === id)) {
+				communicated.push(record);
+			}
+		},
 	};
 	return {
 		session: session as unknown as AgentSession,
 		delivered,
 		relayed,
+		communicated,
 		setOutcome: value => {
 			outcome = value;
 		},
@@ -143,7 +153,17 @@ describe("IRC", () => {
 			await send("0-A", "0-B", "sibling note");
 
 			expect(main.relayed).toHaveLength(1);
-			expect(main.relayed[0]?.details).toEqual({ from: "0-A", to: "0-B", body: "sibling note" });
+			expect(main.relayed[0]?.details).toMatchObject({
+				id: expect.any(String),
+				from: "0-A",
+				to: "0-B",
+				body: "sibling note",
+			});
+			expect(main.communicated).toHaveLength(1);
+			expect(main.communicated[0]).toMatchObject({
+				customType: "irc:outgoing",
+				details: { message: "outbound from main" },
+			});
 		});
 
 		it("send to an unknown agent or a killed one without a transcript fails", async () => {
@@ -400,6 +420,61 @@ describe("IRC", () => {
 	});
 
 	describe("wake-turn replies to broadcasts", () => {
+		it("observes one Main send per logical message, with a shared broadcast ID", async () => {
+			const main = registerFake("Main", "main", "idle");
+			const first = registerFake("0-A", "sub", "idle");
+			const second = registerFake("0-B", "sub", "idle");
+
+			await executeSend({ registry, senderId: MAIN_AGENT_ID }, { to: "all", message: "status update" });
+
+			expect(main.communicated).toHaveLength(1);
+			const broadcast = main.communicated[0]!;
+			expect(broadcast).toMatchObject({
+				role: "custom",
+				customType: "irc:outgoing",
+				details: {
+					id: expect.any(String),
+					from: MAIN_AGENT_ID,
+					to: "all",
+					message: "status update",
+					broadcast: true,
+				},
+			});
+			expect(first.delivered[0]?.id).toBe((broadcast.details as { id: string }).id);
+			expect(second.delivered[0]?.id).toBe((broadcast.details as { id: string }).id);
+			expect(broadcast.details).not.toHaveProperty("receipts");
+
+			await executeSend(
+				{ registry, senderId: MAIN_AGENT_ID },
+				{ to: "0-A", message: "one follow-up", toolCallId: "tool-call-1" },
+			);
+			expect(main.communicated).toHaveLength(2);
+			const followUp = main.communicated[1]!;
+			expect(first.delivered[1]?.id).toBe((followUp.details as { id: string }).id);
+			expect(followUp.details).toMatchObject({ toolCallId: "tool-call-1" });
+			expect(first.delivered[1]).not.toHaveProperty("toolCallId");
+
+			await executeSend({ registry, senderId: "0-A" }, { to: "0-B", message: "peer-only note" });
+			expect(main.communicated).toHaveLength(2);
+
+			const parked = bus.park(
+				{ from: MAIN_AGENT_ID, to: "0-Pending", body: "queued for next turn" },
+				{ toolCallId: "park-call-1" },
+			);
+			expect(main.communicated).toHaveLength(3);
+			expect(main.communicated[2]).toMatchObject({
+				customType: "irc:outgoing",
+				details: {
+					id: parked.id,
+					from: MAIN_AGENT_ID,
+					to: "0-Pending",
+					message: "queued for next turn",
+					toolCallId: "park-call-1",
+				},
+			});
+			expect(bus.take("0-Pending")).not.toHaveProperty("toolCallId");
+		});
+
 		/**
 		 * An idle subagent wired like a real one: deliveries go through the real
 		 * IrcBridge, a wake runs the executor's wake-turn monitor, and every turn
@@ -536,6 +611,43 @@ describe("IRC", () => {
 			peer.wake([incoming("p-1", "0-C", { progress: true })]);
 			await peer.settled();
 			expect(sender.delivered).toEqual([]);
+		});
+	});
+
+	describe("IrcBridge Main communication observer", () => {
+		it("observes Main-directed incoming messages, including relays, but not peer-only messages", async () => {
+			const observed: CustomMessage[] = [];
+			const bridge = new IrcBridge({
+				agent: {} as Agent,
+				isDisposed: () => false,
+				isStreaming: () => false,
+				emitSessionEvent: async () => {},
+				wakeForIrc: () => {},
+				observeCommunication: record => observed.push(record),
+			});
+
+			await bridge.deliver({
+				id: "main-wake-relay",
+				from: "0-Worker",
+				to: MAIN_AGENT_ID,
+				body: "worker result",
+				ts: 10,
+				wakeRelay: true,
+				replyTo: "main-ask",
+			});
+			await bridge.deliver({
+				id: "peer-only",
+				from: "0-Worker",
+				to: "0-Other",
+				body: "sibling note",
+				ts: 11,
+			});
+
+			expect(observed).toHaveLength(1);
+			expect(observed[0]).toMatchObject({
+				customType: "irc:incoming",
+				details: { id: "main-wake-relay", replyTo: "main-ask", wakeRelay: true },
+			});
 		});
 	});
 

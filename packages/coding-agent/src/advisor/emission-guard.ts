@@ -173,9 +173,11 @@ export class AdvisorEmissionGuard {
 	 *  #budgetPerUpdate. `pending` marks notes withheld behind an in-progress
 	 *  primary turn: only those may be displaced by a strictly-higher-rank
 	 *  admission; routed notes stay charged. */
-	#slots: { key: string; rank: number; pending: boolean }[] = [];
+	#slots: { key: string; rank: number; pending: boolean; token: number }[] = [];
 	readonly #capacity: number;
 	readonly #budgetPerUpdate: number;
+	#nextAdmissionToken = 0;
+	#tokens = new Map<string, number>();
 
 	constructor(opts: { capacity?: number; budgetPerUpdate?: number } = {}) {
 		this.#capacity = opts.capacity ?? DEFAULT_HISTORY_CAPACITY;
@@ -196,6 +198,7 @@ export class AdvisorEmissionGuard {
 		this.#seen.clear();
 		this.#seenOrder.length = 0;
 		this.#slots = [];
+		this.#tokens.clear();
 	}
 
 	/**
@@ -236,15 +239,40 @@ export class AdvisorEmissionGuard {
 	 * beyond {@link #capacity}. The single recording path shared by {@link
 	 * admit} and {@link escalatePending}.
 	 */
-	#recordRank(key: string, rank: number): void {
+	#recordRank(key: string, rank: number): number {
 		const isNew = !this.#seen.has(key);
 		this.#seen.set(key, rank);
-		if (!isNew) return;
+		const token = ++this.#nextAdmissionToken;
+		this.#tokens.set(key, token);
+		if (!isNew) return token;
 		this.#seenOrder.push(key);
 		if (this.#seenOrder.length > this.#capacity) {
 			const stale = this.#seenOrder.shift();
-			if (stale !== undefined) this.#seen.delete(stale);
+			if (stale !== undefined) {
+				this.#seen.delete(stale);
+				this.#tokens.delete(stale);
+			}
 		}
+		return token;
+	}
+
+	/** Token for the currently admitted rank; a later escalation/reset changes it. */
+	admissionToken(note: string, rank: number): number | undefined {
+		const key = normalizeAdvisorNote(note);
+		return this.#seen.get(key) === rank ? this.#tokens.get(key) : undefined;
+	}
+
+	/** Release one still-current admission when its delivery is explicitly discarded. */
+	releaseAdmission(note: string, rank: number, token: number): boolean {
+		const key = normalizeAdvisorNote(note);
+		if (!key || this.#seen.get(key) !== rank || this.#tokens.get(key) !== token) return false;
+		this.#seen.delete(key);
+		this.#tokens.delete(key);
+		const historyIndex = this.#seenOrder.indexOf(key);
+		if (historyIndex !== -1) this.#seenOrder.splice(historyIndex, 1);
+		const slotIndex = this.#slots.findIndex(slot => slot.key === key && slot.token === token);
+		if (slotIndex !== -1) this.#slots.splice(slotIndex, 1);
+		return true;
 	}
 
 	/**
@@ -299,7 +327,7 @@ export class AdvisorEmissionGuard {
 			// of charging a second slot for the same text.
 			ownSlot.rank = rank;
 		} else if (this.#slots.length < this.#budgetPerUpdate) {
-			this.#slots.push({ key, rank, pending: opts.pending });
+			this.#slots.push({ key, rank, pending: opts.pending, token: -1 });
 		} else {
 			// Budget full: a strictly-higher-rank note displaces the lowest-rank
 			// still-pending slot (concern kicks out a queued nit). Same or lower
@@ -312,12 +340,17 @@ export class AdvisorEmissionGuard {
 			}
 			if (minIndex !== -1 && rank > this.#slots[minIndex]!.rank) {
 				displacedKey = this.#slots[minIndex]!.key;
-				this.#slots[minIndex] = { key, rank, pending: opts.pending };
+				this.#slots[minIndex] = { key, rank, pending: opts.pending, token: -1 };
 			} else {
 				return { accepted: false, reason: "rate-limit" };
 			}
 		}
-		this.#recordRank(key, rank);
+		const token = this.#recordRank(key, rank);
+		const admittedSlot = this.#slots.find(slot => slot.key === key);
+		if (admittedSlot) {
+			admittedSlot.rank = rank;
+			admittedSlot.token = token;
+		}
 		return displacedKey === undefined ? { accepted: true } : { accepted: true, displacedKey };
 	}
 }

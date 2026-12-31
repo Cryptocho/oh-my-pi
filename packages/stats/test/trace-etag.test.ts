@@ -63,4 +63,39 @@ describe("trace ETag", () => {
 		const revalidated = await handleApi(new Request(url, { headers: { "If-None-Match": responseEtag! } }));
 		expect(revalidated.status).toBe(304);
 	});
+
+	it("invalidates the trace when only the session agent sidecar changes", async () => {
+		const rootFile = await writeHeavyFixture(0);
+		const before = await buildSessionTrace(rootFile);
+		const traceFile = path.join(path.dirname(rootFile), STEM, "__agent-trace.ndjson");
+		await Bun.write(
+			traceFile,
+			`${JSON.stringify({
+				schemaVersion: 1,
+				timestamp: new Date(T + 1000).toISOString(),
+				sessionFile: ROOT_BASE,
+				agent: "advisor",
+				agentId: "reviewer",
+				event: "decision.skipped",
+				traceId: "silent-1",
+				details: { reason: "interval" },
+			})}\n`,
+		);
+		const fingerprint = await traceFingerprintForEtag(rootFile);
+		expect(fingerprint).toBeDefined();
+		const after = await buildSessionTrace(rootFile, fingerprint);
+		expect(after.etag).not.toBe(before.etag);
+		expect(after.agentTraces).toMatchObject([{ agent: "advisor", traceId: "silent-1", outcome: "skipped" }]);
+		const detailUrl = new URL("http://127.0.0.1/api/session/agent-trace");
+		detailUrl.searchParams.set("file", rootFile);
+		detailUrl.searchParams.set("agent", "advisor");
+		detailUrl.searchParams.set("agentId", "reviewer");
+		detailUrl.searchParams.set("traceId", "silent-1");
+		detailUrl.searchParams.set("trackId", "main");
+		const detail = await handleApi(new Request(detailUrl));
+		expect(detail.status).toBe(200);
+		expect(await detail.json()).toMatchObject({
+			events: [{ event: "decision.skipped", details: { reason: "interval" } }],
+		});
+	});
 });

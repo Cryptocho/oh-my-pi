@@ -22,8 +22,8 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const PRIMARY_ADVISOR = "claude-sonnet-4-5";
-const BACKUP_ADVISOR = "claude-opus-4-5";
+const PRIMARY_ADVISOR = "gpt-4o-mini";
+const BACKUP_ADVISOR = "gpt-5.4";
 
 describe("headless advisor drain with a fallback reviewer", () => {
 	let tempDir: TempDir;
@@ -48,8 +48,8 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		await tempDir?.remove();
 	});
 
-	async function startSessionWithFailingAdvisor(backupDelayMs = 0) {
-		const primaryModel = getBundledModel("anthropic", PRIMARY_ADVISOR)!;
+	async function startSessionWithFailingAdvisor(backupDelayMs = 0, agentKind: "main" | "sub" = "main") {
+		const primaryModel = getBundledModel("openai", PRIMARY_ADVISOR)!;
 		const primary = createMockModel({ responses: [{ content: ["primary answer"], stopReason: "stop" }] });
 		// The configured advisor endpoint is down: every call fails like an outage.
 		const unavailableAdvisor = createMockModel({
@@ -61,12 +61,13 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 1,
-			"retry.fallbackChains": { advisor: [`anthropic/${BACKUP_ADVISOR}`] },
+			"retry.fallbackChains": { advisor: [`openai/${BACKUP_ADVISOR}`] },
 		});
-		settings.setModelRole("advisor", `anthropic/${PRIMARY_ADVISOR}`);
+		settings.setModelRole("advisor", `openai/${PRIMARY_ADVISOR}`);
 		authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 		const advised = new AgentSession({
+			agentKind,
 			agent: new Agent({
 				getApiKey: () => "test-key",
 				initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [] },
@@ -97,7 +98,7 @@ describe("headless advisor drain with a fallback reviewer", () => {
 	it("releases the default drain promptly while fallback recovery is still running", async () => {
 		// The backup reviewer hangs until disposal aborts it, so only the
 		// deadline could release a drain that waits through recovery.
-		const { advised } = await startSessionWithFailingAdvisor(60_000);
+		const { advised } = await startSessionWithFailingAdvisor(60_000, "sub");
 
 		const started = performance.now();
 		expect(await advised.waitForAdvisorCatchup(10_000)).toBe(false);

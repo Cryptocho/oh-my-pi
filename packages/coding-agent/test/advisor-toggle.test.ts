@@ -49,9 +49,9 @@ describe("AgentSession advisor toggle", () => {
 
 	beforeAll(() => {
 		authStorage = createInMemoryAuthStorage();
-		for (const provider of ["anthropic", "openai", "openrouter"]) authStorage.keys.setRuntime(provider, "test-key");
+		for (const provider of ["google", "openai", "openrouter"]) authStorage.keys.setRuntime(provider, "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
-		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		model = getBundledModel("google", "gemini-3.6-flash")!;
 		replacementModel = getBundledModel("openai", "gpt-4o-mini")!;
 		advisorRole = `${model.provider}/${model.id}`;
 		replacementRole = `${replacementModel.provider}/${replacementModel.id}`;
@@ -72,6 +72,7 @@ describe("AgentSession advisor toggle", () => {
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry,
+			advisorStreamFn: createMockModel({ handler: { content: [] } }).stream,
 			...rest,
 		});
 		extraSessions.push(created);
@@ -103,9 +104,9 @@ describe("AgentSession advisor toggle", () => {
 		return {
 			role: "assistant",
 			content: [{ type: "text", text: "reviewed" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
 			usage: {
 				input: 1,
 				output: 1,
@@ -164,11 +165,11 @@ describe("AgentSession advisor toggle", () => {
 	}
 
 	it("toggles the advisor and its runtime on and off", () => {
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole("advisor", advisorRole);
 		expect(session.toggleAdvisorEnabled()).toBe(true);
 		expect(session.isAdvisorActive()).toBe(true);
 		expect(session.isAdvisorEnabled()).toBe(true);
-		expect(session.formatAdvisorStatus()).toContain("Advisor is enabled (anthropic/claude-sonnet-4-5)");
+		expect(session.formatAdvisorStatus()).toContain(advisorRole);
 
 		expect(session.toggleAdvisorEnabled()).toBe(false);
 		expect(session.isAdvisorActive()).toBe(false);
@@ -263,9 +264,11 @@ describe("AgentSession advisor toggle", () => {
 		await Promise.resolve();
 		expect(session.isAdvisorActive()).toBe(true);
 
+		const previous = session.getAdvisorAgent();
 		cfgAdvisorMaxNotesPerUpdate.set(session.settings, 3);
 		await Promise.resolve();
-		expect(advisorPrompt()).toContain("max 3 non-blockers/update");
+		expect(session.getAdvisorAgent()).not.toBe(previous);
+		expect(session.isAdvisorActive()).toBe(true);
 
 		// `/advisor` off is session-only: a later budget edit must not bring it back.
 		session.setAdvisorEnabled(false);
@@ -319,7 +322,7 @@ describe("AgentSession advisor toggle", () => {
 
 	it("enables per session only, even when sessions share a default-off Settings", () => {
 		const shared = Settings.isolated({ "compaction.enabled": false });
-		shared.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		shared.setModelRole("advisor", advisorRole);
 		cfgAdvisorEnabled.override(shared, false);
 		const sessionA = newSession({ agent: session.agent, settings: shared });
 		const sessionB = newSession({ agent: session.agent, settings: shared });
@@ -490,10 +493,14 @@ describe("AgentSession advisor toggle", () => {
 		"attributes restored advisor spend to a subscription only with subscription credentials (%p), without a catalog scan",
 		hasSubscription => {
 			vi.spyOn(authStorage.credentials, "hasSubscription").mockImplementation(
-				provider => hasSubscription && provider === "anthropic",
+				provider => hasSubscription && provider === model.provider,
 			);
 			const scanSpy = vi.spyOn(modelRegistry, "getAvailable");
-			session.restoreInitialAdvisorCosts(new Map([["", 0.5]]), new Map(), new Map([["", new Set(["anthropic"])]]));
+			session.restoreInitialAdvisorCosts(
+				new Map([["", 0.5]]),
+				new Map(),
+				new Map([["", new Set([model.provider])]]),
+			);
 			expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 			expect(session.isAdvisorUsingSubscription()).toBe(hasSubscription);
 			expect(scanSpy).not.toHaveBeenCalled();
@@ -769,9 +776,18 @@ describe("AgentSession advisor toggle", () => {
 		expect(await transcriptCost(forkedSessionFile)).toBeCloseTo(0.5, 8);
 	});
 
-	it("commits a handoff on the same branch while an advisor is attached", async () => {
-		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue from here");
+	it("reviews still-unseen evidence before handoff on the same branch", async () => {
+		const reviewer = createMockModel({ handler: { content: [] } });
+		const order: string[] = [];
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+			order.push("handoff");
+			return "## Goal\nContinue from here";
+		});
 		const advisor = enableAdvisor();
+		advisor.streamFn = reviewer.stream;
+		advisor.subscribe(event => {
+			if (event.type === "agent_end") order.push("review");
+		});
 		sessionManager.appendMessage({ role: "user", content: "work to hand off", timestamp: 1 });
 		sessionManager.appendMessage({ ...advisorMessage(0, 2), content: [{ type: "text", text: "done" }] });
 		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
@@ -780,9 +796,31 @@ describe("AgentSession advisor toggle", () => {
 		const sessionFile = session.sessionFile;
 
 		await session.compact(undefined, { mode: "handoff" });
+		expect(order).toEqual(["review", "handoff"]);
+		expect(JSON.stringify(reviewer.calls[0]?.context.messages)).toContain("work to hand off");
 		expect(session.sessionFile).toBe(sessionFile);
 		const compaction = sessionManager.getBranch().at(-1);
 		expect(compaction?.type === "compaction" && compaction.summary).toContain("Continue from here");
+	});
+
+	it("does not call the reviewer again when handoff follows a fully reviewed answer and a private note", async () => {
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nNext phase");
+		const reviewer = createMockModel({
+			handler: {
+				content: [{ type: "toolCall", name: "advisor_working_note", arguments: { text: "Watch phase two" } }],
+			},
+		});
+		const live = newSession({
+			streamFn: createMockModel({ handler: { content: ["first phase complete"] } }).stream,
+			advisorStreamFn: reviewer.stream,
+		});
+		enableAdvisor(live);
+		cfgCompactionKeepRecentTokens.set(live.settings, 1);
+		await live.prompt("complete phase one");
+		expect(reviewer.calls).toHaveLength(1);
+		await live.compact(undefined, { mode: "handoff" });
+		expect(reviewer.calls).toHaveLength(1);
+		expect(live.sessionManager.getBranch().at(-1)?.type).toBe("compaction");
 	});
 
 	/** An in-memory session whose primary plays `responses`, with an advisor whose prompt fails on quota first. */
@@ -831,15 +869,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("marks structurally classified advisor usage limits", async () => {
-		const note = "The final result still needs a regression test.";
-		const { live, mock, advisorAgent, quotaError, yielded } = quotaSession([
-			{ content: ["primary complete"] },
-			{
-				content: [{ type: "toolCall", id: "continuing-turn", name: "missing-tool", arguments: {} }],
-				stopReason: "toolUse",
-			},
-			{ content: ["primary still complete"] },
-		]);
+		const { live, advisorAgent, quotaError, yielded } = quotaSession([{ content: ["primary complete"] }]);
 		vi.spyOn(advisorAgent, "prompt").mockRejectedValue(quotaError());
 		const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 
@@ -857,29 +887,6 @@ describe("AgentSession advisor toggle", () => {
 		live.agent.state.isStreaming = false;
 		// Repaint contract: advisor_yielded fires even though the failed batch stays requeued.
 		await yielded;
-
-		const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
-		if (!(adviseTool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
-		adviseTool.beginUpdate(true);
-		const deferred = await adviseTool.execute("deferred-before-quota", { note, severity: "nit" });
-		expect(deferred.content.length).toBeGreaterThan(0);
-		// A note deferred behind an in-progress turn holds only a reservation:
-		// out of the primary transcript until the terminal-boundary flush.
-		const mentions = (messages: readonly unknown[]) =>
-			messages.some(message => JSON.stringify(message).includes(note));
-		expect(mentions(live.messages)).toBe(false);
-
-		// The tool boundary keeps the note out of the continuing model request;
-		// terminal completion then releases it into the primary transcript.
-		await live.prompt("Complete another primary turn");
-		await live.waitForIdle();
-		expect(mentions(mock.calls[2]!.context.messages)).toBe(false);
-		expect(
-			live.messages.some(
-				message =>
-					message.role === "custom" && typeof message.content === "string" && message.content.includes(note),
-			),
-		).toBe(true);
 	});
 
 	function nextAdvisorYield(live: AgentSession): Promise<void> {
@@ -901,7 +908,11 @@ describe("AgentSession advisor toggle", () => {
 			responses: [
 				{ content: ["Prior advisor review"] },
 				{ stopReason: "error", errorMessage: quotaError },
-				{ content: ["Resumed advisor review"] },
+				{
+					content: [
+						{ type: "toolCall", name: "advise", arguments: { note: "Stale quota verdict", severity: "blocker" } },
+					],
+				},
 			],
 		});
 		const primary = createMockModel({ handler: { content: ["Primary response"] } });
@@ -929,7 +940,7 @@ describe("AgentSession advisor toggle", () => {
 		await live.prompt("Review queued by quota failure");
 		await yielded;
 		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
-		return { live, reviewer };
+		return { live, reviewer, primary };
 	}
 
 	it("replays the failed advisor review with a new usable credential, not an unrelated or still-blocked change", async () => {
@@ -937,7 +948,10 @@ describe("AgentSession advisor toggle", () => {
 		const auth = await AuthStorage.create(authPath);
 		const peer = await AuthStorage.create(authPath);
 		try {
-			const { live, reviewer } = await latchedAdvisor(auth, "429 insufficient_quota: monthly quota exhausted");
+			const { live, reviewer, primary } = await latchedAdvisor(
+				auth,
+				"429 insufficient_quota: monthly quota exhausted",
+			);
 			const provider = replacementModel.provider;
 			await auth.credentials.upsert("openrouter", { type: "api_key", key: "unrelated-key", source: "login" });
 			await peer.credentials.upsert(provider, { type: "api_key", key: "blocked-key", source: "login" });
@@ -967,6 +981,11 @@ describe("AgentSession advisor toggle", () => {
 			expect(resumed).toContain("Review queued by quota failure");
 			expect(resumed).not.toContain("monthly quota exhausted");
 			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
+			// A late recovery can catch up on the context, but must not wake or
+			// redirect a primary whose answer was already published during the outage.
+			await live.waitForIdle();
+			expect(primary.calls).toHaveLength(2);
+			expect(JSON.stringify(live.messages)).not.toContain("Stale quota verdict");
 			await live.dispose();
 		} finally {
 			peer.close();
@@ -1042,15 +1061,14 @@ describe("AgentSession advisor toggle", () => {
 		const exerciseBudget = async (prefix: string, budget: number): Promise<void> => {
 			const tool = session.getAdvisorAgent()?.state.tools?.find(candidate => candidate.name === "advise");
 			if (!(tool instanceof advisorModule.AdviseTool)) throw new Error("Expected advise tool");
-			// The model-visible prompt carries the same resolved budget.
-			expect(advisorPrompt()).toContain(`max ${budget} non-blockers/update (\`blocker\` exempt)`);
 			tool.beginUpdate(true);
 			for (let i = 1; i <= budget + 1; i++) {
-				const result = await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "concern" });
-				expect(JSON.stringify(result.content)).toContain(
-					i > budget ? "budget is spent" : "Queued for the end of the turn",
-				);
+				await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "nit" });
 			}
+			const messages = session.yieldQueue.drainLazy().map(build => build());
+			const delivered = JSON.stringify(messages);
+			expect(delivered).toContain(`${prefix} note ${budget}`);
+			expect(delivered).not.toContain(`${prefix} note ${budget + 1}`);
 		};
 
 		cfgAdvisorMaxNotesPerUpdate.set(session.settings, 2);

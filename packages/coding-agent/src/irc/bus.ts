@@ -80,13 +80,21 @@ export interface UnansweredSend {
 	promise?: string;
 }
 
-/** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+/**
+ * A message awaiting delivery; local-only sends never fall through to a peer tunnel.
+ * Callers may provide one stable id for a logical message delivered to several recipients.
+ */
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { id?: string; localOnly?: boolean };
+
+/** Metadata used only by Main's IRC observer; never attached to a delivered message. */
+export interface IrcSendMetadata {
+	toolCallId?: string;
+}
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
-	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
+	send(msg: IrcSend, metadata?: IrcSendMetadata): Promise<IrcDeliveryReceipt>;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
@@ -104,7 +112,7 @@ export interface IrcBusApi {
 	/** Consume the oldest pending message for `agentId` (optionally from `from`). */
 	take(agentId: string, from?: string): IrcMessage | undefined;
 	/** Hold a direct message for a spawned agent that has not started yet; its run takes it on start. */
-	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage;
+	park(msg: Omit<IrcMessage, "id" | "ts">, metadata?: IrcSendMetadata): IrcMessage;
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number;
 	/** Count a settled job of agent `from` owned by `to` as `from`'s reply to `to`. */
@@ -200,13 +208,14 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
-		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+	async send({ localOnly, ...msg }: IrcSend, metadata?: IrcSendMetadata): Promise<IrcDeliveryReceipt> {
+		const message: IrcMessage = { ...msg, id: msg.id ?? Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		const receipt = await this.#deliver(message, { localOnly });
 		if (receipt.outcome !== "failed") {
+			this.#observeMainCommunication(message, metadata);
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
 			} else {
@@ -238,10 +247,11 @@ export class IrcBus implements IrcBusApi {
 		await receive({ ...message, to: agentId, id: Snowflake.next(), ts: Date.now() });
 	}
 
-	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
+	park(msg: Omit<IrcMessage, "id" | "ts">, metadata?: IrcSendMetadata): IrcMessage {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		this.#enqueue(message);
+		this.#observeMainCommunication(message, metadata);
 		// Counts as sent: a reply wait on the recipient blocks for its answer.
 		if (message.progress) {
 			this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -261,6 +271,37 @@ export class IrcBus implements IrcBusApi {
 		}
 		// Deliveries can settle out of order; keep the latest send.
 		if ((sent.get(to)?.seq ?? 0) < mark.seq) sent.set(to, mark);
+	}
+
+	/** Main-originated sends are advisor-only evidence, not delivery receipts or transcript rows. */
+	#observeMainCommunication(message: IrcMessage, metadata?: IrcSendMetadata): void {
+		if (message.from !== MAIN_AGENT_ID) return;
+		const session = this.#registry.get(MAIN_AGENT_ID)?.session;
+		if (!session?.observeIrcCommunication) return;
+		const to = message.broadcast ? "all" : message.to;
+		const record: CustomMessage = {
+			role: "custom",
+			customType: "irc:outgoing",
+			content: `[IRC \`${message.from}\` → \`${to}\`]\n\n${message.body}`,
+			display: false,
+			details: {
+				id: message.id,
+				from: message.from,
+				to,
+				message: message.body,
+				...(message.broadcast ? { broadcast: true } : {}),
+				...(message.progress ? { progress: true } : {}),
+				...(message.wakeRelay ? { wakeRelay: true } : {}),
+				...(metadata?.toolCallId ? { toolCallId: metadata.toolCallId } : {}),
+			},
+			attribution: "agent",
+			timestamp: message.ts,
+		};
+		try {
+			session.observeIrcCommunication(record);
+		} catch (error) {
+			logger.debug("IrcBus: Main communication observer failed", { id: message.id, error: String(error) });
+		}
 	}
 
 	/** Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus. */
@@ -573,6 +614,7 @@ export class IrcBus implements IrcBusApi {
 			content: `[IRC \`${message.from}\` → \`${message.to}\`]\n\n${message.body}`,
 			display: true,
 			details: {
+				id: message.id,
 				from: message.from,
 				...(message.fromLabel ? { fromLabel: message.fromLabel } : {}),
 				to: message.to,

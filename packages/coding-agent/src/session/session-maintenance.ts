@@ -569,6 +569,8 @@ export interface SessionMaintenanceHost {
 	isDisposed(): boolean;
 	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
 	modelFallbackDisabled?(): boolean;
+	/** Refresh advisor state while the pre-compaction branch is still available. */
+	prepareAdvisorCompaction?(signal?: AbortSignal): Promise<void>;
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
 	retryFallbackPrimary?(): Model | undefined;
 	isStreaming(): boolean;
@@ -1163,6 +1165,20 @@ export class SessionMaintenance {
 		);
 	}
 
+	/** Advisor refresh is best-effort; a reviewer failure must not strand context maintenance. */
+	async #prepareAdvisorCompaction(signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
+		try {
+			await this.#host.prepareAdvisorCompaction?.(signal);
+		} catch (error) {
+			if (signal?.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
+			logger.warn("Advisor pre-compaction refresh failed; continuing context maintenance", {
+				error: toError(error).message,
+			});
+		}
+		if (signal?.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
+	}
+
 	/**
 	 * The notebook prompt is deliberately single-shot per rollover window. It is
 	 * injected by the owner at the next normal aside boundary, never by rewriting
@@ -1394,6 +1410,7 @@ export class SessionMaintenance {
 	 * every turn is replayed and which has no quotes to clear rewrites nothing.
 	 */
 	async shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
+		if (!this.isCompacting) await this.#prepareAdvisorCompaction(opts.signal);
 		const manager = this.#host.sessionManager;
 		const leaf = manager.getLeafId();
 		const revision = manager.bodyRevision;
@@ -1761,6 +1778,7 @@ export class SessionMaintenance {
 			requireSpotlight?: boolean;
 		} = {},
 	): Promise<ShakeResult> {
+		if (this.isCompacting) await this.#prepareAdvisorCompaction(opts.signal);
 		const targetTokens =
 			opts.targetTokens ?? this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 		return await this.shake("elide", {
@@ -2032,6 +2050,7 @@ export class SessionMaintenance {
 				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
 				const beforeTokens = this.#projectCurrentBranchContextTokens();
 				const targetTokens = compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+				if (selectedMethod === "shake") await this.#prepareAdvisorCompaction(compactionSignal);
 				const result =
 					selectedMethod === "spotlight"
 						? await this.compactSpotlight(customInstructions, {
@@ -2090,6 +2109,7 @@ export class SessionMaintenance {
 
 			if (selectedMethod === "smolscan") {
 				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
+				await this.#prepareAdvisorCompaction(compactionSignal);
 				const smolResult = await this.#executeSmolscan(
 					pathEntries,
 					activeModel,
@@ -2164,6 +2184,7 @@ export class SessionMaintenance {
 				}
 				throw new ManualCompactionNoOpError("Nothing to compact (session too small)");
 			}
+			await this.#prepareAdvisorCompaction(compactionSignal);
 
 			let preserveData: Record<string, unknown> | undefined;
 			let providerReplayThroughEntryId: string | undefined;
@@ -2560,6 +2581,8 @@ export class SessionMaintenance {
 			}
 		};
 		throwIfSuperseded();
+		await this.#prepareAdvisorCompaction(signal);
+		throwIfSuperseded();
 		const result = {
 			summary: experimentalContextRolloverPrompt,
 			shortSummary: undefined,
@@ -2633,6 +2656,7 @@ export class SessionMaintenance {
 		const detachPostCommit = options.detachPostCommit === true;
 		const emitAuto = this.#autoCompactionEmitter(undefined, options.idleTrigger);
 		try {
+			await this.#prepareAdvisorCompaction(controller.signal);
 			await emitAuto({ type: "auto_compaction_start", reason, action: "context-full" }, false);
 			if (controller.signal.aborted) {
 				await emitAuto(
@@ -3032,32 +3056,34 @@ export class SessionMaintenance {
 		const remoteKey = model && this.#remoteSpeculationKey(model);
 		this.#speculation = run;
 		this.#host.onSpeculationChange?.();
-		run.promise = this.#runSpeculation(run, method, contextTokens).catch(error => {
-			logger.debug("Speculative compaction failed", {
-				method,
-				error: error instanceof Error ? error.message : String(error),
+		run.promise = this.#prepareAdvisorCompaction(controller.signal)
+			.then(() => this.#runSpeculation(run, method, contextTokens))
+			.catch(error => {
+				logger.debug("Speculative compaction failed", {
+					method,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				if (this.#speculation === run) {
+					this.#speculation = undefined;
+					this.#host.onSpeculationChange?.();
+				}
+				// Speculative compaction failures are non-fatal: every consumer checks the live model, and a false hit
+				// only moves this cycle to the next configured method. Errors with no
+				// HTTP status classify by message text, so an unrecognised transient
+				// failure costs the same single early fallback.
+				// Native failures arrive wrapped in NativeCompactionError. Endpoint failures
+				// arrive unwrapped.
+				if (
+					method === "remote" &&
+					model &&
+					!controller.signal.aborted &&
+					!AIError.retriable(
+						AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
+					)
+				) {
+					this.#failedRemoteSpeculation = remoteKey;
+				}
 			});
-			if (this.#speculation === run) {
-				this.#speculation = undefined;
-				this.#host.onSpeculationChange?.();
-			}
-			// Speculative compaction failures are non-fatal: every consumer checks the live model, and a false hit
-			// only moves this cycle to the next configured method. Errors with no
-			// HTTP status classify by message text, so an unrecognised transient
-			// failure costs the same single early fallback.
-			// Native failures arrive wrapped in NativeCompactionError. Endpoint failures
-			// arrive unwrapped.
-			if (
-				method === "remote" &&
-				model &&
-				!controller.signal.aborted &&
-				!AIError.retriable(
-					AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
-				)
-			) {
-				this.#failedRemoteSpeculation = remoteKey;
-			}
-		});
 		return run;
 	}
 
@@ -6888,14 +6914,39 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
+		// Run after the Main long-task checkpoint gate: when compaction is actually
+		// selected, let each advisor refresh from the still-live pre-compaction branch.
+		// Install its cancellation signal before waiting so ESC/compaction preemption
+		// can stop a pending reviewer drain as well as the eventual summary.
+		this.#autoCompactionAbortController?.abort();
+		const autoCompactionAbortController = new AbortController();
+		this.#autoCompactionAbortController = autoCompactionAbortController;
+		const autoCompactionSignal = autoCompactionAbortController.signal;
+		let claimedSpec: ArmedSpeculation | undefined;
+		try {
+			await this.#prepareAdvisorCompaction(autoCompactionSignal);
+		} catch {
+			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
+				this.#autoCompactionAbortController = undefined;
+			}
+			return COMPACTION_CHECK_NONE;
+		}
+		try {
+			claimedSpec =
+				bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
+		} catch (error) {
+			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
+				this.#autoCompactionAbortController = undefined;
+			}
+			throw error;
+		}
+
 		// A speculative pass may have already produced this compaction's summary
 		// in the background. Claiming consumes the slot either way: an in-flight
 		// run is aborted (this real pass supersedes it) and an armed result is
 		// returned only when still valid for the current branch/model/settings.
 		// Snapcompact is local and instant, so an armed LLM summary (possible
 		// only when settings/model changed since arming) never overrides it.
-		const claimedSpec =
-			bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
 		const armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
@@ -6960,12 +7011,6 @@ export class SessionMaintenance {
 					: method === "handoff"
 						? "handoff"
 						: "context-full");
-		// Abort any older auto-compaction before installing this run's controller.
-		this.#autoCompactionAbortController?.abort();
-		const autoCompactionAbortController = new AbortController();
-		this.#autoCompactionAbortController = autoCompactionAbortController;
-		const autoCompactionSignal = autoCompactionAbortController.signal;
-
 		let compactionCommitted = false;
 		try {
 			// Install the controller before announcing the pass so new input

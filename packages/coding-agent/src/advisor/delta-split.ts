@@ -20,7 +20,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { secretToolIOTransform } from "../secrets/tool-io-transform";
-import { formatSessionHistoryMarkdown } from "../session/session-history-format";
+import { findAdvisorIrcBodyOmissions, formatSessionHistoryMarkdown } from "../session/session-history-format";
 
 /**
  * Obfuscation surface the split renderer needs: a text redaction pass, plus
@@ -42,6 +42,7 @@ export const ADVISOR_RENDER_OPTIONS = {
 	expandPrimaryContext: true,
 	expandEditDiffs: true,
 	expandToolIO: true,
+	expandFullToolDetails: true,
 } as const;
 
 export interface RenderAdvisorDeltaChunksOptions {
@@ -49,6 +50,7 @@ export interface RenderAdvisorDeltaChunksOptions {
 	includeThinking: boolean;
 	obfuscator?: AdvisorObfuscator;
 	advisorRegexSecretValues: ReadonlySet<string>;
+	previouslyRenderedIrcToolCallIds?: ReadonlySet<string>;
 }
 
 export function renderAdvisorDeltaChunks(
@@ -61,6 +63,7 @@ export function renderAdvisorDeltaChunks(
 	for (const msg of delta) {
 		if (msg.role === "toolResult") resultsByCallId.set(msg.toolCallId, msg);
 	}
+	const omittedIrcBodies = findAdvisorIrcBodyOmissions(delta, opts.previouslyRenderedIrcToolCallIds);
 	const consumed = new Set<string>();
 	const watchedRoleState = { lastLabel: undefined as string | undefined };
 
@@ -70,6 +73,8 @@ export function renderAdvisorDeltaChunks(
 			includeThinking: opts.includeThinking,
 			toolResultIndex: resultsByCallId,
 			consumedToolCallIds: consumed,
+			precomputedIrcBodyOmissions: omittedIrcBodies,
+			previouslyRenderedIrcToolCallIds: opts.previouslyRenderedIrcToolCallIds,
 			watchedRoleState,
 			transformExpandedToolIO: opts.obfuscator
 				? secretToolIOTransform(opts.obfuscator, opts.advisorRegexSecretValues)

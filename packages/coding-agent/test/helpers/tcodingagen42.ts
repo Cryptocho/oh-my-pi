@@ -16,12 +16,12 @@ import { initTheme } from "../../src/ui/theme/service";
 
 type AdvisorOptions = Pick<
 	AgentSessionConfig,
-	"advisorTools" | "advisorStreamFn" | "advisorGetToolContext" | "advisorConfigs"
+	"agentKind" | "advisorTools" | "advisorStreamFn" | "advisorGetToolContext" | "advisorConfigs"
 >;
 
 /**
  * An in-memory session whose primary streams `primary`, with the advisor role
- * set to anthropic/claude-sonnet-4-5 and the advisor enabled.
+ * assigned from the available catalog and the advisor enabled.
  */
 export function createAdvisedSession(
 	options: {
@@ -45,7 +45,7 @@ export function createAdvisedSession(
 		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
 		...advisor,
 	});
-	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	settings.setModelRole("advisor", "openai/gpt-4o-mini");
 	if (!session.setAdvisorEnabled(true)) throw new Error("Expected the advisor to activate");
 	return session;
 }

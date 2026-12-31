@@ -1,0 +1,1 @@
+Read or replace this advisor's private working note for the active session branch. Without `text`, read it; with `text`, replace it; an empty string clears it. Keep only a concise review-state index that will help this same advisor resume after context compaction. The limit is {{maxBytes}} UTF-8 bytes. This note is private to this advisor and is not a Main or global memory.

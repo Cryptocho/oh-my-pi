@@ -1351,6 +1351,10 @@
 				"body": {
 					"type": "string",
 					"description": "Message body as the parent wrote it."
+				},
+				"id": {
+					"type": "string",
+					"description": "Stable IRC message id used to correlate duplicate transcript views."
 				}
 			},
 			"required": [

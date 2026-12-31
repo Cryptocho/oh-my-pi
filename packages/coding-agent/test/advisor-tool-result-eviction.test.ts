@@ -24,7 +24,7 @@ describe("advisor stale tool-result eviction", () => {
 	beforeAll(() => {
 		tempDir = TempDir.createSync("pi-advisor-tool-result-eviction-");
 		authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 	});
 
 	afterEach(async () => {
@@ -47,7 +47,7 @@ describe("advisor stale tool-result eviction", () => {
 	/** Three primary updates, each reviewed; the first review reads the file. */
 	async function runThreeReviews(evictStaleResults: boolean) {
 		const advisorMock = createMockModel({
-			provider: "anthropic",
+			provider: "openai",
 			responses: [
 				{ content: [{ type: "toolCall", name: "read", arguments: { path: "src/retry.ts" } }] },
 				{ content: ["Reviewed the retry path."] },
@@ -59,7 +59,7 @@ describe("advisor stale tool-result eviction", () => {
 			authStorage,
 			dir: tempDir,
 			primary: createMockModel({
-				provider: "anthropic",
+				provider: "openai",
 				responses: Array.from({ length: 3 }, () => ({ content: ["primary complete"] })),
 			}),
 			settings: {

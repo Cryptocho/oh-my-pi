@@ -36,11 +36,7 @@ describe("renderAdvisorDeltaChunks", () => {
 			assistant("final", { timestamp: 8 }),
 		];
 		const single = formatSessionHistoryMarkdown(messages, {
-			includeToolIntent: true,
-			watchedRoles: true,
-			expandPrimaryContext: true,
-			expandEditDiffs: true,
-			expandToolIO: true,
+			...ADVISOR_RENDER_OPTIONS,
 			includeThinking: true,
 		});
 		expect(chunkTexts(render(messages)).join("\n")).toBe(`### Session update\n\n${single}`);
@@ -99,7 +95,7 @@ describe("renderAdvisorDeltaChunks", () => {
 			'"isolated": true',
 			"Tool result:",
 			"API is stable.",
-			"Agent message to agent://Reviewer",
+			'"path": "agent://Reviewer"',
 			"Please verify the edge case.",
 			"[agent IRC] Reviewer → primary",
 			"I found the edge case.",

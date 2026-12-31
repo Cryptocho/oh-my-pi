@@ -1,5 +1,5 @@
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
@@ -15,6 +15,7 @@ export interface IrcBridgeHost {
 	isStreaming(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	observeCommunication?(record: CustomMessage): void;
 	observeRelay?(record: CustomMessage): void;
 }
 
@@ -298,12 +299,19 @@ export class IrcBridge {
 		};
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
+		if (msg.to === MAIN_AGENT_ID) {
+			try {
+				this.#host.observeCommunication?.(record);
+			} catch (error) {
+				logger.debug("IrcBridge: communication observer failed", { id: msg.id, error: String(error) });
+			}
+		}
 		if (streaming) {
 			if (fromParent && !peerMessage) {
 				const steer: AgentMessage = {
 					role: "user",
 					content: prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody }),
-					parentIrc: { from: msg.from, body: msg.body },
+					parentIrc: { id: msg.id, from: msg.from, body: msg.body },
 					attribution: "agent",
 					timestamp: msg.ts,
 					steering: true,

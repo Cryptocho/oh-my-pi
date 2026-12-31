@@ -1236,5 +1236,55 @@ export interface SessionTrace {
 	etag: string;
 	/** DFS order, main first. */
 	tracks: TraceTrack[];
+	/** Compact Memory/Advisor sidecar invocations; event bodies load on demand. */
+	agentTraces: TraceAgentInvocation[];
 	summary: TraceSummary;
+}
+
+/** Small event descriptor kept in the trace payload; details stay behind the drawer API. */
+export interface TraceAgentEventSummary {
+	event: string;
+	timestamp: number;
+}
+
+/** Token usage shown for one sidecar invocation, kept separate from session billing totals. */
+export interface TraceAgentUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens: number;
+}
+
+/** One Memory or Advisor invocation grouped by its session-local trace id. */
+export interface TraceAgentInvocation {
+	id: string;
+	agent: "advisor" | "memory";
+	agentId: string;
+	traceId: string;
+	parentTraceId?: string;
+	/** Owning transcript track in this root session; used to reload its sidecar safely. */
+	trackId: string;
+	linkedTraceIds?: string[];
+	start: number;
+	end: number;
+	eventCount: number;
+	events: TraceAgentEventSummary[];
+	outcome: string;
+	effectiveDelivery?: string;
+	lastFailure?: TraceAgentEventSummary;
+	model?: string;
+	usage?: TraceAgentUsage;
+}
+
+/** One redacted, session-scoped event returned only when its invocation is opened. */
+export interface TraceAgentEvent {
+	agent: "advisor" | "memory";
+	agentId: string;
+	event: string;
+	traceId: string;
+	parentTraceId?: string;
+	timestamp: string;
+	sessionFile: string;
+	details?: Record<string, unknown>;
 }

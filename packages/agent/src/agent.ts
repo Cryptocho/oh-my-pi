@@ -62,6 +62,7 @@ import type {
 	AgentBeforeModelDispatch,
 	AgentContext,
 	AgentEvent,
+	AgentFinalReview,
 	AgentLoopConfig,
 	AgentMessage,
 	AgentState,
@@ -537,6 +538,7 @@ export class Agent {
 	#onHarmonyLeak?: (event: HarmonyAuditEvent) => void | Promise<void>;
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
+	#finalReview?: AgentFinalReview;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#onModelCallDispatch?: () => void;
 	#beforeModelCall?: AgentBeforeModelCall;
@@ -1502,6 +1504,11 @@ export class Agent {
 			| undefined,
 	): void {
 		this.#onTurnEnd = fn;
+	}
+
+	/** Install or remove the host review run before terminal assistant output is published. */
+	setFinalReview(finalReview: AgentFinalReview | undefined): void {
+		this.#finalReview = finalReview;
 	}
 
 	/** Called with the exact system prompt each model call is built from, after before-model-call hooks. */
@@ -2503,6 +2510,7 @@ export class Agent {
 			onAssistantMessageEvent: this.#onAssistantMessageEvent,
 			onHarmonyLeak: this.#onHarmonyLeak,
 			onTurnEnd: (messages, signal, context) => this.#onTurnEnd?.(messages, signal, context),
+			finalReview: this.#finalReview,
 			onTurnEndEmitted: () => {
 				requestModel = undefined;
 			},

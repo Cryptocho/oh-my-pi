@@ -99,6 +99,7 @@ import {
 import type {
 	AgentContext,
 	AgentEvent,
+	AgentFinalReview,
 	AgentLoopConfig,
 	AgentMessage,
 	AgentPreModelCallResult,
@@ -180,6 +181,21 @@ const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
  * spin the loop. Reset whenever the requirement id changes or clears.
  */
 const MAX_SOFT_TOOL_ESCALATIONS = 3;
+
+/** A terminal candidate gets at most this many correction retries after review rejection. */
+const MAX_FINAL_REVIEW_RETRIES = 3;
+
+function finalReviewEnabled(finalReview: AgentFinalReview | undefined): boolean {
+	if (!finalReview) return false;
+	try {
+		return finalReview.enabled() === true;
+	} catch (error) {
+		logger.warn("Final candidate review enable check failed; publishing without review", {
+			errorName: error instanceof Error ? error.name : typeof error,
+		});
+		return false;
+	}
+}
 
 /**
  * The loop ended the turn itself, not a provider: the model kept missing a soft
@@ -578,6 +594,216 @@ function snapshotAssistantMessage(message: AssistantMessage): AssistantMessage {
 		disabledFeatures: message.disabledFeatures ? [...message.disabledFeatures] : undefined,
 		toolCallAbortMessages: message.toolCallAbortMessages ? { ...message.toolCallAbortMessages } : undefined,
 	};
+}
+
+/** Emit a message start plus one coalesced delta per text/reasoning block. */
+function emitCoalescedAssistantStart(
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	message: AssistantMessage,
+): AssistantMessage {
+	const finalMessage = snapshotAssistantMessage(message);
+	const partial: AssistantMessage = {
+		...finalMessage,
+		content: finalMessage.content.map(block =>
+			block.type === "text"
+				? { ...block, text: "" }
+				: block.type === "thinking"
+					? { ...block, thinking: "" }
+					: block,
+		),
+	};
+	stream.push({ type: "message_start", message: snapshotAssistantMessage(partial) });
+	emitCoalescedAssistantUpdates(stream, finalMessage, partial);
+	return finalMessage;
+}
+
+function emitCoalescedAssistantUpdates(
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	message: AssistantMessage,
+	partial: AssistantMessage,
+	startIndex = 0,
+): void {
+	const finalMessage = snapshotAssistantMessage(message);
+	for (let contentIndex = startIndex; contentIndex < finalMessage.content.length; contentIndex++) {
+		const block = finalMessage.content[contentIndex]!;
+		if (block.type === "text" || block.type === "thinking") {
+			const delta = block.type === "text" ? block.text : block.thinking;
+			if (delta.length === 0) continue;
+			partial.content[contentIndex] = block;
+			const snapshot = snapshotAssistantMessage(partial);
+			const assistantMessageEvent: AssistantMessageEvent =
+				block.type === "text"
+					? { type: "text_delta", contentIndex, delta, partial: snapshot }
+					: { type: "thinking_delta", contentIndex, delta, partial: snapshot };
+			stream.push({ type: "message_update", message: snapshot, assistantMessageEvent });
+			if (block.type === "thinking" && block.narration) {
+				const ended = snapshotAssistantMessage(partial);
+				stream.push({
+					type: "message_update",
+					message: ended,
+					assistantMessageEvent: {
+						type: "thinking_end",
+						contentIndex,
+						content: block.thinking,
+						partial: ended,
+					},
+				});
+			}
+			continue;
+		}
+		if (block.type !== "image") continue;
+		partial.content[contentIndex] = block;
+		const snapshot = snapshotAssistantMessage(partial);
+		const assistantMessageEvent: AssistantMessageEvent = {
+			type: "image_end",
+			contentIndex,
+			content: block,
+			partial: snapshot,
+		};
+		stream.push({ type: "message_update", message: snapshot, assistantMessageEvent });
+	}
+}
+
+function emitCoalescedAssistantContinuation(
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	message: AssistantMessage,
+	previous: AssistantMessage,
+): AssistantMessage {
+	const current = snapshotAssistantMessage(message);
+	for (let contentIndex = 0; contentIndex < current.content.length; contentIndex++) {
+		const block = current.content[contentIndex]!;
+		const previousBlock = previous.content[contentIndex];
+		if (block.type === "text" || block.type === "thinking") {
+			const text = block.type === "text" ? block.text : block.thinking;
+			const previousText =
+				block.type === "text"
+					? previousBlock?.type === "text"
+						? previousBlock.text
+						: ""
+					: previousBlock?.type === "thinking"
+						? previousBlock.thinking
+						: "";
+			const delta = text.startsWith(previousText) ? text.slice(previousText.length) : text;
+			if (delta.length > 0) {
+				const partial = snapshotAssistantMessage(current);
+				const assistantMessageEvent: AssistantMessageEvent =
+					block.type === "text"
+						? { type: "text_delta", contentIndex, delta, partial }
+						: { type: "thinking_delta", contentIndex, delta, partial };
+				stream.push({ type: "message_update", message: partial, assistantMessageEvent });
+			}
+			if (
+				block.type === "thinking" &&
+				block.narration &&
+				!(previousBlock?.type === "thinking" && previousBlock.narration)
+			) {
+				const partial = snapshotAssistantMessage(current);
+				stream.push({
+					type: "message_update",
+					message: partial,
+					assistantMessageEvent: {
+						type: "thinking_end",
+						contentIndex,
+						content: block.thinking,
+						partial,
+					},
+				});
+			}
+			continue;
+		}
+		if (block.type !== "image") continue;
+		if (
+			previousBlock?.type === "image" &&
+			previousBlock.data === block.data &&
+			previousBlock.mimeType === block.mimeType
+		) {
+			continue;
+		}
+		const partial = snapshotAssistantMessage(current);
+		stream.push({
+			type: "message_update",
+			message: partial,
+			assistantMessageEvent: { type: "image_end", contentIndex, content: block, partial },
+		});
+	}
+	return current;
+}
+
+function emitCoalescedAssistantMessage(
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	message: AssistantMessage,
+): void {
+	emitCoalescedAssistantStart(stream, message);
+	stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+}
+
+function emitCoalescedAssistantCompletion(
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	message: AssistantMessage,
+	startAlreadyPublished: boolean,
+): void {
+	const lastResolvedCall = lastResolvedCursorCallIndex(message);
+	if (!startAlreadyPublished || lastResolvedCall < 0) {
+		emitCoalescedAssistantMessage(stream, message);
+		return;
+	}
+	const finalMessage = snapshotAssistantMessage(message);
+	const partial: AssistantMessage = {
+		...finalMessage,
+		content: finalMessage.content.map((block, index) =>
+			index > lastResolvedCall && block.type === "text"
+				? { ...block, text: "" }
+				: index > lastResolvedCall && block.type === "thinking"
+					? { ...block, thinking: "" }
+					: block,
+		),
+	};
+	emitCoalescedAssistantUpdates(stream, finalMessage, partial, lastResolvedCall + 1);
+	stream.push({ type: "message_end", message: finalMessage });
+}
+
+const FINAL_REVIEW_PREFIX = Symbol("final-review-prefix");
+type FinalReviewPrefix = AssistantMessage & { [FINAL_REVIEW_PREFIX]?: true };
+
+/** True for a zero-usage visible tool-process prefix emitted after withholding a final candidate. */
+export function isFinalReviewPrefix(message: AgentMessage): boolean {
+	return message.role === "assistant" && (message as FinalReviewPrefix)[FINAL_REVIEW_PREFIX] === true;
+}
+
+function hasPendingToolCallBlocks(message: AssistantMessage): boolean {
+	return message.content.some(
+		block => block.type === "toolCall" && (block as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
+	);
+}
+
+function lastResolvedCursorCallIndex(message: AssistantMessage): number {
+	let lastIndex = -1;
+	for (let index = 0; index < message.content.length; index++) {
+		const block = message.content[index]!;
+		if (block.type === "toolCall" && (block as CursorExecResolvedCarrier)[kCursorExecResolved] === true) {
+			lastIndex = index;
+		}
+	}
+	return lastIndex;
+}
+
+function cursorResolvedPrefix(message: AssistantMessage): AssistantMessage | undefined {
+	const endIndex = lastResolvedCursorCallIndex(message);
+	if (endIndex < 0) return undefined;
+	const prefix = snapshotAssistantMessage({
+		...message,
+		content: message.content.slice(0, endIndex + 1),
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+	});
+	(prefix as FinalReviewPrefix)[FINAL_REVIEW_PREFIX] = true;
+	return prefix;
 }
 
 /**
@@ -1407,6 +1633,24 @@ function discardAsides(messages: readonly AgentMessage[], error: Error): void {
 	}
 }
 
+/** Drain already-arrived input before committing a reviewed terminal candidate. */
+async function drainFinalBoundaryMessages(
+	config: AgentLoopConfig,
+	signal: AbortSignal | undefined,
+): Promise<AgentMessage[]> {
+	if (!signal?.aborted) await config.onBeforeYield?.();
+	const steering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
+	const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
+	let followUps: AgentMessage[];
+	try {
+		followUps = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
+	} catch (error) {
+		discardAsides(asides, toError(error));
+		throw error;
+	}
+	return [...steering, ...asides, ...followUps];
+}
+
 async function runLoopBody(
 	currentContext: AgentContext,
 	newMessages: AgentMessage[],
@@ -1439,6 +1683,9 @@ async function runLoopBody(
 	let preserveSoftRequirementState = false;
 
 	let pendingMessages: AgentMessage[] = [];
+	let finalReviewRetries = 0;
+	let pendingFinalReviewFeedback: AgentMessage[] | undefined;
+	let skipNextBeforeYield = false;
 	// From the run's start or a dequeue of input to the request carrying it: the next request's
 	// preparation timing starts there, since that input shows in the transcript only once it opens.
 	let deliveryLaps: Laps | undefined = new Laps();
@@ -1579,6 +1826,8 @@ async function runLoopBody(
 				const turnMessages = messagesToEmit;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
+					// Fresh queued input supersedes private guidance for an older candidate.
+					pendingFinalReviewFeedback = undefined;
 					for (const message of pendingMessages) {
 						currentContext.messages.push(message);
 						newMessages.push(message);
@@ -1592,6 +1841,21 @@ async function runLoopBody(
 
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
+				const finalReviewForCall = finalReviewEnabled(config.finalReview) ? config.finalReview : undefined;
+				const feedbackForCall = pendingFinalReviewFeedback;
+				const onFinalReviewFeedbackDispatched =
+					feedbackForCall === undefined
+						? undefined
+						: () => {
+								if (pendingFinalReviewFeedback === feedbackForCall) pendingFinalReviewFeedback = undefined;
+								try {
+									config.finalReview?.onFeedback?.(feedbackForCall);
+								} catch (error) {
+									logger.warn("Final-review feedback delivery callback failed", {
+										errorName: error instanceof Error ? error.name : typeof error,
+									});
+								}
+							};
 				const emitTurnInputs = () => {
 					emitInputMessages(
 						stream,
@@ -1635,7 +1899,13 @@ async function runLoopBody(
 					}
 
 					while (true) {
-						preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
+						preparedProviderCall = await prepareProviderCall(
+							currentContext,
+							config,
+							signal,
+							prep.laps,
+							pendingFinalReviewFeedback,
+						);
 						const modelChangedDuringPreparation = await config.syncContextBeforeModelCall?.(
 							currentContext,
 							signal,
@@ -1707,6 +1977,7 @@ async function runLoopBody(
 				// Stream assistant response
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;
+				let assistantStartPublished = false;
 				let inputsEmitted = false;
 				try {
 					message = await streamAssistantResponse(
@@ -1753,6 +2024,11 @@ async function runLoopBody(
 									toolCall => softSatisfies?.(toolCall) ?? toolCall.name === softRequiredTool,
 								)
 							);
+						},
+						finalReviewForCall,
+						onFinalReviewFeedbackDispatched,
+						() => {
+							assistantStartPublished = true;
 						},
 					);
 					harmonyRetryAttempt = 0;
@@ -1827,8 +2103,16 @@ async function runLoopBody(
 					ensureUniqueToolCallIds(message, toolCallIdsDispatchedUnder(currentContext));
 					message = snapshotAssistantMessage(message);
 					currentContext.messages.push(message);
-					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
-					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+					const deferRecoveredFinal =
+						finalReviewForCall !== undefined &&
+						message.stopReason !== "error" &&
+						message.stopReason !== "aborted" &&
+						!hasPendingToolCallBlocks(message);
+					if (!deferRecoveredFinal) {
+						stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
+						stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+						assistantStartPublished = true;
+					}
 				}
 				newMessages.push(message);
 
@@ -2009,7 +2293,10 @@ async function runLoopBody(
 					);
 					toolResults.push(...executionResult.toolResults);
 					// A tool that began executing is progress.
-					if (executionResult.executionStarted) cutToolCallContinuations = 0;
+					if (executionResult.executionStarted) {
+						cutToolCallContinuations = 0;
+						finalReviewRetries = 0;
+					}
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
 
 					for (const result of toolResults) {
@@ -2086,6 +2373,116 @@ async function runLoopBody(
 					hasMoreToolCalls = true;
 					continuesTurn = true;
 				}
+
+				const hasPendingToolCalls = hasPendingToolCallBlocks(message);
+				const terminalCandidate =
+					finalReviewForCall !== undefined && !hasPendingToolCalls && !hasMoreToolCalls && !continuesTurn;
+				if (finalReviewForCall && !hasPendingToolCalls && !terminalCandidate) {
+					// A non-terminal no-tool response (for example `pause_turn`) is
+					// visible progress, not a final candidate.
+					emitCoalescedAssistantCompletion(stream, message, assistantStartPublished);
+				}
+				if (terminalCandidate) {
+					let candidateDiscarded = false;
+					const removeCandidate = (retryingWithFeedback: boolean) => {
+						const contextIndex = currentContext.messages.lastIndexOf(message);
+						const newIndex = newMessages.lastIndexOf(message);
+						const removed = contextIndex >= 0 || newIndex >= 0;
+						const prefix = cursorResolvedPrefix(message);
+						if (prefix && contextIndex >= 0) currentContext.messages[contextIndex] = prefix;
+						else if (contextIndex >= 0) currentContext.messages.splice(contextIndex, 1);
+						if (prefix && newIndex >= 0) newMessages[newIndex] = prefix;
+						else if (newIndex >= 0) newMessages.splice(newIndex, 1);
+						if (!removed || candidateDiscarded) return;
+						candidateDiscarded = true;
+						if (prefix) {
+							if (assistantStartPublished) {
+								stream.push({ type: "message_end", message: snapshotAssistantMessage(prefix) });
+							} else {
+								emitCoalescedAssistantMessage(stream, prefix);
+								assistantStartPublished = true;
+							}
+						}
+						try {
+							finalReviewForCall.onDiscard?.(message, retryingWithFeedback);
+						} catch (error) {
+							logger.warn("Final candidate discard callback failed", {
+								errorName: error instanceof Error ? error.name : typeof error,
+							});
+						}
+					};
+					const deferredLiveBeforeReview = liveDeferred.splice(0);
+					if (deferredLiveBeforeReview.length > 0) {
+						const liveBoundaryMessages = [...liveAccepted.splice(0), ...deferredLiveBeforeReview];
+						let boundaryMessages: AgentMessage[];
+						try {
+							boundaryMessages = await drainFinalBoundaryMessages(config, signal);
+						} catch (error) {
+							removeCandidate(false);
+							throw error;
+						}
+						removeCandidate(false);
+						pendingFinalReviewFeedback = undefined;
+						pendingMessages = [...liveBoundaryMessages, ...boundaryMessages];
+						finalReviewRetries = 0;
+						hasMoreToolCalls = true;
+						continue;
+					}
+					let feedback: AgentMessage[] | undefined;
+					if (!signal?.aborted && finalReviewEnabled(finalReviewForCall)) {
+						try {
+							feedback = await finalReviewForCall.review(
+								currentContext.messages.filter(contextMessage => contextMessage !== message),
+								message,
+								signal,
+							);
+						} catch (error) {
+							// A supervisor's own failure must not block the main run.
+							logger.warn("Final candidate review failed; publishing candidate", {
+								errorName: error instanceof Error ? error.name : typeof error,
+							});
+						}
+					}
+
+					// Poll the same terminal queues immediately before committing the
+					// candidate. Fresh user guidance or a ready aside supersedes it.
+					let boundaryMessages: AgentMessage[];
+					try {
+						boundaryMessages = await drainFinalBoundaryMessages(config, signal);
+					} catch (error) {
+						removeCandidate(false);
+						throw error;
+					}
+					const deferredLiveAfterReview = liveDeferred.splice(0);
+					if (signal?.aborted || boundaryMessages.length > 0 || deferredLiveAfterReview.length > 0) {
+						const liveBoundaryMessages = [...liveAccepted.splice(0), ...deferredLiveAfterReview];
+						removeCandidate(false);
+						pendingFinalReviewFeedback = undefined;
+						pendingMessages = [...liveBoundaryMessages, ...boundaryMessages];
+						if (pendingMessages.length > 0) finalReviewRetries = 0;
+						hasMoreToolCalls = true;
+						continue;
+					}
+					if (feedback && feedback.length > 0) {
+						finalReviewRetries++;
+						if (finalReviewRetries > MAX_FINAL_REVIEW_RETRIES) {
+							removeCandidate(false);
+							pendingFinalReviewFeedback = undefined;
+							throw new AgentLoopError(
+								`Final response was withheld after ${MAX_FINAL_REVIEW_RETRIES} review correction retries.`,
+							);
+						}
+						removeCandidate(true);
+						pendingFinalReviewFeedback = feedback;
+						hasMoreToolCalls = true;
+						continue;
+					}
+
+					finalReviewRetries = 0;
+					pendingFinalReviewFeedback = undefined;
+					skipNextBeforeYield = true;
+					emitCoalescedAssistantCompletion(stream, message, assistantStartPublished);
+				}
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
@@ -2148,7 +2545,8 @@ async function runLoopBody(
 
 			// Agent would stop here. Drain non-interrupting asides + follow-up messages.
 			const yieldLaps = new Laps();
-			await config.onBeforeYield?.();
+			if (skipNextBeforeYield) skipNextBeforeYield = false;
+			else await config.onBeforeYield?.();
 			yieldLaps.lap("beforeYieldMs");
 
 			if (isDeadlineExceeded(config.deadline)) {
@@ -2325,11 +2723,12 @@ async function prepareProviderCall(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	laps?: Laps,
+	additionalMessages: readonly AgentMessage[] = [],
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
 	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
 	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
-	let messages = context.messages;
+	let messages = additionalMessages.length > 0 ? [...context.messages, ...additionalMessages] : context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
 	}
@@ -2420,6 +2819,9 @@ async function streamAssistantResponse(
 	pendingMessages: readonly AgentMessage[] = [],
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
+	finalReview?: AgentFinalReview,
+	onFinalReviewFeedbackDispatched?: () => void,
+	onAssistantStartPublished?: () => void,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const { model, context: llmContext, promptToolWireTools, ownedDialect } = providerCall;
@@ -2584,6 +2986,7 @@ async function streamAssistantResponse(
 			providerCall.liveSteering = openLiveSteering(config, signal, providerCall);
 			onProviderStart?.();
 			config.onModelCallDispatch?.(llmContext);
+			onFinalReviewFeedbackDispatched?.();
 			const { tokenThroughputTokenizer, ...providerConfig } = config;
 			let response = await streamFunction(model, llmContext, {
 				...providerConfig,
@@ -2617,6 +3020,68 @@ async function streamAssistantResponse(
 			}
 			let partialMessage: AssistantMessage | null = null;
 			let addedPartial = false;
+			let deferAssistantEvents = finalReview !== undefined;
+			let deferredStart: AssistantMessage | undefined;
+			let deferredUpdate:
+				| { type: "message_update"; message: AssistantMessage; assistantMessageEvent: AssistantMessageEvent }
+				| undefined;
+			let publishedAssistantMessage: AssistantMessage | undefined;
+			let deferredIntercept: { message: AssistantMessage; event: AssistantMessageEvent } | undefined;
+			const emitAssistantStart = (message: AssistantMessage): void => {
+				if (deferAssistantEvents) {
+					deferredStart ??= message;
+					return;
+				}
+				stream.push({ type: "message_start", message });
+				onAssistantStartPublished?.();
+			};
+			const emitAssistantUpdate = (
+				message: AssistantMessage,
+				assistantMessageEvent: AssistantMessageEvent,
+			): void => {
+				const update = { type: "message_update" as const, message, assistantMessageEvent };
+				if (deferAssistantEvents) {
+					deferredUpdate = update;
+					return;
+				}
+				stream.push(update);
+				if (publishedAssistantMessage) publishedAssistantMessage = message;
+			};
+			const flushDeferredAssistantEvents = (fallback?: AssistantMessage, preferBufferedSnapshot = false): void => {
+				if (!deferAssistantEvents) return;
+				if (deferredIntercept) {
+					config.onAssistantMessageEvent?.(deferredIntercept.message, deferredIntercept.event);
+					deferredIntercept = undefined;
+				}
+				const start = preferBufferedSnapshot
+					? (deferredUpdate?.message ?? fallback ?? deferredStart)
+					: (fallback ?? deferredUpdate?.message ?? deferredStart);
+				if (start) {
+					if (publishedAssistantMessage) {
+						publishedAssistantMessage = emitCoalescedAssistantContinuation(
+							stream,
+							start,
+							publishedAssistantMessage,
+						);
+					} else {
+						publishedAssistantMessage = emitCoalescedAssistantStart(stream, start);
+						onAssistantStartPublished?.();
+					}
+				}
+				const updateType = deferredUpdate?.assistantMessageEvent.type;
+				if (
+					deferredUpdate &&
+					updateType &&
+					!updateType.startsWith("text_") &&
+					!updateType.startsWith("thinking_") &&
+					updateType !== "image_end"
+				) {
+					stream.push(deferredUpdate);
+				}
+				deferredStart = undefined;
+				deferredUpdate = undefined;
+				deferAssistantEvents = false;
+			};
 			// Previous `message_update` snapshot for the incremental rebuild below;
 			// null until the turn's `start` event seeds it.
 			let turnSnapshot: AssistantMessage | null = null;
@@ -2662,6 +3127,7 @@ async function streamAssistantResponse(
 				}
 				await speculationCoordinator?.close("run aborted");
 				speculationSettled = true;
+				flushDeferredAssistantEvents(partialMessage ?? undefined);
 				const aborted = emitAbortedAssistantMessage(
 					partialMessage,
 					addedPartial,
@@ -2735,7 +3201,7 @@ async function streamAssistantResponse(
 							if (detection) {
 								const recovered = recoverHarmonyToolCall(finalMessage, detection);
 								const removed = recovered?.removed ?? extractHarmonyRemoved(finalMessage, detection);
-								if (addedPartial) {
+								if (addedPartial && !deferAssistantEvents) {
 									emitDiscardedHarmonyPartial(
 										partialMessage,
 										stream,
@@ -2795,10 +3261,21 @@ async function streamAssistantResponse(
 							context.messages.push(finalMessage);
 						}
 						await appendCursorToolResults();
-						if (!addedPartial) {
-							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
+						const hasPendingToolCalls = hasPendingToolCallBlocks(finalMessage);
+						const holdForFinalReview =
+							deferAssistantEvents &&
+							!hasPendingToolCalls &&
+							finalMessage.stopReason !== "error" &&
+							finalMessage.stopReason !== "aborted";
+						if (!holdForFinalReview) {
+							if (deferAssistantEvents) {
+								flushDeferredAssistantEvents(snapshotAssistantMessage(finalMessage));
+							} else if (!addedPartial) {
+								stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
+								onAssistantStartPublished?.();
+							}
+							stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
 						}
-						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
 						await finishChat(finalMessage);
 						throughput.finish(finalMessage);
 						speculationSettled = true;
@@ -2809,6 +3286,15 @@ async function streamAssistantResponse(
 						return await finishAbortedStream();
 					}
 
+					if (
+						deferAssistantEvents &&
+						(event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end")
+					) {
+						flushDeferredAssistantEvents(
+							snapshotAssistantMessage(event.partial),
+							publishedAssistantMessage !== undefined,
+						);
+					}
 					if (event.type === "toolcall_start") {
 						const block = event.partial.content[event.contentIndex];
 						if (block?.type === "toolCall") {
@@ -2868,16 +3354,12 @@ async function streamAssistantResponse(
 								const messageSnapshot = snapshotAssistantMessage(partialMessage);
 								turnSnapshot = messageSnapshot;
 								openBlocks.clear();
-								stream.push({
-									type: "message_update",
-									assistantMessageEvent: snapshotAssistantMessageEvent(event, messageSnapshot),
-									message: messageSnapshot,
-								});
+								emitAssistantUpdate(messageSnapshot, snapshotAssistantMessageEvent(event, messageSnapshot));
 							} else {
 								context.messages.push(partialMessage);
 								addedPartial = true;
 								turnSnapshot = snapshotAssistantMessage(partialMessage);
-								stream.push({ type: "message_start", message: turnSnapshot });
+								emitAssistantStart(turnSnapshot);
 							}
 							break;
 
@@ -2953,7 +3435,8 @@ async function streamAssistantResponse(
 								}
 								partialMessage = event.partial;
 								context.messages[context.messages.length - 1] = partialMessage;
-								config.onAssistantMessageEvent?.(partialMessage, event);
+								if (deferAssistantEvents) deferredIntercept = { message: partialMessage, event };
+								else config.onAssistantMessageEvent?.(partialMessage, event);
 								// Track which blocks are still streaming: open blocks are
 								// re-cloned on every delta, finalized blocks are shared.
 								const contentIndex = (event as { contentIndex?: number }).contentIndex;
@@ -2982,11 +3465,17 @@ async function streamAssistantResponse(
 										)
 									: snapshotAssistantMessage(partialMessage);
 								turnSnapshot = messageSnapshot;
-								stream.push({
-									type: "message_update",
-									assistantMessageEvent: snapshotAssistantMessageEvent(event, messageSnapshot),
-									message: messageSnapshot,
-								});
+								emitAssistantUpdate(messageSnapshot, snapshotAssistantMessageEvent(event, messageSnapshot));
+								if (
+									event.type === "toolcall_end" &&
+									finalReview !== undefined &&
+									event.partial.content[event.contentIndex]?.type === "toolCall" &&
+									(event.partial.content[event.contentIndex] as CursorExecResolvedCarrier)[
+										kCursorExecResolved
+									] === true
+								) {
+									deferAssistantEvents = true;
+								}
 							}
 							break;
 					}
@@ -3011,7 +3500,7 @@ async function streamAssistantResponse(
 					if (detection) {
 						const recovered = recoverHarmonyToolCall(trailing, detection);
 						const removed = recovered?.removed ?? extractHarmonyRemoved(trailing, detection);
-						if (addedPartial) {
+						if (addedPartial && !deferAssistantEvents) {
 							emitDiscardedHarmonyPartial(
 								partialMessage,
 								stream,
@@ -3062,10 +3551,23 @@ async function streamAssistantResponse(
 					context.messages[context.messages.length - 1] = trailing;
 				} else {
 					context.messages.push(trailing);
-					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
 				}
 				await appendCursorToolResults();
-				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
+				const hasPendingToolCalls = hasPendingToolCallBlocks(trailing);
+				const holdForFinalReview =
+					deferAssistantEvents &&
+					!hasPendingToolCalls &&
+					trailing.stopReason !== "error" &&
+					trailing.stopReason !== "aborted";
+				if (!holdForFinalReview) {
+					if (deferAssistantEvents) {
+						flushDeferredAssistantEvents(snapshotAssistantMessage(trailing));
+					} else if (!addedPartial) {
+						stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
+						onAssistantStartPublished?.();
+					}
+					stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
+				}
 				await finishChat(trailing);
 				throughput.finish(trailing);
 				speculationSettled = true;
