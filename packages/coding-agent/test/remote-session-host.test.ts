@@ -108,36 +108,36 @@ describe("remote session host", () => {
 		expect(await host.listResumeSessions?.("session-1")).toBeUndefined();
 	});
 
-	test("saves owner ZIP uploads in Downloads with an exclusive collision-safe name and references the final path", async () => {
+	test("saves owner binary uploads in Downloads with an exclusive collision-safe name and references the final path", async () => {
 		await withTempHome(async home => {
 			const downloads = path.join(home, "Downloads");
 			await fs.mkdir(downloads);
 			const original = Buffer.from("existing download");
-			await fs.writeFile(path.join(downloads, "资料包.zip"), original);
+			await fs.writeFile(path.join(downloads, "资料包.unknown"), original);
 			const symlinkTarget = path.join(home, "keep-this-file");
 			await fs.writeFile(symlinkTarget, "untouched");
-			await fs.symlink(symlinkTarget, path.join(downloads, "资料包 (1).zip"));
+			await fs.symlink(symlinkTarget, path.join(downloads, "资料包 (1).unknown"));
 
-			const zipBytes = Buffer.from("UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==", "base64");
+			const binaryBytes = Buffer.from([0x00, 0xff, 0x81, 0x42, 0x10]);
 			let prompt: CapturedPrompt | undefined;
 			const session = fakeSession(async (kind, content, options) => {
 				prompt = { kind, content, options };
 			});
 			const host = createRemoteDesktopHost(session, baseUi());
 			const upload: RemoteFile = {
-				mime: "application/zip",
-				name: "../资料包.zip",
-				bytes: new Uint8Array(zipBytes),
+				mime: "application/octet-stream",
+				name: "../资料包.unknown",
+				bytes: new Uint8Array(binaryBytes),
 			};
 
-			await host.applyAction({ kind: "send", text: "Inspect this archive", files: [upload] }, actor, authorization);
+			await host.applyAction({ kind: "send", text: "Inspect this file", files: [upload] }, actor, authorization);
 
-			const finalPath = path.join(downloads, "资料包 (2).zip");
+			const finalPath = path.join(downloads, "资料包 (2).unknown");
 			expect(prompt?.kind).toBe("send");
-			expect(await fs.readFile(finalPath)).toEqual(zipBytes);
-			expect(await fs.readFile(path.join(downloads, "资料包.zip"))).toEqual(original);
+			expect(await fs.readFile(finalPath)).toEqual(binaryBytes);
+			expect(await fs.readFile(path.join(downloads, "资料包.unknown"))).toEqual(original);
 			expect(await fs.readFile(symlinkTarget, "utf8")).toBe("untouched");
-			expect(await fs.readlink(path.join(downloads, "资料包 (1).zip"))).toBe(symlinkTarget);
+			expect(await fs.readlink(path.join(downloads, "资料包 (1).unknown"))).toBe(symlinkTarget);
 			expect(fileMentionInput(prompt!)).toContain(finalPath);
 			expect(fileMentionInput(prompt!)).toContain("binary");
 		});
@@ -175,10 +175,10 @@ describe("remote session host", () => {
 			}, artifactsDir);
 			const host = createRemoteDesktopHost(session, baseUi());
 			const collaboratorAuthorization = { ...authorization, isOwner: false };
-			const expectedBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]);
+			const expectedBytes = Buffer.from([0x00, 0xff, 0x7a, 0x00, 0x03]);
 			const upload: RemoteFile = {
-				mime: "application/zip",
-				name: "shared.zip",
+				mime: "application/octet-stream",
+				name: "shared.unknown",
 				bytes: new Uint8Array(expectedBytes),
 			};
 
@@ -205,9 +205,9 @@ describe("remote session host", () => {
 			);
 			const revokedAuthorization = { ...authorization, isAuthorized: () => false };
 			const upload: RemoteFile = {
-				mime: "application/zip",
-				name: "rejected.zip",
-				bytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04]),
+				mime: "application/octet-stream",
+				name: "rejected.unknown",
+				bytes: new Uint8Array([0x00, 0xff, 0x02, 0x9a]),
 			};
 
 			await expect(

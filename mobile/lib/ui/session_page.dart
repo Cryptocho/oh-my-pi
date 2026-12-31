@@ -509,7 +509,7 @@ class _SessionPageState extends State<SessionPage> {
           children: [
             ListTile(
               leading: const Icon(Icons.file_upload_outlined),
-              title: const Text('上传本地文件（含 ZIP）'),
+              title: const Text('上传本地文件'),
               subtitle: Text(
                 _session.isOwner
                     ? '发送时保存到电脑所有者的 ~/Downloads'

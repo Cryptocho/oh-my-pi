@@ -1424,7 +1424,7 @@ void main() {
         {'name': 'README.md', 'directory': false},
       ];
 
-      await openAttachmentSelection(tester, '上传本地文件（含 ZIP）');
+      await openAttachmentSelection(tester, '上传本地文件');
       await openAttachmentSelection(tester, '引用电脑项目文件');
       await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
       await tester.pump();
@@ -1475,7 +1475,7 @@ void main() {
         {'name': 'README.md', 'directory': false},
       ];
 
-      await openAttachmentSelection(tester, '上传本地文件（含 ZIP）');
+      await openAttachmentSelection(tester, '上传本地文件');
       await openAttachmentSelection(tester, '引用电脑项目文件');
       await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
       await tester.pump();
@@ -1534,7 +1534,7 @@ void main() {
     expect(find.text('从相册选择'), findsOneWidget);
     expect(find.text('拍摄照片'), findsOneWidget);
     expect(find.text('引用电脑项目文件'), findsOneWidget);
-    expect(find.text('上传本地文件（含 ZIP）'), findsOneWidget);
+    expect(find.text('上传本地文件'), findsOneWidget);
     expect(find.text('发送时保存到电脑所有者的 ~/Downloads'), findsOneWidget);
     expect(find.text('只引用当前项目中的文件，不上传'), findsOneWidget);
     expect(find.text('添加图片或拍摄'), findsNothing);
@@ -1555,7 +1555,7 @@ void main() {
     await tester.tap(find.byTooltip('添加附件'));
     await tester.pumpAndSettle();
 
-    expect(find.text('上传本地文件（含 ZIP）'), findsOneWidget);
+    expect(find.text('上传本地文件'), findsOneWidget);
     expect(find.text('发送时作为会话附件上传到电脑'), findsOneWidget);
     expect(find.text('发送时保存到电脑所有者的 ~/Downloads'), findsNothing);
   });
@@ -2003,169 +2003,134 @@ void main() {
     expect(client.actions, isEmpty);
   });
 
-  testWidgets(
-    'ZIP and other phone files retain bytes and upload before send and steer',
-    (tester) async {
-      final previousPicker = FilePickerPlatform.instance;
-      final largeBytes = List<int>.filled(128 * 1024 + 1, 0x42);
-      final zipBytes = <int>[
-        0x50,
-        0x4b,
-        0x05,
-        0x06,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-      ];
-      final picker = MemoryFilePicker([
-        [
-          MemoryPlatformFile('notes.txt', utf8.encode('移动端文件内容')),
-          MemoryPlatformFile('资料包.zip', zipBytes),
-          MemoryPlatformFile('payload.unknown', [0, 1, 2, 255]),
-          MemoryPlatformFile('large.bin', largeBytes),
-          MemoryPlatformFile(
-            '/private/device/keep.json',
-            utf8.encode('{"ok":true}'),
-          ),
-        ],
-        [MemoryPlatformFile('empty.txt', const [])],
-      ]);
-      FilePickerPlatform.instance = picker;
-      addTearDown(() => FilePickerPlatform.instance = previousPicker);
-      final client = await openChat(tester, [], disableAnimations: true);
-
-      expect(find.byTooltip('添加附件'), findsOneWidget);
-      expect(find.byTooltip('添加项目文件'), findsNothing);
-      await openAttachmentSelection(tester, '上传本地文件（含 ZIP）');
-      expect(
-        find.byKey(const ValueKey('composer-phone-file-0-notes.txt')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('composer-phone-file-1-资料包.zip')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('composer-phone-file-2-payload.unknown')),
-        findsOneWidget,
-      );
-      await tester.drag(
-        find.byKey(const ValueKey('composer-phone-files-list')),
-        const Offset(-240, 0),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('移除 payload.unknown'));
-      await tester.pump();
-      expect(client.fileBegins, isEmpty);
-
-      final composer = find.byKey(const ValueKey('session-composer'));
-      await tester.enterText(composer, '请查看这些文件');
-      await tester.tap(find.byTooltip('发送'));
-      await tester.pumpAndSettle();
-      expect(client.fileBegins, [
-        {
-          'mime': 'text/plain',
-          'name': 'notes.txt',
-          'size': utf8.encode('移动端文件内容').length,
-        },
-        {'mime': 'application/zip', 'name': '资料包.zip', 'size': zipBytes.length},
-        {
-          'mime': 'application/octet-stream',
-          'name': 'large.bin',
-          'size': largeBytes.length,
-        },
-        {
-          'mime': 'application/json',
-          'name': 'keep.json',
-          'size': utf8.encode('{"ok":true}').length,
-        },
-      ]);
-      expect(
-        client.fileChunks.map(
-          (chunk) => base64Decode(chunk['data']! as String),
-        ),
-        [
-          utf8.encode('移动端文件内容'),
-          zipBytes,
-          largeBytes.sublist(0, 128 * 1024),
-          largeBytes.sublist(128 * 1024),
+  testWidgets('phone files retain bytes and upload before send and steer', (
+    tester,
+  ) async {
+    final previousPicker = FilePickerPlatform.instance;
+    final largeBytes = List<int>.filled(128 * 1024 + 1, 0x42);
+    final picker = MemoryFilePicker([
+      [
+        MemoryPlatformFile('notes.txt', utf8.encode('移动端文件内容')),
+        MemoryPlatformFile('payload.unknown', [0, 1, 2, 255]),
+        MemoryPlatformFile('large.bin', largeBytes),
+        MemoryPlatformFile(
+          '/private/device/keep.json',
           utf8.encode('{"ok":true}'),
-        ],
-      );
-      expect(client.actions.single, {
-        'kind': 'send',
-        'text': '请查看这些文件',
-        'files': [
-          {'transferId': 'transfer-0'},
-          {'transferId': 'transfer-1'},
-          {'transferId': 'transfer-2'},
-          {'transferId': 'transfer-3'},
-        ],
-      });
-      expect(tester.testTextInput.isVisible, isFalse);
+        ),
+      ],
+      [MemoryPlatformFile('empty.txt', const [])],
+    ]);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previousPicker);
+    final client = await openChat(tester, [], disableAnimations: true);
 
-      client.deliver({
-        'type': 'delta',
-        'seq': 2,
-        'status': {...instance.status.toJson(), 'state': 'working'},
-      });
-      await tester.pump();
-      await openAttachmentSelection(tester, '上传本地文件（含 ZIP）');
-      expect(
-        find.byKey(const ValueKey('composer-phone-file-0-empty.txt')),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(const ValueKey('session-composer')));
-      await tester.pump();
-      expect(tester.testTextInput.isVisible, isTrue);
-      await tester.tap(find.byTooltip('发送'));
-      await tester.pumpAndSettle();
-      expect(client.actions.last, {
-        'kind': 'steer',
-        'text': '',
-        'files': [
-          {'transferId': 'transfer-4'},
-        ],
-      });
-      expect(client.fileBegins.last, {
+    expect(find.byTooltip('添加附件'), findsOneWidget);
+    expect(find.byTooltip('添加项目文件'), findsNothing);
+    await openAttachmentSelection(tester, '上传本地文件');
+    expect(
+      find.byKey(const ValueKey('composer-phone-file-0-notes.txt')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('composer-phone-file-1-payload.unknown')),
+      findsOneWidget,
+    );
+    expect(client.fileBegins, isEmpty);
+
+    final composer = find.byKey(const ValueKey('session-composer'));
+    await tester.enterText(composer, '请查看这些文件');
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(client.fileBegins, [
+      {
         'mime': 'text/plain',
-        'name': 'empty.txt',
-        'size': 0,
-      });
-      expect(tester.testTextInput.isVisible, isFalse);
-      expect(
-        client.fileChunks
-            .map((chunk) => base64Decode(chunk['data']! as String).length)
-            .toList(),
-        [
-          utf8.encode('移动端文件内容').length,
-          zipBytes.length,
-          128 * 1024,
-          1,
-          utf8.encode('{"ok":true}').length,
-        ],
-      );
-      expect(picker.requests, [
-        {'dialogTitle': '选择要上传的文件', 'type': 'any'},
-        {'dialogTitle': '选择要上传的文件', 'type': 'any'},
-      ]);
-    },
-  );
+        'name': 'notes.txt',
+        'size': utf8.encode('移动端文件内容').length,
+      },
+      {
+        'mime': 'application/octet-stream',
+        'name': 'payload.unknown',
+        'size': 4,
+      },
+      {
+        'mime': 'application/octet-stream',
+        'name': 'large.bin',
+        'size': largeBytes.length,
+      },
+      {
+        'mime': 'application/json',
+        'name': 'keep.json',
+        'size': utf8.encode('{"ok":true}').length,
+      },
+    ]);
+    expect(
+      client.fileChunks.map((chunk) => base64Decode(chunk['data']! as String)),
+      [
+        utf8.encode('移动端文件内容'),
+        [0, 1, 2, 255],
+        largeBytes.sublist(0, 128 * 1024),
+        largeBytes.sublist(128 * 1024),
+        utf8.encode('{"ok":true}'),
+      ],
+    );
+    expect(client.actions.single, {
+      'kind': 'send',
+      'text': '请查看这些文件',
+      'files': [
+        {'transferId': 'transfer-0'},
+        {'transferId': 'transfer-1'},
+        {'transferId': 'transfer-2'},
+        {'transferId': 'transfer-3'},
+      ],
+    });
+    expect(tester.testTextInput.isVisible, isFalse);
+
+    client.deliver({
+      'type': 'delta',
+      'seq': 2,
+      'status': {...instance.status.toJson(), 'state': 'working'},
+    });
+    await tester.pump();
+    await openAttachmentSelection(tester, '上传本地文件');
+    expect(
+      find.byKey(const ValueKey('composer-phone-file-0-empty.txt')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('session-composer')));
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isTrue);
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(client.actions.last, {
+      'kind': 'steer',
+      'text': '',
+      'files': [
+        {'transferId': 'transfer-4'},
+      ],
+    });
+    expect(client.fileBegins.last, {
+      'mime': 'text/plain',
+      'name': 'empty.txt',
+      'size': 0,
+    });
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(
+      client.fileChunks
+          .map((chunk) => base64Decode(chunk['data']! as String).length)
+          .toList(),
+      [
+        utf8.encode('移动端文件内容').length,
+        4,
+        128 * 1024,
+        1,
+        utf8.encode('{"ok":true}').length,
+      ],
+    );
+    expect(picker.requests, [
+      {'dialogTitle': '选择要上传的文件', 'type': 'any'},
+      {'dialogTitle': '选择要上传的文件', 'type': 'any'},
+    ]);
+  });
 
   testWidgets(
     'concurrent attachment selection is serialized without losing the draft',
@@ -2180,13 +2145,13 @@ void main() {
       await tester.enterText(composer, '保留中的消息草稿');
       await tester.tap(find.byTooltip('添加附件'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('上传本地文件（含 ZIP）'));
+      await tester.tap(find.text('上传本地文件'));
       await tester.pump();
       expect(picker.pending, hasLength(1));
 
       await tester.tap(find.byTooltip('添加附件'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('上传本地文件（含 ZIP）'));
+      await tester.tap(find.text('上传本地文件'));
       await tester.pump();
       expect(picker.pending, hasLength(1));
       expect(find.text('附件选择正在进行，请稍后再试。'), findsOneWidget);
@@ -2234,7 +2199,7 @@ void main() {
           client.failFileChunkAt = 2;
         }
 
-        await openAttachmentSelection(tester, '上传本地文件（含 ZIP）');
+        await openAttachmentSelection(tester, '上传本地文件');
         final composer = find.byKey(const ValueKey('session-composer'));
         await tester.enterText(composer, '发送前的正文');
         await tester.tap(find.byTooltip('发送'));
@@ -2268,7 +2233,7 @@ void main() {
       ]);
       addTearDown(() => FilePickerPlatform.instance = previousPicker);
       final client = await openChat(tester, [], disableAnimations: true);
-      await openAttachmentSelection(tester, '上传本地文件（含 ZIP）');
+      await openAttachmentSelection(tester, '上传本地文件');
 
       final composer = find.byKey(const ValueKey('session-composer'));
       await tester.enterText(composer, '正在发送');
