@@ -308,23 +308,17 @@ export function aggregateCost<TRecord extends AgentRecordLike>(args: {
 			if (cached?.cost !== undefined) args.sessionCosts.set(ref, cached);
 		}
 		const observedTokens = observed?.progress?.totalTokens;
-		if (
-			cached?.directTokens === undefined &&
-			typeof observedTokens === "number" &&
-			Number.isFinite(observedTokens) &&
-			observedTokens >= 0
-		) {
-			cached = {
-				cost: cached?.cost,
-				aiu: cached?.aiu,
-				directTokens: observedTokens,
-			};
-			if (session) args.sessionCosts.set(session, cached);
-		}
 		const live = cached?.cost !== undefined ? cached : undefined;
 		const retained = args.sessionCosts.get(ref);
 		const cost = projectRowMetrics(ref, observed, live, retained, session !== undefined)?.cost;
-		const directTokens = cached?.directTokens ?? ref.history?.directTokens ?? retained?.directTokens;
+		// Lifetime totals win over a progress snapshot, which may cover only the latest wake's run.
+		const directTokens =
+			cached?.directTokens ??
+			ref.history?.directTokens ??
+			retained?.directTokens ??
+			(typeof observedTokens === "number" && Number.isFinite(observedTokens) && observedTokens >= 0
+				? observedTokens
+				: undefined);
 		// Same precedence as cost: the live session, then the park-time snapshot, then the retained read.
 		const aiu = live?.aiu ?? ref.history?.directAiu ?? retained?.aiu;
 		if (

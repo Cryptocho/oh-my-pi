@@ -3,9 +3,16 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AgentSession } from "../src/session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
+import type { SessionEntry } from "../src/session/session-entries";
 import { createRemoteDesktopHost, type RemoteSessionUi } from "../src/remote/session-host";
-import type { RemoteActionAuthorization, RemoteActor, RemoteBtwTopic, RemoteFile } from "../src/remote/protocol";
+import type {
+	RemoteActionAuthorization,
+	RemoteActor,
+	RemoteBtwTopic,
+	RemoteFile,
+	RemoteSessionProjection,
+} from "../src/remote/protocol";
 
 const actor: RemoteActor = {
 	connectionId: "phone-connection",
@@ -83,6 +90,125 @@ function fileMentionInput(prompt: CapturedPrompt): string {
 }
 
 describe("remote session host", () => {
+	test("does not append out-of-window live tool results after the current turn and keeps them in history", async () => {
+		const readCall = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "old-read", name: "read", arguments: { path: "review.png" } }],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const readResult = {
+			role: "toolResult",
+			toolCallId: "old-read",
+			toolName: "read",
+			content: [{ type: "text", text: "Earlier image review result" }],
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const entries: SessionEntry[] = [];
+		let parentId: string | null = null;
+		const append = (id: string, message: AgentMessage) => {
+			entries.push({
+				type: "message",
+				id,
+				parentId,
+				timestamp: new Date(entries.length + 1).toISOString(),
+				message,
+			});
+			parentId = id;
+		};
+		append("old-read-call", readCall);
+		append("old-read-result", readResult);
+		for (let index = 0; index < 100; index++) {
+			append(`recent-${index}`, {
+				role: "user",
+				content: `Recent transcript row ${index}`,
+				timestamp: index + 3,
+			} as unknown as AgentMessage);
+		}
+
+		const liveAssistant = {
+			role: "assistant",
+			content: [
+				{ type: "text", text: "Current assistant update" },
+				{ type: "toolCall", id: "live-wait", name: "wait", arguments: {} },
+				{ type: "toolCall", id: "live-read", name: "read", arguments: { path: "current.png" } },
+			],
+			timestamp: 200,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const liveReadResult = {
+			role: "toolResult",
+			toolCallId: "live-read",
+			toolName: "read",
+			content: [{ type: "text", text: "Current unpersisted read result" }],
+			isError: false,
+			timestamp: 201,
+		} as unknown as AgentMessage;
+		let emit: ((event: AgentSessionEvent) => void) | undefined;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/project",
+				getArtifactsDir: () => "/project/.omp/artifacts",
+				getBranchView: () => entries,
+				getResetStartIndex: () => 0,
+				getLatestCompactionIndex: () => -1,
+				getEntry: (id: string) => entries.find(entry => entry.id === id),
+				branchNavigationRevision: 0,
+			},
+			messages: [],
+			isStreaming: true,
+			getGoalModeState: () => undefined,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				emit = listener;
+				return () => {
+					emit = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, baseUi());
+		const unsubscribe = host.subscribe(() => undefined);
+		try {
+			emit?.({ type: "message_end", message: readResult } as AgentSessionEvent);
+			emit?.({ type: "message_update", message: liveAssistant } as AgentSessionEvent);
+			emit?.({
+				type: "tool_execution_start",
+				toolCallId: "live-wait",
+				toolName: "wait",
+			} as unknown as AgentSessionEvent);
+			emit?.({ type: "message_end", message: liveReadResult } as AgentSessionEvent);
+
+			const snapshot = host.getSnapshot();
+			expect(snapshot.blocks.find(block => block.title === "wait")?.state).toBe("running");
+			expect(snapshot.blocks.find(block => block.title === "read")?.text).toContain(
+				"Current unpersisted read result",
+			);
+			expect(snapshot.blocks.map(block => JSON.stringify(block)).join("\n")).not.toContain(
+				"Earlier image review result",
+			);
+
+			const historicalBlocks: RemoteSessionProjection["blocks"] = [];
+			let cursor = snapshot.before;
+			for (let pageNumber = 0; cursor && pageNumber < 5; pageNumber++) {
+				const page = await host.getHistory!(cursor, 50);
+				historicalBlocks.push(...page.blocks);
+				cursor = page.before;
+			}
+			expect(historicalBlocks.map(block => block.text).join("\n")).toContain("Earlier image review result");
+		} finally {
+			unsubscribe();
+		}
+	});
+
 	test("reports send acceptance only after the prompt is admitted", async () => {
 		let admitted = false;
 		const session = fakeSession(async (_kind, _content, options) => {

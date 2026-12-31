@@ -5872,13 +5872,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				getAsk: () => this.#extensionUiController.getRemoteAsk(),
 				answerAsk: (askId, answers) => this.#extensionUiController.answerRemoteAsk(askId, answers),
 				getAgents: () => (this.#remoteAgentSnapshot ??= this.#remoteAgentSummaries()),
-				getSubagentCount: () =>
-					getSubagentTreeRefs({
-						refs: AgentRegistry.global().list(),
-						observers: this.#observerRegistry,
-						rootSessionFile: this.sessionManager.getSessionFile() ?? undefined,
-						rootSessionId: this.sessionManager.getSessionId(),
-					}).filter(ref => ref.status === "running" || ref.status === "idle").length,
+				getSubagentCount: () => this.statusLine.subagentCount,
 				getBtwTopics: topicIds => this.#remoteMainBtwController.remoteTopics(topicIds),
 				startBtw: (question, topicId, signal, images) =>
 					this.#remoteMainBtwController.startRemote(question, topicId, signal, images),

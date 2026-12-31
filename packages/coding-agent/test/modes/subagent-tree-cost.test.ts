@@ -116,7 +116,10 @@ function rooted(id: string, rootSessionId: string, overrides: Partial<AgentRef> 
 }
 
 /** Observers that saw one progress frame of each `[id, cost]` run, as this session's TUI observer does. */
-function observing(runs: readonly (readonly [string, number, number?])[]): SessionObserverRegistry {
+function observing(
+	runs: readonly (readonly [string, number, number?])[],
+	status: "running" | "completed" = "running",
+): SessionObserverRegistry {
 	const observers = new SessionObserverRegistry();
 	const listeners: ((data: unknown) => void)[] = [];
 	observers.subscribeToEventBus(
@@ -136,6 +139,7 @@ function observing(runs: readonly (readonly [string, number, number?])[]): Sessi
 			task: "t",
 			progress: {
 				id,
+				status,
 				tokens: 1,
 				...(totalTokens === undefined ? {} : { totalTokens }),
 				requests: 1,
@@ -202,6 +206,65 @@ describe("sumSubagentTreeCost", () => {
 		);
 		const cost = costFor([ref("A", { status: "running", cost: 0.1 })], observers);
 		expect(cost().cost).toBeCloseTo(0.25);
+	});
+
+	it("uses lifetime token history instead of the latest completed wake's per-run progress", () => {
+		const ref = rooted("Resumed", ROOT_SESSION_ID, {
+			status: "parked",
+			history: { rootSessionId: ROOT_SESSION_ID, directCost: 0.5, directTokens: 1_000_000 },
+		});
+		const spend = sumSubagentTreeCost({
+			refs: [ref],
+			observers: observing([["Resumed", 0.1, 100_000]], "completed"),
+			rootSessionFile: root,
+			rootSessionId: ROOT_SESSION_ID,
+			sessionCosts: new WeakMap<object, AgentCostSnapshot>(),
+		});
+
+		expect(spend).toMatchObject({ tokens: 1_000_000, cost: 0.5 });
+	});
+
+	it("uses a re-woken live session's cumulative direct usage once and leaves nested usage to its child row", () => {
+		const session = {
+			sessionManager: {
+				getUsageStatistics: () => ({
+					input: 1_000,
+					output: 200,
+					cacheRead: 400,
+					cacheWrite: 0,
+					cost: 2,
+					subagentCost: 0.5,
+					subagentTokens: 200,
+					aiuNano: 0,
+					aiuUnknownCalls: 0,
+				}),
+			},
+			getSessionStats: () => ({}),
+		} as unknown as AgentSession;
+		const parent = rooted("Parent", ROOT_SESSION_ID, {
+			status: "running",
+			session,
+			history: { rootSessionId: ROOT_SESSION_ID, directCost: 1, directTokens: 900 },
+		});
+		const child = rooted("Parent.Child", ROOT_SESSION_ID, {
+			parentId: "Parent",
+			status: "parked",
+			history: {
+				rootSessionId: ROOT_SESSION_ID,
+				directCost: 0.5,
+				directTokens: 200,
+				metrics: { tokens: 200, requests: 1, tools: 0, cost: 0.5, durationMs: 0 },
+			},
+		});
+		const spend = sumSubagentTreeCost({
+			refs: [parent, child],
+			observers: observing([["Parent", 1.5, 500]]),
+			rootSessionFile: root,
+			rootSessionId: ROOT_SESSION_ID,
+			sessionCosts: new WeakMap<object, AgentCostSnapshot>(),
+		});
+
+		expect(spend).toMatchObject({ tokens: 1_600, cost: 2 });
 	});
 
 	it("counts a parked subagent by the main session its record names, with no observer row and no transcript", () => {

@@ -159,9 +159,10 @@ describe("InteractiveMode HUD pills", () => {
 		expect(jobsSegment()).toBeUndefined();
 	});
 
-	it("keeps a clickable idle agents segment after the last subagent finishes, and drops it once none remain", () => {
+	it("counts only running agents while keeping idle agents inspectable", () => {
 		const registry = AgentRegistry.global();
 		const id = "hud-finished-sub";
+		const idleId = "hud-already-idle-sub";
 		const agentsSegment = (): Described | undefined => {
 			h.mode.syncRunningSubagentBadge();
 			return nodes(describePills(h.mode.hud.pills)).find(
@@ -177,17 +178,36 @@ describe("InteractiveMode HUD pills", () => {
 				status: "running",
 				history: { rootSessionId: h.session.sessionManager.getSessionId() },
 			});
+			registry.register({
+				id: idleId,
+				displayName: idleId,
+				kind: "sub",
+				session: null,
+				status: "idle",
+				history: { rootSessionId: h.session.sessionManager.getSessionId() },
+			});
 			expect(prop(agentsSegment(), "title")).toStartWith("1 agent running");
+			expect(h.mode.statusLine.subagentCount).toBe(1);
+			const tree = getSubagentTreeRefs({
+				refs: registry.list(),
+				rootSessionFile: h.session.sessionManager.getSessionFile() ?? undefined,
+				rootSessionId: h.session.sessionManager.getSessionId(),
+			});
+			expect(tree.filter(ref => ref.status === "running" || ref.status === "idle")).toHaveLength(2);
 
 			registry.setStatus(id, "idle");
 			const idle = agentsSegment();
+			expect(h.mode.statusLine.subagentCount).toBe(0);
 			expect(prop(idle, "actions")).toEqual({ click: "agents.open" });
-			expect(prop(idle, "title")).toStartWith("No agents running · 1 in this session");
+			expect(prop(idle, "title")).toStartWith("No agents running · 2 in this session");
 
 			registry.unregister(id);
+			expect(prop(agentsSegment(), "title")).toStartWith("No agents running · 1 in this session");
+			registry.unregister(idleId);
 			expect(agentsSegment()).toBeUndefined();
 		} finally {
 			registry.unregister(id);
+			registry.unregister(idleId);
 		}
 	});
 

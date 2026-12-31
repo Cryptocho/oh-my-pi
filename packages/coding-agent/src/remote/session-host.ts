@@ -1141,6 +1141,19 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			];
 			const liveMessages: AgentMessage[] = [];
 			const projectedPartialToolCallIds = new Set<string>();
+			let projectedToolCallIds: Set<string> | undefined;
+			if (includeLive && liveToolResults.size > 0) {
+				const toolCallIds = new Set<string>();
+				projectedToolCallIds = toolCallIds;
+				const collectToolCallIds = (message: AgentMessage): void => {
+					if (message.role !== "assistant") return;
+					for (const part of message.content) {
+						if (part.type === "toolCall") toolCallIds.add(part.id);
+					}
+				};
+				for (const message of messages) collectToolCallIds(message);
+				if (liveAssistantMessage) collectToolCallIds(liveAssistantMessage);
+			}
 			if (liveAssistantMessage && messages.includes(liveAssistantMessage)) {
 				liveAssistantMessage = undefined;
 				liveAssistantPendingPersistence = false;
@@ -1155,7 +1168,9 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 					if (liveResult.message !== terminalMessage || liveResult.partial) {
 						liveToolResults.set(toolCallId, { message: terminalMessage, partial: false });
 					}
-				} else if (includeLive) {
+				} else if (projectedToolCallIds?.has(toolCallId)) {
+					// Keep the bounded live projection in transcript order. Older
+					// results remain in history instead of trailing the current reply.
 					liveMessages.push(liveResult.message);
 					if (liveResult.partial) projectedPartialToolCallIds.add(toolCallId);
 				}
