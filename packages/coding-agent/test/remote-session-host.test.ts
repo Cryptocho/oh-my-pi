@@ -6,6 +6,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSession } from "../src/session/agent-session";
 import { createRemoteDesktopHost, type RemoteSessionUi } from "../src/remote/session-host";
 import type { RemoteActionAuthorization, RemoteActor, RemoteBtwTopic, RemoteFile } from "../src/remote/protocol";
+import type { UsageStatistics } from "../src/session/session-entries";
 
 const actor: RemoteActor = {
 	connectionId: "phone-connection",
@@ -83,6 +84,79 @@ function fileMentionInput(prompt: CapturedPrompt): string {
 }
 
 describe("remote session host", () => {
+	test("reports refreshed session-only usage after a new session replaces a spent subagent tree", () => {
+		let sessionId = "previous-session";
+		const emptyUsage = (): UsageStatistics => ({
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			subagentTokens: 0,
+			orchestrationInput: 0,
+			orchestrationOutput: 0,
+			orchestrationCacheRead: 0,
+			premiumRequests: 0,
+			cost: 0,
+			subagentCost: 0,
+			aiuNano: 0,
+			aiuUnknownCalls: 0,
+		});
+		let usage: UsageStatistics = {
+			...emptyUsage(),
+			totalTokens: 279_810,
+			subagentTokens: 279_810,
+			subagentCost: 0.02,
+		};
+		let subagentCount = 1;
+		let subagentCost = 0.02;
+		let subagentTokens = 279_810;
+		const session = {
+			sessionManager: {
+				getSessionId: () => sessionId,
+				getCwd: () => process.cwd(),
+				getHeader: () => undefined,
+				getUsageStatistics: () => usage,
+				branchNavigationRevision: 0,
+			},
+			messages: [],
+			tokenRate: { rate: () => null },
+			configuredThinkingLevel: () => undefined,
+			getContextUsage: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(
+			session,
+			baseUi({
+				getSubagentCount: () => subagentCount,
+				getSubagentTreeCost: () => subagentCost,
+				getSubagentTreeTokens: () => subagentTokens,
+			}),
+		);
+
+		expect(host.getStatus()).toMatchObject({
+			sessionId: "previous-session",
+			subagentCount: 1,
+			sessionTokens: 279_810,
+			subagentTokens: 279_810,
+			sessionCost: 0.02,
+		});
+
+		sessionId = "new-session";
+		usage = emptyUsage();
+		subagentCount = 0;
+		subagentCost = 0;
+		subagentTokens = 0;
+
+		expect(host.getStatus()).toMatchObject({
+			sessionId: "new-session",
+			sessionTokens: 0,
+			subagentTokens: 0,
+			sessionCost: 0,
+			cost: 0,
+		});
+		expect(host.getStatus()).not.toHaveProperty("subagentCount");
+	});
+
 	test("reports send acceptance only after the prompt is admitted", async () => {
 		let admitted = false;
 		const session = fakeSession(async (_kind, _content, options) => {

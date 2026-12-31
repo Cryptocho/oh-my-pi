@@ -1,10 +1,8 @@
+import { type AgentRef } from "../../../registry/agent-registry";
 import { type AgentHubRegistry, MAIN_AGENT_ID } from "../../../registry/agent-hub-types";
 
-export function getRunningSubagentBadgeAgentIds(registry: AgentHubRegistry): string[] {
-	return registry
-		.list()
-		.filter(ref => ref.kind === "sub" && ref.status === "running")
-		.map(ref => ref.id);
+export function getRunningSubagentBadgeAgentIds(refs: readonly AgentRef[]): string[] {
+	return refs.filter(ref => ref.status === "running").map(ref => ref.id);
 }
 
 /**

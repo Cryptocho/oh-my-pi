@@ -512,6 +512,11 @@ export class SessionStatusLine implements StatusLineModel {
 		return () => this.#remoteStatusListeners.delete(listener);
 	}
 
+	/** Notify Remote after session identity changes, even when no status-line cache changed. */
+	notifyRemoteStatusChanged(): void {
+		this.#notifyRemoteStatus();
+	}
+
 	#notifyRemoteStatus(): void {
 		for (const listener of this.#remoteStatusListeners) listener();
 	}

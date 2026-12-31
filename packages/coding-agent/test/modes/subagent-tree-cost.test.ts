@@ -4,7 +4,8 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import { getSubagentTreeRefs, sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import { getRunningSubagentBadgeAgentIds } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/running-subagent-badge";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentMetricsSummary, AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -228,6 +229,45 @@ describe("sumSubagentTreeCost", () => {
 			ROOT_SESSION_ID,
 		);
 		expect(cost().cost).toBeCloseTo(0.625, 10);
+	});
+
+	it("keeps visible subagents scoped to the current session after an older run reports late", () => {
+		const current = rooted("Current", ROOT_SESSION_ID, { status: "running" });
+		const previous = rooted("Previous", "previous-session", { status: "running" });
+		const restoredCurrent = ref("RestoredCurrent", {
+			status: "idle",
+			sessionFile: path.join(artifacts, "RestoredCurrent.jsonl"),
+		});
+		const restoredPrevious = ref("RestoredPrevious", {
+			status: "idle",
+			sessionFile: path.resolve("sessions", "previous", "RestoredPrevious.jsonl"),
+		});
+		const refs = [current, previous, restoredCurrent, restoredPrevious];
+		const tree = getSubagentTreeRefs({
+			refs,
+			rootSessionFile: root,
+			rootSessionId: ROOT_SESSION_ID,
+		});
+
+		expect(tree.map(agent => agent.id)).toEqual(["Current", "RestoredCurrent"]);
+		expect(getRunningSubagentBadgeAgentIds(tree)).toEqual(["Current"]);
+
+		// A previous session's delayed lifecycle/progress update can change its state, but not its ownership.
+		previous.status = "idle";
+		expect(
+			getSubagentTreeRefs({
+				refs,
+				rootSessionFile: root,
+				rootSessionId: ROOT_SESSION_ID,
+			}).map(agent => agent.id),
+		).toEqual(["Current", "RestoredCurrent"]);
+		expect(
+			getSubagentTreeRefs({
+				refs,
+				rootSessionFile: path.resolve("sessions", "new", "root.jsonl"),
+				rootSessionId: "new-session",
+			}),
+		).toEqual([]);
 	});
 
 	it("counts cache-inclusive live, nested, and aliased sessions once", () => {

@@ -258,6 +258,7 @@ import {
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
 } from "./view-model/overlays/running-subagent-badge";
+import { getSubagentTreeRefs } from "./agent-hub-runtime";
 import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "./view-model/chrome/shared";
@@ -2458,6 +2459,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.registerSessionChangeCallback(() => {
 				reportTernSession();
 				void this.#syncSessionPinned();
+				this.syncRunningSubagentBadge();
+				this.statusLine.notifyRemoteStatusChanged();
 			}),
 		);
 		this.#syncEditorMaxHeight();
@@ -3643,7 +3646,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			// A roster restore emits one event per agent: coalesce through the observer scheduler.
 			this.#agentRegistryUnsubscribe = registry.onChange(() => this.#scheduleObserverUiSync());
 		}
-		const agentIds = getRunningSubagentBadgeAgentIds(registry);
+		const treeRefs = getSubagentTreeRefs({
+			refs: registry.list(),
+			observers: this.#observerRegistry,
+			rootSessionFile: this.sessionManager.getSessionFile() ?? undefined,
+			rootSessionId: this.sessionManager.getSessionId(),
+		});
+		const agentIds = getRunningSubagentBadgeAgentIds(treeRefs);
 		if (this.#runningSubagentCount !== agentIds.length) {
 			this.#runningSubagentCount = agentIds.length;
 			this.#composerHintRevision.set(this.#composerHintRevision.peek() + 1);
@@ -5866,7 +5875,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				getAsk: () => this.#extensionUiController.getRemoteAsk(),
 				answerAsk: (askId, answers) => this.#extensionUiController.answerRemoteAsk(askId, answers),
 				getAgents: () => (this.#remoteAgentSnapshot ??= this.#remoteAgentSummaries()),
-				getSubagentCount: () => AgentRegistry.global().listVisibleTo(MAIN_AGENT_ID).length,
+				getSubagentCount: () =>
+					getSubagentTreeRefs({
+						refs: AgentRegistry.global().list(),
+						observers: this.#observerRegistry,
+						rootSessionFile: this.sessionManager.getSessionFile() ?? undefined,
+						rootSessionId: this.sessionManager.getSessionId(),
+					}).filter(ref => ref.status === "running" || ref.status === "idle").length,
 				getBtwTopics: topicIds => this.#remoteMainBtwController.remoteTopics(topicIds),
 				startBtw: (question, topicId, signal, images) =>
 					this.#remoteMainBtwController.startRemote(question, topicId, signal, images),

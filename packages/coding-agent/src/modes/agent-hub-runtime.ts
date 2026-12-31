@@ -145,19 +145,36 @@ export function sumSubagentTreeCost(args: {
 	for (const ref of args.refs) {
 		if (mainIds.has(ref.id)) continue;
 		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;
+		if (!isInSessionTree(ref, observers, rootSessionFile, rootSessionId)) continue;
 		const observed = observers?.getSession(ref.id);
-		const refRootSessionId = ref.history?.rootSessionId;
-		const inTree =
-			rootSessionId !== undefined && refRootSessionId !== undefined
-				? refRootSessionId === rootSessionId
-				: ref.sessionFile
-					? Boolean(rootSessionFile) && isSessionTreeRef(ref, rootSessionFile)
-					: observed !== undefined;
-		if (!inTree) continue;
 		rows.push(ref);
 		if (observed) observedById.set(ref.id, observed);
 	}
 	return aggregateCost({ rows, observedById, sessionCosts });
+}
+
+function isInSessionTree(
+	ref: AgentRef,
+	observers: SessionObserverRegistry | undefined,
+	rootSessionFile: string | undefined,
+	rootSessionId: string | undefined,
+): boolean {
+	const refRootSessionId = ref.history?.rootSessionId;
+	if (rootSessionId !== undefined && refRootSessionId !== undefined) return refRootSessionId === rootSessionId;
+	if (ref.sessionFile) return Boolean(rootSessionFile) && isSessionTreeRef(ref, rootSessionFile);
+	return observers?.getSession(ref.id) !== undefined;
+}
+
+/** Current session's subagent refs, including restored and currently observed legacy refs. */
+export function getSubagentTreeRefs(args: {
+	refs: readonly AgentRef[];
+	observers?: SessionObserverRegistry;
+	rootSessionFile: string | undefined;
+	rootSessionId: string | undefined;
+}): AgentRef[] {
+	return args.refs.filter(
+		ref => ref.kind === "sub" && isInSessionTree(ref, args.observers, args.rootSessionFile, args.rootSessionId),
+	);
 }
 
 /**
