@@ -554,7 +554,9 @@ export class SessionStatusLine implements StatusLineModel {
 	setRunningSubagents(agentIds: readonly string[]): boolean {
 		const current = this.#subagents.peek();
 		if (current.size === agentIds.length && agentIds.every(id => current.has(id))) return false;
+		const countChanged = current.size !== agentIds.length;
 		this.#subagents.set(new Set(agentIds));
+		if (countChanged) this.#notifyRemoteStatus();
 		return true;
 	}
 

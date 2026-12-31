@@ -290,3 +290,49 @@ describe("InteractiveMode HUD pills", () => {
 		}
 	});
 });
+
+describe("InteractiveMode Remote subagent status", () => {
+	const h = useModeHarness({}, "each");
+
+	it("notifies the idle main status on background start and end without a manual badge sync", async () => {
+		h.mode.statusLine.previewSettings({ preset: "custom", leftSegments: [], rightSegments: [] });
+		await h.mode.init();
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.isRunActive).toBe(false);
+
+		const registry = AgentRegistry.global();
+		const id = "remote-idle-main-background-agent";
+		const notifiedCounts: number[] = [];
+		let lastCount = h.mode.statusLine.subagentCount;
+		const started = Promise.withResolvers<void>();
+		const ended = Promise.withResolvers<void>();
+		const unsubscribe = h.mode.statusLine.subscribeRemoteStatus(() => {
+			const count = h.mode.statusLine.subagentCount;
+			if (count === lastCount) return;
+			lastCount = count;
+			notifiedCounts.push(count);
+			if (count === 1) started.resolve();
+			if (count === 0) ended.resolve();
+		});
+
+		try {
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session: null,
+				status: "running",
+				history: { rootSessionId: h.session.sessionManager.getSessionId() },
+			});
+			await started.promise;
+
+			registry.setStatus(id, "idle");
+			await ended.promise;
+
+			expect(notifiedCounts).toEqual([1, 0]);
+		} finally {
+			unsubscribe();
+			registry.unregister(id);
+		}
+	});
+});
