@@ -2024,7 +2024,7 @@ function parseRemoteAction(value: unknown): RemoteAction {
 			throw new DesktopRemoteError("Imagine mode needs an on/off value.", "invalid_action");
 		return { kind: "set_imagine", enabled: value.enabled };
 	}
-	if (["interrupt", "new_session", "ask", "model", "effort", "compact", "rewind"].includes(value.kind)) {
+	if (["interrupt", "new_session", "ask", "model", "effort", "btw", "compact", "rewind"].includes(value.kind)) {
 		return value as unknown as RemoteAction;
 	}
 	throw new DesktopRemoteError("Unsupported remote action.", "invalid_action");
@@ -2043,6 +2043,7 @@ function parseControlRequestAction(value: unknown): string {
 		"effort",
 		"set_imagine",
 		"prompt_preset",
+		"btw",
 		"project_files",
 		"compact",
 		"rewind",

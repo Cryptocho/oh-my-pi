@@ -55,6 +55,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 			return true;
 		}),
 		prepareSessionSwitch: vi.fn(async () => {}),
+		withBtwSessionMove: vi.fn(async (operation: () => Promise<boolean>) => operation()),
 		updateEditorBorderColor: vi.fn(),
 		reloadTodos: vi.fn(async () => {}),
 		/** The working row's holder (`/wt` shows one while it creates the worktree). */
@@ -315,6 +316,33 @@ describe("CommandController /move", () => {
 			expectUnmoved();
 			expect(ctx.prepareSessionSwitch).not.toHaveBeenCalled();
 			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+		});
+	});
+
+	it("keeps local BTW available after a failed move while preparing other session requests", async () => {
+		await withDirs(async (sourceDir, targetDir) => {
+			const { ctx } = createMoveContext(sourceDir);
+			let localBtwDisposed = false;
+			const otherRequestsDisposed = vi.fn();
+			ctx.prepareSessionSwitch = vi.fn(async options => {
+				otherRequestsDisposed();
+				if (!options?.preserveLocalBtw) localBtwDisposed = true;
+			});
+			ctx.withBtwSessionMove = vi.fn(async operation => {
+				const moved = await operation();
+				if (moved) localBtwDisposed = true;
+				return moved;
+			});
+			ctx.session.moveSession = vi.fn(async () => {
+				throw new Error("move rejected");
+			});
+
+			await new CommandController(ctx).handleMoveCommand(targetDir);
+
+			expect(ctx.prepareSessionSwitch).toHaveBeenCalledWith({ preserveLocalBtw: true });
+			expect(otherRequestsDisposed).toHaveBeenCalledTimes(1);
+			expect(localBtwDisposed).toBe(false);
+			expect(ctx.applyCwdChange).not.toHaveBeenCalled();
 		});
 	});
 

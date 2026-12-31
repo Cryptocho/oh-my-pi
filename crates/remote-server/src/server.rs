@@ -40,6 +40,8 @@ const MAX_IMAGE_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_IMAGE_CHUNK_BASE64_BYTES: usize = MAX_IMAGE_CHUNK_BYTES.div_ceil(3) * 4;
 const MAX_BLOCK_TEXT_CHUNK_BYTES: u64 = 64 * 1024;
 const MAX_REPORT_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_BTW_QUESTION_BYTES: usize = 64 * 1024;
+const MAX_BTW_IMAGE_REFERENCES: usize = 32;
 const MAX_PROJECT_FILES_PAGE: usize = 100;
 const MAX_PROJECT_FILE_PATH_BYTES: usize = 4096;
 const MAX_PROJECT_FILE_CURSOR_CHARS: usize = 256;
@@ -4159,6 +4161,55 @@ fn validate_action_payload(payload: &Value) -> bool {
 			action.get("askId").and_then(Value::as_str).is_some()
 				&& action.get("answers").is_some_and(Value::is_object)
 		},
+		Some("btw") => match action.get("operation").and_then(Value::as_str) {
+			Some("history") => has_only_fields(action, &["kind", "operation"]),
+			Some("ask") => {
+				has_only_fields(action, &["kind", "operation", "operationId", "question", "images"])
+					&& action
+						.get("operationId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+					&& action
+						.get("question")
+						.and_then(Value::as_str)
+						.is_some_and(|question| question.len() <= MAX_BTW_QUESTION_BYTES)
+					&& validate_btw_image_refs(action)
+			},
+			Some("follow_up") => {
+				has_only_fields(action, &[
+					"kind",
+					"operation",
+					"operationId",
+					"topicId",
+					"question",
+					"images",
+				]) && action
+					.get("operationId")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+					&& action
+						.get("topicId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+					&& action
+						.get("question")
+						.and_then(Value::as_str)
+						.is_some_and(|question| question.len() <= MAX_BTW_QUESTION_BYTES)
+					&& validate_btw_image_refs(action)
+			},
+			Some("cancel") => {
+				has_only_fields(action, &["kind", "operation", "operationId", "topicId"])
+					&& action
+						.get("operationId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+					&& action
+						.get("topicId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+			},
+			_ => false,
+		},
 		Some("compact") => {
 			action
 				.get("operationId")
@@ -4258,6 +4309,26 @@ fn validate_transfer_references(
 
 fn has_only_fields(object: &serde_json::Map<String, Value>, fields: &[&str]) -> bool {
 	object.keys().all(|field| fields.contains(&field.as_str()))
+}
+
+fn validate_btw_image_refs(action: &serde_json::Map<String, Value>) -> bool {
+	let Some(images) = action.get("images") else {
+		return true;
+	};
+	let Some(images) = images.as_array() else {
+		return false;
+	};
+	images.len() <= MAX_BTW_IMAGE_REFERENCES
+		&& images.iter().all(|image| {
+			let Some(image) = image.as_object() else {
+				return false;
+			};
+			image.len() == 1
+				&& image
+					.get("transferId")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+		})
 }
 
 fn quota_reset_reply_matches(payload: &Value, operation: Option<&str>) -> bool {
@@ -7724,7 +7795,7 @@ setTimeout(() => fail(6), 5000);
 	}
 
 	#[tokio::test]
-	async fn generic_file_upload_frames_route_over_an_isolated_local_websocket() {
+	async fn file_upload_and_btw_action_frames_route_over_an_isolated_local_websocket() {
 		let root = tempfile::tempdir().expect("temporary store");
 		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
 		let (activation_code, _) = store
@@ -7893,6 +7964,91 @@ setTimeout(() => fail(6), 5000);
 			.expect("send action with file reference");
 		let forwarded = test_receive_json(&mut host_socket).await;
 		assert_eq!(forwarded["payload"], action);
+
+		for (id, btw_action) in [
+			("btw-history", json!({"kind":"btw","operation":"history"})),
+			(
+				"btw-ask",
+				json!({
+					"kind":"btw",
+					"operation":"ask",
+					"operationId":"btw-op-1",
+					"question":"What does this file contain?",
+					"images":[{"transferId":"transfer-1"}]
+				}),
+			),
+			(
+				"btw-follow-up",
+				json!({
+					"kind":"btw",
+					"operation":"follow_up",
+					"operationId":"btw-op-2",
+					"topicId":"topic-1",
+					"question":"Could you clarify the second section?",
+					"images":[{"transferId":"transfer-1"}]
+				}),
+			),
+			(
+				"btw-cancel",
+				json!({
+					"kind":"btw",
+					"operation":"cancel",
+					"operationId":"btw-op-3",
+					"topicId":"topic-1"
+				}),
+			),
+		] {
+			let payload = json!({
+				"type":"action",
+				"id":id,
+				"sessionId":"file-session",
+				"action":btw_action
+			});
+			phone_socket
+				.send(ClientMessage::Text(
+					json!({
+						"v":1,
+						"type":"send",
+						"instanceId":"file-instance",
+						"payload":payload
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.expect("send BTW action");
+			let forwarded = test_receive_json(&mut host_socket).await;
+			assert_eq!(forwarded["payload"], payload);
+		}
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"file-instance",
+					"payload":{
+						"type":"action",
+						"id":"btw-invalid",
+						"sessionId":"file-session",
+						"action":{
+							"kind":"btw",
+							"operation":"ask",
+							"operationId":"btw-op-invalid",
+							"question":"question",
+							"images":[{"transferId":"transfer-1","data":"inline"}]
+						}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send invalid BTW action");
+		let error = test_receive_json(&mut phone_socket).await;
+		assert_eq!(error["type"], "error");
+		assert_eq!(error["id"], "btw-invalid");
+		assert_eq!(error["code"], "invalid_payload");
 
 		server.abort();
 	}
@@ -8900,7 +9056,17 @@ setTimeout(() => fail(6), 5000);
 
 	#[test]
 	fn remote_session_actions_validate_the_v1_wire_fields() {
+		let too_many_btw_images = Value::Array(
+			(0..=MAX_BTW_IMAGE_REFERENCES)
+				.map(|_| json!({"transferId":"upload-1"}))
+				.collect(),
+		);
+		let too_long_btw_question = "x".repeat(MAX_BTW_QUESTION_BYTES + 1);
 		for action in [
+			json!({"kind":"btw","operation":"history"}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-1","question":"?question","images":[{"transferId":"upload-1"}]}),
+			json!({"kind":"btw","operation":"follow_up","operationId":"op-2","question":"follow-up","topicId":"topic-1","images":[{"transferId":"upload-2"}]}),
+			json!({"kind":"btw","operation":"cancel","operationId":"op-3","topicId":"topic-1"}),
 			json!({"kind":"compact","operationId":"op-4"}),
 			json!({"kind":"compact","operationId":"op-5","mode":"default","focus":"focus"}),
 			json!({"kind":"rewind","operation":"tree","operationId":"op-6"}),
@@ -8928,6 +9094,15 @@ setTimeout(() => fail(6), 5000);
 		}
 
 		for action in [
+			json!({"kind":"btw","operation":"unknown","operationId":"op-1"}),
+			json!({"kind":"btw","operation":"ask","question":"question"}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-2","question":"question","topicId":"topic-1"}),
+			json!({"kind":"btw","operation":"follow_up","operationId":"op-3","question":"question"}),
+			json!({"kind":"btw","operation":"cancel","operationId":"op-2"}),
+			json!({"kind":"btw","operation":"cancel","operationId":"op-2","topicId":"topic-1","images":[{"transferId":"upload-1"}]}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-4","question":"question","images":[{"transferId":"upload-1","data":"inline"}]}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-5","question":too_long_btw_question}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-6","question":"question","images":too_many_btw_images}),
 			json!({"kind":"compact"}),
 			json!({"kind":"compact","operationId":"op-3","mode":false}),
 			json!({"kind":"compact","operationId":"op-3","focus":false}),

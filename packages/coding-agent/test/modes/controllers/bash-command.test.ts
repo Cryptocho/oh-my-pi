@@ -87,6 +87,7 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 			return true;
 		}),
 		prepareSessionSwitch: vi.fn(async () => {}),
+		withBtwSessionMove: vi.fn(async (operation: () => Promise<boolean>) => operation()),
 		shutdown: vi.fn(async () => {}),
 		updateEditorBorderColor: vi.fn(),
 		reloadTodos: vi.fn(async () => {}),
@@ -328,7 +329,7 @@ describe("bash shortcut command", () => {
 		expect(ctx.session.moveSession).not.toHaveBeenCalled();
 		expect(ctx.applyCwdChange).not.toHaveBeenCalled();
 		expectUnmoved();
-		expect(ctx.prepareSessionSwitch).toHaveBeenCalledTimes(1);
+		expect(ctx.prepareSessionSwitch).not.toHaveBeenCalled();
 		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("settings write denied"));
 	});
 

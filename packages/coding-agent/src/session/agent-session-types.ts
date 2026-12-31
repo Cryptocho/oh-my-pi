@@ -416,6 +416,13 @@ export interface AgentSessionConfig {
 	/** Builds each advisor's own tool slate against a tool session no other advisor shares. */
 	advisorTools?: AdvisorToolFactory;
 	/**
+	 * Builds the restricted tool slate for an ephemeral read turn, on its own tool session so the
+	 * primary session's tool state remains untouched.
+	 */
+	sideTools?: AdvisorToolFactory;
+	/** Execute-time policy context for side-turn tools. */
+	sideGetToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
+	/**
 	 * The execute-time context for the advisor's loop and bridge tools.
 	 *
 	 * `ExtensionToolWrapper` reads `tools.approvalMode`, per-tool
@@ -787,6 +794,11 @@ export interface EphemeralTurnOptions {
 	conversationKey?: string;
 	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). */
 	tools?: false;
+	/**
+	 * Built-in tools the turn may execute from a fresh slate, for up to `maxRounds` calls. Calls outside
+	 * the slate are refused; absent or unbuildable names run no tools. Not compatible with `tools: false`.
+	 */
+	readTools?: { names: readonly string[]; maxRounds?: number };
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */
 	maxTokens?: number;
 	/** Run at the model's lowest effort where the provider carries the change as a per-message control that keeps the prompt cache (Anthropic per-message effort, OpenAI `configuration_update`) and the session thinks. Elsewhere the session's reasoning applies, since changing request-level reasoning forfeits the cache. */
@@ -818,8 +830,8 @@ export interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
 	/**
-	 * What the side turn added after its prompt: its final reply without tool calls.
-	 * Replayed as `history` (after the prompt), a later side turn sees the prior answer.
+	 * What the side turn added after its prompt, in order: tool rounds (when `readTools` is enabled) and
+	 * its final reply. Replayed as `history` (after the prompt), a later side turn sees what it looked up.
 	 */
 	messages: Message[];
 }

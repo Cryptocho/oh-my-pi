@@ -8,6 +8,33 @@ const JSON_OBJECT = "Record<string, unknown>";
 const UI = "'extension_ui_request'";
 
 export const frameDefs = {
+	BtwTurn: doc(
+		{
+			question: "string",
+			"images?": "ImageContent[]",
+			answer: "string",
+			status: "'running' | 'complete' | 'cancelled' | 'error' | 'interrupted'",
+			createdAt: "number",
+			updatedAt: "number",
+			"error?": "string",
+		},
+		"One side-question turn.",
+	),
+	BtwHistoryRecord: doc(
+		{
+			id: "string",
+			question: "string",
+			"images?": "ImageContent[]",
+			answer: "string",
+			status: "'running' | 'complete' | 'cancelled' | 'error' | 'interrupted'",
+			createdAt: "number",
+			updatedAt: "number",
+			"error?": "string",
+			leafId: "string | null",
+			"followUps?": "BtwTurn[]",
+		},
+		"Persisted BTW topic without its TUI-only title.",
+	),
 	ReadyEvent: doc(
 		{
 			type: "'ready'",
@@ -133,6 +160,21 @@ export const frameDefs = {
 	DictationEndEvent: doc(
 		{ type: "'dictation_end'", captureId: "string", text: "string", "error?": "string" },
 		"Exactly one terminal frame per capture; text is the accumulated result.",
+	),
+	BtwDeltaEvent: doc(
+		{ type: "'btw_delta'", recordId: "string", delta: "string" },
+		"Text appended to the running side question's latest answer.",
+	),
+	BtwRecordEvent: doc(
+		{
+			type: "'btw_record'",
+			record: "BtwHistoryRecord",
+			"inject?": doc(
+				"string",
+				"Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.",
+			),
+		},
+		"Full BTW topic snapshot on start, settlement and history-changing state transitions.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
 	SessionInfoUpdateEvent: doc(

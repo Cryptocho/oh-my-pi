@@ -94,6 +94,7 @@ class ChatClient extends Fake implements RemoteClient {
   final resumeSessions = <JsonMap>[];
   final resumeSessionPages = <String, JsonMap>{};
   final blockTextRequests = <JsonMap>[];
+  final _btwTopics = <JsonMap>[];
   var _nextTransferId = 0;
   var _sequence = 1;
   bool autoLoadRewindTree = false;
@@ -103,6 +104,8 @@ class ChatClient extends Fake implements RemoteClient {
   bool rejectNextMessage = false;
   bool deferMessageAcknowledgement = false;
   bool failNextHistoryRequest = false;
+  bool autoCreateBtwTopic = false;
+  bool rejectBtwAction = false;
   int? failFileBeginAt;
   int? failFileChunkAt;
   int subscribeCount = 0;
@@ -146,6 +149,58 @@ class ChatClient extends Fake implements RemoteClient {
     actionId = id;
     await sending?.future;
     onAction?.call(action, sessionId);
+    if (action['kind'] == 'btw' &&
+        (action['operation'] == 'ask' || action['operation'] == 'follow_up') &&
+        (autoCreateBtwTopic || rejectBtwAction)) {
+      final accepted = !rejectBtwAction;
+      deliver({
+        'type': 'ack',
+        'id': id,
+        'accepted': accepted,
+        if (!accepted) 'message': '桌面拒绝了此操作',
+      });
+      if (accepted) {
+        final topicId =
+            action['topicId'] as String? ?? 'topic-${action['operationId']}';
+        final turn = <String, Object?>{
+          'question': action['question'],
+          'answer': '',
+          'status': 'running',
+        };
+        final topicIndex = _btwTopics.indexWhere(
+          (topic) => topic['topicId'] == topicId,
+        );
+        if (topicIndex < 0) {
+          _btwTopics.add({
+            'topicId': topicId,
+            'title': action['question'],
+            'status': 'running',
+            'turns': [turn],
+          });
+        } else {
+          final topic = _btwTopics[topicIndex];
+          _btwTopics[topicIndex] = {
+            ...topic,
+            'status': 'running',
+            'turns': [...(topic['turns'] as List), turn],
+          };
+        }
+        _sequence++;
+        deliver({
+          'type': 'delta',
+          'seq': _sequence,
+          'operations': [
+            {
+              'operationId': action['operationId'],
+              'kind': 'btw',
+              'state': 'running',
+              'result': {'topicId': topicId},
+            },
+          ],
+          'btwTopics': _btwTopics,
+        });
+      }
+    }
     if (const ['goal', 'model', 'effort'].contains(action['kind'])) {
       deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
     }
@@ -1147,6 +1202,301 @@ void main() {
     await tester.pump();
     expect(find.text('回退到会话树节点'), findsOneWidget);
   });
+
+  testWidgets(
+    'quick ? creates an independent BTW topic instead of a chat turn',
+    (tester) async {
+      final client = await openChat(tester, [], disableAnimations: true);
+      client.autoCreateBtwTopic = true;
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '  ? 请解释这段代码  ');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+
+      expect(client.actions, hasLength(1));
+      expect(client.actions.single['kind'], 'btw');
+      expect(client.actions.single['operation'], 'ask');
+      expect(client.actions.single['question'], '请解释这段代码');
+      expect(
+        client.actions.where((action) => action['kind'] == 'send'),
+        isEmpty,
+      );
+      expect(find.text('继续：请解释这段代码'), findsOneWidget);
+      expect(tester.widget<TextField>(composer).controller!.text, '');
+    },
+  );
+
+  testWidgets('a rejected quick BTW keeps its question for an explicit retry', (
+    tester,
+  ) async {
+    final client = await openChat(tester, [], disableAnimations: true);
+    client
+      ..autoCreateBtwTopic = true
+      ..rejectBtwAction = true;
+    final composer = find.byKey(const ValueKey('session-composer'));
+    await tester.enterText(composer, '? 保留这个问题');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+
+    expect(client.actions, hasLength(1));
+    expect(client.actions.single['question'], '保留这个问题');
+    expect(tester.widget<TextField>(composer).controller!.text, '? 保留这个问题');
+    expect(find.text('桌面拒绝了此操作'), findsOneWidget);
+
+    client.rejectBtwAction = false;
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(client.actions, hasLength(2));
+    expect(client.actions.last['operation'], 'ask');
+    expect(client.actions.last['question'], '保留这个问题');
+    expect(tester.widget<TextField>(composer).controller!.text, '');
+  });
+
+  testWidgets(
+    'quick BTW uploads selected images with its independent question',
+    (tester) async {
+      final directory = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('omp-remote-btw-image-'),
+      ))!;
+      addTearDown(
+        () async => tester.runAsync(() => directory.delete(recursive: true)),
+      );
+      final file = File('${directory.path}/picked.png');
+      await tester.runAsync(
+        () => file.writeAsBytes(
+          base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
+          ),
+        ),
+      );
+      const pickerChannel = MethodChannel('plugins.flutter.io/image_picker');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        pickerChannel,
+        (call) async => call.method == 'pickMultiImage'
+            ? [file.path]
+            : throw StateError('Unexpected picker call: ${call.method}'),
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          pickerChannel,
+          null,
+        ),
+      );
+
+      final client = await openChat(tester, [], disableAnimations: true);
+      client.autoCreateBtwTopic = true;
+      await openAttachmentSelection(tester, '从相册选择');
+      for (
+        var attempt = 0;
+        attempt < 20 && find.byTooltip('移除图片 1').evaluate().isEmpty;
+        attempt++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '? 看看这张图');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      for (var attempt = 0; attempt < 20 && client.actions.isEmpty; attempt++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+
+      expect(client.imageBegins, hasLength(1));
+      expect(client.actions.single['kind'], 'btw');
+      expect(client.actions.single['question'], '看看这张图');
+      expect(client.actions.single['images'], [
+        {'transferId': 'transfer-0'},
+      ]);
+      expect(find.byTooltip('移除图片 1'), findsNothing);
+      expect(tester.widget<TextField>(composer).controller!.text, '');
+    },
+  );
+
+  testWidgets('BTW command opens history and supports follow-up and cancel', (
+    tester,
+  ) async {
+    final existingTopic = {
+      'topicId': 'topic-a',
+      'title': '独立检查',
+      'status': 'complete',
+      'turns': [
+        {'question': '只读检查配置', 'answer': '配置正常', 'status': 'complete'},
+      ],
+    };
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'btwTopics': [existingTopic],
+      },
+      disableAnimations: true,
+    );
+    client._btwTopics.add({
+      ...existingTopic,
+      'turns': [...(existingTopic['turns']! as List)],
+    });
+    client.autoCreateBtwTopic = true;
+
+    await tapSessionCommand(tester, 'btw');
+    expect(client.actions, [
+      {'kind': 'btw', 'operation': 'history'},
+    ]);
+    expect(find.text('独立检查'), findsOneWidget);
+    expect(find.text('配置正常'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('继续此话题'));
+    await tester.pump();
+    await tester.enterText(
+      find.byKey(const ValueKey('btw-question')),
+      '再检查一下边界',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('追问'));
+    await tester.pumpAndSettle();
+
+    expect(client.actions.last['operation'], 'follow_up');
+    expect(client.actions.last['topicId'], 'topic-a');
+    expect(client.actions.last['question'], '再检查一下边界');
+
+    await tester.tap(find.byTooltip('取消此话题'));
+    await tester.pumpAndSettle();
+    expect(client.actions.last['kind'], 'btw');
+    expect(client.actions.last['operation'], 'cancel');
+    expect(client.actions.last['operationId'], isA<String>());
+    expect(client.actions.last['topicId'], 'topic-a');
+  });
+
+  testWidgets('busy aside routes ordinary text to BTW, not slash commands', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'status': {
+          ...instance.status.toJson(),
+          'state': 'working',
+          'steeringTarget': 'aside',
+        },
+      },
+      disableAnimations: true,
+    );
+    client.autoCreateBtwTopic = true;
+
+    final composer = find.byKey(const ValueKey('session-composer'));
+    await tester.enterText(composer, '/help');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(client.actions, [
+      {'kind': 'steer', 'text': '/help'},
+    ]);
+
+    await tester.enterText(composer, '顺便查一下');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(client.actions.last['kind'], 'btw');
+    expect(client.actions.last['question'], '顺便查一下');
+  });
+
+  testWidgets(
+    'explicit quick BTW with phone and project files preserves both drafts',
+    (tester) async {
+      final previousPicker = FilePickerPlatform.instance;
+      FilePickerPlatform.instance = MemoryFilePicker([
+        [MemoryPlatformFile('notes.txt', utf8.encode('文件内容'))],
+      ]);
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final client = await openChat(tester, [], disableAnimations: true);
+      client.projectFileEntries[''] = [
+        {'name': 'README.md', 'directory': false},
+      ];
+
+      await openAttachmentSelection(tester, '上传本地文件（含 ZIP）');
+      await openAttachmentSelection(tester, '引用电脑项目文件');
+      await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
+      await tester.pump();
+      await tester.tap(find.text('完成 · 1'));
+      await tester.pumpAndSettle();
+
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '? 请查看这些文件');
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+
+      expect(client.actions, isEmpty);
+      expect(client.fileBegins, isEmpty);
+      expect(find.text('顺便问暂不支持手机文件或项目文件；草稿已保留。'), findsOneWidget);
+      expect(tester.widget<TextField>(composer).controller!.text, '? 请查看这些文件');
+      expect(
+        find.byKey(const ValueKey('composer-phone-file-0-notes.txt')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('composer-project-file-README.md')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'busy aside sends attached phone and project files through steer',
+    (tester) async {
+      final previousPicker = FilePickerPlatform.instance;
+      FilePickerPlatform.instance = MemoryFilePicker([
+        [MemoryPlatformFile('notes.txt', utf8.encode('文件内容'))],
+      ]);
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'status': {
+            ...instance.status.toJson(),
+            'state': 'working',
+            'steeringTarget': 'aside',
+          },
+        },
+        disableAnimations: true,
+      );
+      client.projectFileEntries[''] = [
+        {'name': 'README.md', 'directory': false},
+      ];
+
+      await openAttachmentSelection(tester, '上传本地文件（含 ZIP）');
+      await openAttachmentSelection(tester, '引用电脑项目文件');
+      await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
+      await tester.pump();
+      await tester.tap(find.text('完成 · 1'));
+      await tester.pumpAndSettle();
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '顺便查一下');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+
+      expect(client.fileBegins, hasLength(1));
+      expect(client.actions.single, {
+        'kind': 'steer',
+        'text': '顺便查一下 @"./README.md"',
+        'files': [
+          {'transferId': 'transfer-0'},
+        ],
+      });
+    },
+  );
 
   testWidgets(
     'one attachment menu remains vertically centered with multiline composer and send',

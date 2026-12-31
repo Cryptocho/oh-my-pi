@@ -5535,6 +5535,13 @@ async function createAgentSessionScoped(
 			depth: 0,
 			parentId: resolvedAgentId,
 		});
+		const sideTurnAgent: ExtensionAgentIdentity = Object.freeze({
+			kind: "sub",
+			id: "btw",
+			name: "btw",
+			depth: 0,
+			parentId: resolvedAgentId,
+		});
 		// Each advisor is its own conversation and gets its own ToolSession with a
 		// fresh `state`: tools keep what a conversation accumulated there
 		// (snapshots, conflict history, repeat-read counts), so sharing it across
@@ -5887,6 +5894,13 @@ async function createAgentSessionScoped(
 					accountPoolScope,
 					providerPromptCacheKeySource,
 					advisorTools,
+					// BTW reads get their own tool session and identity; the turn's readTools
+					// allowlist decides which of this factory's builtins may run.
+					sideTools: {
+						names: advisorTools.names,
+						create: granted => advisorTools.create(granted, sideTurnAgent),
+					},
+					sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),
 					// The advisor's bridge tools are wrapped for approval, but the wrapper
 					// reads the mode and per-tool policies only from the execute-time
 					// context — the primary bridge passes the same store.

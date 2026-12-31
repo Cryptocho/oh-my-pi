@@ -42,6 +42,7 @@ import {
 	resolveTelemetry,
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
+	type ToolCallContext,
 	type ThinkingLevel,
 	type ToolChoiceDirective,
 	type WireTools,
@@ -88,7 +89,13 @@ import type {
 	ToolResultMessage,
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
-import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type Effort,
+	SERVICE_TIER_UNAVAILABLE_FEATURE,
+	serviceTierFamily,
+	streamSimple,
+	validateToolCall,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
@@ -97,7 +104,9 @@ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-pre
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
+	type CursorExecResolvedCarrier,
 	isSideRequestStart,
+	kCursorExecResolved,
 	markPerCallContextMessage,
 	markSideRequestStart,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -261,6 +270,7 @@ import manualContinuePrompt from "../prompts/system/manual-continue.md" with { t
 import imagineModePrompt from "../prompts/system/imagine.md" with { type: "text" };
 import rewindReportTemplate from "../prompts/system/rewind-report.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
+import sideChannelReadToolsReminder from "../prompts/system/side-channel-read-tools.md" with { type: "text" };
 import titleCardPrompt from "../prompts/system/title-card.md" with { type: "text" };
 import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text" };
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
@@ -1165,6 +1175,18 @@ function captureLiveDumpState(ref: AgentRef): SessionDumpLiveState | undefined {
 	};
 }
 
+/** A side-turn tool call refused or failed without mutating the main session. */
+function sideToolResult(call: ToolCall, text: string): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text }],
+		isError: true,
+		timestamp: Date.now(),
+	};
+}
+
 /**
  * Why {@link AgentSession.runEphemeralTurn} would reject a `maxTokens` cap on `model`, or
  * `undefined` when it honors one.
@@ -1668,6 +1690,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	readonly #persistentThinking?: PersistentThinking;
 	#sideStreamFn: StreamFn;
+	/** Fresh, restricted tool slate for side turns that may read. */
+	readonly #sideTools: AgentSessionConfig["sideTools"];
+	readonly #sideToolContext: AgentSessionConfig["sideGetToolContext"];
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#inheritance: AgentSessionConfig["inheritance"];
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
@@ -2941,6 +2966,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#persistentThinking = config.persistentThinking;
 		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		this.#sideTools = config.sideTools;
+		this.#sideToolContext = config.sideGetToolContext;
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -17009,12 +17036,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const usageReporter =
 			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
+		if (args.readTools && args.tools === false)
+			throw new Error("readTools needs the tool catalog; omit tools: false.");
+		// Only advertise tools the factory can actually build; no tool-session work for ordinary side turns.
+		const buildable = new Set(args.readTools ? this.#sideTools?.names() : undefined);
+		const toolNames = (args.readTools?.names ?? []).filter(name => buildable.has(name));
+		const toolRounds =
+			this.#sideTools && toolNames.length > 0 ? (args.readTools?.maxRounds ?? Number.POSITIVE_INFINITY) : 0;
+		const reminder =
+			toolRounds > 0
+				? prompt.render(sideChannelReadToolsReminder, {
+						tools: toolNames.join(", "),
+						rounds: Number.isFinite(toolRounds) ? toolRounds : undefined,
+					})
+				: sideChannelNoToolsReminder;
 		const snapshot = this.#buildEphemeralSnapshot(
 			args.promptText,
 			history,
 			promptImages,
 			args.conversationKey,
-			sideChannelNoToolsReminder,
+			reminder,
 		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
@@ -17068,7 +17109,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 		// Apply after context transforms, without mutating a potentially shared context.
-		const context = obfuscateProviderContext(
+		let context = obfuscateProviderContext(
 			this.#obfuscator,
 			args.tools === false ? { ...sideContext, tools: [] } : sideContext,
 		);
@@ -17095,42 +17136,80 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		};
 		assertEphemeralTurnReady();
+		// A fresh slate per request: its own tool session keeps the read state away from main.
+		const slate = toolRounds > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
+		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
+		const roundMessages: Message[] = [];
 		try {
-			const source = await this.#sideStreamFn(model, context, options);
-			const stream = obfuscateProviderStream(this.#obfuscator, source);
-			for await (const event of stream) {
-				if (event.type === "text_delta") {
-					providerReplyText += event.delta;
-					if (args.onTextDelta) {
-						const readyText = this.#obfuscator?.hasSecrets()
-							? stripPendingSecretPlaceholderSuffix(providerReplyText)
-							: providerReplyText;
-						if (readyText.length > emittedReplyText.length) {
-							const delta = readyText.slice(emittedReplyText.length);
-							emittedReplyText = readyText;
-							await args.onTextDelta(delta);
+			for (let round = 0; ; round++) {
+				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
+				let roundMessage: AssistantMessage | undefined;
+				const source = await this.#sideStreamFn(model, context, options);
+				const stream = obfuscateProviderStream(this.#obfuscator, source);
+				for await (const event of stream) {
+					if (event.type === "text_delta") {
+						providerReplyText += event.delta;
+						if (args.onTextDelta) {
+							const readyText = this.#obfuscator?.hasSecrets()
+								? stripPendingSecretPlaceholderSuffix(providerReplyText)
+								: providerReplyText;
+							if (readyText.length > emittedReplyText.length) {
+								const delta = readyText.slice(emittedReplyText.length);
+								emittedReplyText = readyText;
+								await args.onTextDelta(delta);
+							}
 						}
+						continue;
 					}
-					continue;
+					if (event.type === "done") {
+						// A provider or wrapper may omit content on a malformed response.
+						const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
+						roundMessage = { ...event.message, content: rawContent };
+						reportUsage(roundMessage);
+						break;
+					}
+					if (event.type === "error") {
+						reportUsage(event.error);
+						throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+					}
 				}
-				if (event.type === "done") {
-					// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
-					// but a proxy or gateway may hand back a message whose content was dropped.
-					// Normalize it so malformed side output cannot crash reply sanitization.
-					const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
-					assistantMessage = { ...event.message, content: rawContent };
-					reportUsage(assistantMessage);
-					break;
-				}
-				if (event.type === "error") {
-					reportUsage(event.error);
-					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+				assistantMessage = roundMessage;
+				if (!roundMessage || !slate) break;
+				const calls = roundMessage.content.filter(block => block.type === "toolCall");
+				const resolved = calls.some(block => (block as CursorExecResolvedCarrier)[kCursorExecResolved] === true);
+				const runnableStop = roundMessage.stopReason === "toolUse" || roundMessage.stopReason === "stop";
+				if (calls.length === 0 || resolved || !runnableStop || round > toolRounds) break;
+				const batch = { batchId: `side:${Snowflake.next()}`, total: calls.length, toolCalls: calls };
+				const results = await Promise.all(
+					calls.map((call, index) =>
+						round < toolRounds
+							? this.#runSideTool(call, sideTools, model, streamAbort, args.signal, {
+									batchId: batch.batchId,
+									index,
+									total: batch.total,
+									toolCalls: batch.toolCalls.map(({ id, name }) => ({ id, name })),
+								})
+							: sideToolResult(call, "The tool budget for this side turn is spent; answer from what you have."),
+					),
+				);
+				roundMessages.push(roundMessage, ...results);
+				assertEphemeralTurnReady();
+				context = obfuscateProviderContext(this.#obfuscator, {
+					...sideContext,
+					messages: [...sideContext.messages, ...roundMessages],
+				});
+				if (
+					args.maxContextBytes !== undefined &&
+					Buffer.byteLength(JSON.stringify(context), "utf8") > args.maxContextBytes
+				) {
+					throw new Error(`Ephemeral turn context exceeds the configured ${args.maxContextBytes}-byte limit.`);
 				}
 			}
 		} catch (error) {
 			streamAbort.abort();
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
+			slate?.release?.();
 			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
 		}
 
@@ -17149,8 +17228,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			replyText:
 				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
 			assistantMessage: sanitizedMessage,
-			messages: [sanitizedMessage],
+			messages: [...roundMessages, sanitizedMessage],
 		};
+	}
+
+	/** Runs one allowed side-turn tool from its isolated slate; other names are refused. */
+	async #runSideTool(
+		call: ToolCall,
+		tools: ReadonlyMap<string, AgentTool>,
+		model: Model,
+		abort: AbortController,
+		callerSignal: AbortSignal | undefined,
+		toolCall: ToolCallContext,
+	): Promise<ToolResultMessage> {
+		const tool = tools.get(call.name);
+		if (!tool)
+			return sideToolResult(
+				call,
+				`${call.name} does not run in a side turn; only ${[...tools.keys()].join(", ")} do.`,
+			);
+		try {
+			const context = this.#sideToolContext?.(toolCall);
+			const result = await tool.execute(
+				call.id,
+				validateToolCall([tool], call),
+				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
+				undefined,
+				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()] },
+			);
+			return {
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: model.input.includes("image")
+					? result.content
+					: result.content.filter(block => block.type !== "image"),
+				isError: result.isError === true,
+				timestamp: Date.now(),
+			};
+		} catch (error) {
+			return sideToolResult(call, toError(error).message);
+		}
 	}
 
 	#prepareSideHistory(history: readonly Message[]): Promise<AgentMessage[]> {
@@ -17857,6 +17975,104 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 		return { selectedText: draft.text, selectedImages: draft.images, cancelled: !completed };
+	}
+
+	/** Promote a completed side answer into a new branch of the authorized session leaf. */
+	async branchFromBtw(
+		question: string,
+		assistantMessage: AssistantMessage,
+		leafId: string,
+		sessionId: string,
+		images?: ImageContent[],
+	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
+		const queued = this.#enterSessionTransition(() =>
+			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
+		);
+		if (queued) return queued;
+		using _transition = this.#beginSessionTransition();
+		const previousSessionFile = this.sessionFile;
+		if (!this.sessionManager.getSessionFile()) throw new Error("Cannot branch /btw: session is not persisted");
+		if (!leafId || this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId)
+			throw new Error("Cannot branch /btw: session changed since /btw started");
+
+		this.#assertIdleForSnapshot("branch /btw");
+		const promotedImages = await this.#normalizeImagesForModel(images);
+		await withTimeout(
+			this.#cancelPostPromptTasks(),
+			POST_PROMPT_DRAIN_TIMEOUT_MS,
+			"Timed out draining post-prompt tasks before /btw branch",
+		);
+		this.#assertIdleForSnapshot("branch /btw");
+
+		this.#pendingNextTurnMessages = [];
+		this.#pendingExcludedRows = [];
+		this.#scheduledHiddenNextTurnGeneration = undefined;
+		this.#releaseQueuedTtsrReservations();
+		this.agent.replaceQueues([], []);
+		this.#queuedMessageDrainBlocked = false;
+		this.#usagePreflightReadyForNextModelCall = false;
+		await this.#bash.flushPending();
+		await this.sessionManager.flush();
+		const bashTransition = this.#bash.beginSessionTransition();
+		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
+		this.#abortAutolearnCapture();
+		await this.#drainAutolearnCapture();
+
+		let sessionTransitioned = false;
+		let advisorRecordersDetached = false;
+		try {
+			advisorRecordersDetached = true;
+			await this.#advisors.drainAndDetachRecorders();
+			try {
+				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId)
+					throw new Error("Cannot branch /btw: session changed since /btw started");
+				this.#promptGeneration++;
+				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				this.#bash.markSessionTransition(bashTransition);
+				this.#advisors.clearCost();
+				sessionTransitioned = true;
+			} finally {
+				await this.#finishBashTransition(bashTransition, sessionTransitioned);
+			}
+
+			this.#prunedTerminalFailure = undefined;
+			this.#clearSessionScopedToolState();
+			this.#rehydrateCheckpointRewindState();
+			this.sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
+				attribution: "user",
+				timestamp: Date.now(),
+			});
+			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
+			this.#todo.syncFromBranch();
+			this.#scheduledPrompts.reload();
+			this.#syncBranchRegistries();
+			this.#freshProviderSessionId = undefined;
+			this.#adoptInheritedProviderPromptCacheKey();
+			this.#syncAgentSessionId();
+
+			const sessionContext = this.buildDisplaySessionContext();
+			await this.#extensionRunner?.emit({
+				type: "session_branch",
+				reason: "btw",
+				previousSessionFile,
+			});
+			this.replaceMessagesFromSessionContext(sessionContext.messages);
+			this.#restartHeads();
+			this.#advisors.resetSessionState();
+			this.#closeCodexProviderSessionsForHistoryRewrite();
+			advisorRecordersDetached = false;
+			await this.#reconcileModeAfterTransition();
+			return { cancelled: false, sessionFile: this.sessionFile };
+		} finally {
+			if (advisorRecordersDetached) {
+				if (sessionTransitioned) this.#advisors.resetSessionState();
+				else this.#advisors.reattachRecorderFeeds();
+			}
+		}
 	}
 
 	/**

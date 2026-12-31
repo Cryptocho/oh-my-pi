@@ -5,7 +5,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSession } from "../src/session/agent-session";
 import { createRemoteDesktopHost, type RemoteSessionUi } from "../src/remote/session-host";
-import type { RemoteActionAuthorization, RemoteActor, RemoteFile } from "../src/remote/protocol";
+import type { RemoteActionAuthorization, RemoteActor, RemoteBtwTopic, RemoteFile } from "../src/remote/protocol";
 
 const actor: RemoteActor = {
 	connectionId: "phone-connection",
@@ -53,6 +53,7 @@ function fakeSession(
 			await deliver("steer", content, options),
 		followUp: async (content: string, _images: unknown, options: CapturedPromptOptions) =>
 			await deliver("queue", content, options),
+		subscribe: () => () => undefined,
 	} as unknown as AgentSession;
 }
 
@@ -240,5 +241,144 @@ describe("remote session host", () => {
 			expect(prompt?.options.prependMessages).toBeUndefined();
 			await expect(fs.stat(path.join(home, "Downloads"))).rejects.toThrow();
 		});
+	});
+
+	test("routes remote BTW topics privately and cancels them when control is revoked", async () => {
+		let authorized = true;
+		const revocationListeners = new Set<() => void>();
+		const scopedAuthorization: RemoteActionAuthorization = {
+			isOwner: false,
+			isAuthorized: () => authorized,
+			onRevoke: listener => {
+				revocationListeners.add(listener);
+				return () => revocationListeners.delete(listener);
+			},
+		};
+		const topics: RemoteBtwTopic[] = [];
+		const startCalls: Array<{ question: string; topicId?: string; images?: unknown[] }> = [];
+		const cancelledTopics: string[] = [];
+		let topicListener: ((topic: RemoteBtwTopic) => void) | undefined;
+		const host = createRemoteDesktopHost(
+			fakeSession(async () => undefined),
+			baseUi({
+				getBtwTopics: topicIds => topics.filter(topic => topicIds.includes(topic.topicId)),
+				startBtw: async (question, topicId, _signal, images) => {
+					startCalls.push({ question, topicId, images });
+					if (!topicId) {
+						topics.push({
+							topicId: "topic-1",
+							title: "Side question",
+							status: "running",
+							turns: [{ question, answer: "Thinking", status: "running" }],
+						});
+					}
+					return topicId ?? "topic-1";
+				},
+				cancelBtw: topicId => {
+					cancelledTopics.push(topicId);
+					return true;
+				},
+				subscribeBtw: listener => {
+					topicListener = listener;
+					return () => {
+						topicListener = undefined;
+					};
+				},
+			}),
+		);
+		const unsubscribe = host.subscribe(() => undefined);
+		const otherActor = { ...actor, identityId: "other", deviceId: "other" };
+		const imageBytes = new Uint8Array([4, 5, 6]);
+		await host.applyAction(
+			{
+				kind: "btw",
+				operation: "ask",
+				operationId: "question-1",
+				question: "What is happening?",
+				images: [{ mime: "image/png", bytes: imageBytes }],
+			},
+			actor,
+			scopedAuthorization,
+		);
+		await new Promise(resolve => setTimeout(resolve, 0));
+
+		expect(startCalls).toEqual([
+			{
+				question: "What is happening?",
+				images: [{ type: "image", mimeType: "image/png", data: Buffer.from([4, 5, 6]).toString("base64") }],
+			},
+		]);
+		expect(host.getPrivateSnapshot?.(actor)).toMatchObject({
+			btwTopics: [{ topicId: "topic-1", title: "Side question" }],
+			operations: [{ operationId: "question-1", kind: "btw", state: "running", result: { topicId: "topic-1" } }],
+		});
+		expect(host.getPrivateSnapshot?.(otherActor)).toEqual({});
+		await expect(
+			host.applyAction(
+				{
+					kind: "btw",
+					operation: "follow_up",
+					operationId: "cross-device",
+					topicId: "topic-1",
+					question: "Another device?",
+				},
+				otherActor,
+				{ ...scopedAuthorization, isAuthorized: () => true },
+			),
+		).rejects.toThrow("not available on this device");
+		await host.applyAction(
+			{ kind: "btw", operation: "cancel", operationId: "cross-device-cancel", topicId: "topic-1" },
+			otherActor,
+			{ ...scopedAuthorization, isAuthorized: () => true },
+		);
+		expect(cancelledTopics).toEqual([]);
+		expect(host.getPrivateSnapshot?.(otherActor).operations).toMatchObject([
+			{ operationId: "cross-device-cancel", state: "failed", code: "topic_not_running" },
+		]);
+
+		const topic = topics[0]!;
+		topic.status = "complete";
+		topic.turns[0]!.status = "complete";
+		topic.turns[0]!.answer = "The run is waiting for input.";
+		topicListener?.(topic);
+		expect(host.getPrivateSnapshot?.(actor).operations).toMatchObject([
+			{ operationId: "question-1", state: "complete", result: { topicId: "topic-1" } },
+		]);
+
+		await host.applyAction(
+			{
+				kind: "btw",
+				operation: "follow_up",
+				operationId: "question-2",
+				topicId: "topic-1",
+				question: "And now?",
+			},
+			actor,
+			scopedAuthorization,
+		);
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(startCalls.at(-1)).toMatchObject({ question: "And now?", topicId: "topic-1" });
+
+		authorized = false;
+		for (const listener of [...revocationListeners]) listener();
+		expect(cancelledTopics).toEqual(["topic-1"]);
+		expect(host.getPrivateSnapshot?.(actor)).toEqual({});
+		unsubscribe();
+	});
+
+	test("refuses remote BTW before calling the UI when control is inactive", async () => {
+		let started = false;
+		const host = createRemoteDesktopHost(
+			fakeSession(async () => undefined),
+			baseUi({ startBtw: async () => ((started = true), "topic-1") }),
+		);
+
+		await expect(
+			host.applyAction({ kind: "btw", operation: "ask", operationId: "question-1", question: "No control" }, actor, {
+				...authorization,
+				isAuthorized: () => false,
+			}),
+		).rejects.toThrow("Remote control is no longer active");
+		expect(started).toBe(false);
 	});
 });

@@ -17,6 +17,7 @@ import { readColdTransiently } from "../session/cold-store";
 import type { CustomMessageEntry, SessionEntry, SessionTreeNode } from "../session/session-entries";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { sessionSpend, sessionTokenSpend, sessionUsageTokens } from "../session/session-spend";
+import { cfgSteeringTarget } from "../modes/settings";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { DEFAULT_PROMPT_PRESET, hasPromptPreset, isPromptPresetName, listPromptPresets } from "../prompt-presets";
 import { SessionManager } from "../session/session-manager";
@@ -26,6 +27,7 @@ import type {
 	RemoteAgent,
 	RemoteAsk,
 	RemoteActionAuthorization,
+	RemoteBtwTopic,
 	RemoteDesktopHost,
 	RemoteFile,
 	RemoteImage,
@@ -51,6 +53,15 @@ export interface RemoteSessionUi {
 	getAgents(): RemoteAgent[];
 	getSubagentCount?(): number;
 	getTodos(): RemoteTodo[];
+	getBtwTopics?(topicIds: readonly string[]): RemoteBtwTopic[];
+	startBtw?(
+		question: string,
+		topicId?: string,
+		signal?: AbortSignal,
+		images?: ImageContent[],
+	): Promise<string | undefined>;
+	cancelBtw?(topicId: string): boolean;
+	subscribeBtw?(listener: (topic: RemoteBtwTopic) => void): () => void;
 	compact?(
 		focus: string | undefined,
 		mode: string | undefined,
@@ -86,7 +97,9 @@ export interface RemoteGoalActionContext {
 interface RemoteActorState {
 	actor: Pick<RemoteActor, "identityId" | "deviceId" | "name">;
 	authorization: RemoteActionAuthorization;
+	topics: Set<string>;
 	operations: Map<string, RemoteOperation>;
+	topicOperations: Map<string, string>;
 	releaseRevocation: () => void;
 }
 
@@ -390,6 +403,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	let lastRuntimeMessages = session.messages;
 	const transients = new Map<string, { event: RemoteTransientEvent; timer: ReturnType<typeof setTimeout> }>();
 	const listeners = new Set<() => void>();
+	let unlistenSteeringTarget: (() => void) | undefined;
 	const redact = (text: string): string => session.obfuscator?.obfuscate(text) ?? text;
 	const clearCachedMessageProjections = (): void => {
 		cachedMessageProjections.clear();
@@ -478,7 +492,10 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		if (!state) return;
 		actorStates.delete(key);
 		state.releaseRevocation();
+		for (const topicId of state.topics) ui.cancelBtw?.(topicId);
+		state.topics.clear();
 		state.operations.clear();
+		state.topicOperations.clear();
 	};
 	const actorState = (
 		actor: RemoteActor,
@@ -492,13 +509,18 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		const created: RemoteActorState = {
 			actor: { identityId: actor.identityId, deviceId: actor.deviceId, name: actor.name },
 			authorization,
+			topics: new Set(),
 			operations: new Map(),
+			topicOperations: new Map(),
 			releaseRevocation: () => {},
 		};
 		created.releaseRevocation = authorization.onRevoke(() => {
 			if (actorStates.get(key) !== created) return;
 			actorStates.delete(key);
+			for (const topicId of created.topics) ui.cancelBtw?.(topicId);
+			created.topics.clear();
 			created.operations.clear();
+			created.topicOperations.clear();
 			notify();
 		});
 		actorStates.set(key, created);
@@ -1329,6 +1351,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			project: redact(path.basename(cwd) || cwd),
 			title: redact(header?.title || path.basename(cwd) || "Untitled session"),
 			state,
+			steeringTarget: session.isCompacting ? "steer" : session.settings ? cfgSteeringTarget.get(session) : "steer",
 			...(session.model ? { model: redact(formatModelStringWithRouting(session.model)) } : {}),
 			...(effort ? { effort: redact(effort) } : {}),
 			...(session.runStartedAt !== undefined ? { elapsedMs: Math.max(0, Date.now() - session.runStartedAt) } : {}),
@@ -1375,6 +1398,100 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		if (!previous) return;
 		state.operations.set(operationId, { ...previous, ...patch });
 		notify();
+	};
+	const updateBtwTopic = (topic: RemoteBtwTopic): void => {
+		for (const state of actorStates.values()) {
+			if (!state.topics.has(topic.topicId)) continue;
+			const operationId = state.topicOperations.get(topic.topicId);
+			if (!operationId || topic.status === "running") continue;
+			const failed = topic.status === "error";
+			const cancelled = topic.status === "cancelled" || topic.status === "interrupted";
+			updateOperation(state, operationId, {
+				state: failed ? "failed" : cancelled ? "cancelled" : "complete",
+				...(failed ? { code: "btw_failed" } : {}),
+				message: failed
+					? "Side question failed."
+					: cancelled
+						? "Side question cancelled."
+						: "Side question complete.",
+				result: { topicId: topic.topicId },
+			});
+			state.topicOperations.delete(topic.topicId);
+		}
+		notify();
+	};
+	const startRemoteBtw = (
+		action: Extract<RemoteSessionAction, { kind: "btw" }>,
+		actor: RemoteActor,
+		authorization?: RemoteActionAuthorization,
+	): void => {
+		const state = actorState(actor, authorization);
+		if (!state) throw new Error("Remote control is no longer active.");
+		if (action.operation === "history") {
+			notify();
+			return;
+		}
+		if (action.operation === "follow_up" && (!action.topicId || !state.topics.has(action.topicId))) {
+			throw new Error("That side question is not available on this device.");
+		}
+		if (!ensureOperation(state, { operationId: action.operationId, kind: "btw", state: "running" })) return;
+		if (action.operation === "cancel") {
+			if (!state.topics.has(action.topicId) || !ui.cancelBtw?.(action.topicId)) {
+				updateOperation(state, action.operationId, {
+					state: "failed",
+					code: "topic_not_running",
+					message: "That side question is not running on this device.",
+				});
+				return;
+			}
+			state.topicOperations.set(action.topicId, action.operationId);
+			const topic = ui.getBtwTopics?.([action.topicId])[0];
+			if (topic) updateBtwTopic(topic);
+			return;
+		}
+		const abort = new AbortController();
+		const release = authorization?.onRevoke(() => abort.abort());
+		void (async () => {
+			try {
+				const topicId = await ui.startBtw?.(
+					action.question,
+					action.operation === "follow_up" ? action.topicId : undefined,
+					abort.signal,
+					action.images?.map(toImage),
+				);
+				release?.();
+				if (!topicId) {
+					updateOperation(state, action.operationId, {
+						state: abort.signal.aborted ? "cancelled" : "failed",
+						code: abort.signal.aborted ? "control_revoked" : "btw_rejected",
+						message: abort.signal.aborted ? "Control was revoked." : "The side question could not start.",
+					});
+					return;
+				}
+				if (!authorization?.isAuthorized() || actorStates.get(actorKey(actor)) !== state) {
+					ui.cancelBtw?.(topicId);
+					return;
+				}
+				state.topics.add(topicId);
+				while (state.topics.size > 100) {
+					const oldest = state.topics.values().next().value;
+					if (oldest === undefined) break;
+					state.topics.delete(oldest);
+					state.topicOperations.delete(oldest);
+				}
+				state.topicOperations.set(topicId, action.operationId);
+				updateOperation(state, action.operationId, { result: { topicId } });
+				const topic = ui.getBtwTopics?.([topicId])[0];
+				if (topic) updateBtwTopic(topic);
+			} catch {
+				release?.();
+				updateOperation(state, action.operationId, {
+					state: "failed",
+					code: "btw_rejected",
+					message: "The side question could not start.",
+				});
+			}
+		})();
 	};
 	const startCompact = (
 		action: Extract<RemoteSessionAction, { kind: "compact" }>,
@@ -1501,7 +1618,9 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		})();
 	};
 
-	const privateProjection = (actor?: RemoteActor): Partial<Pick<RemoteSessionProjection, "operations">> => {
+	const privateProjection = (
+		actor?: RemoteActor,
+	): Partial<Pick<RemoteSessionProjection, "btwTopics" | "operations">> => {
 		if (!actor) return {};
 		const state = actorStates.get(actorKey(actor));
 		if (!state) return {};
@@ -1510,6 +1629,16 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			return {};
 		}
 		return {
+			btwTopics: (ui.getBtwTopics?.([...state.topics]) ?? []).map(topic => ({
+				...topic,
+				title: topic.title ? redact(topic.title) : undefined,
+				turns: topic.turns.map(turn => ({
+					...turn,
+					question: redact(turn.question),
+					answer: redact(turn.answer),
+					error: turn.error ? redact(turn.error) : undefined,
+				})),
+			})),
 			operations: [...state.operations.values()].map(operation => ({
 				...operation,
 				message: operation.message ? redact(operation.message) : undefined,
@@ -1857,19 +1986,35 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		},
 		subscribe: listener => {
 			listeners.add(listener);
+			if (listeners.size === 1 && session.settings) {
+				unlistenSteeringTarget = cfgSteeringTarget.listen(session.settings, notify);
+			}
 			const unSession = session.subscribe(event => {
 				observeStreamEvent(event);
 				pruneRemoteInputs();
 				listener();
 			});
 			const unUi = ui.subscribe?.(notify);
+			const unBtw = ui.subscribeBtw?.(topic => {
+				updateBtwTopic(topic);
+				notify();
+			});
 			return () => {
 				listeners.delete(listener);
 				unSession();
 				unUi?.();
+				unBtw?.();
+				if (listeners.size === 0) {
+					unlistenSteeringTarget?.();
+					unlistenSteeringTarget = undefined;
+				}
 			};
 		},
 		applyAction: async (action, actor, authorization, onAccepted) => {
+			if (action.kind === "btw") {
+				startRemoteBtw(action, actor, authorization);
+				return;
+			}
 			if (action.kind === "compact") {
 				startCompact(action, actor, authorization);
 				return;
@@ -2199,7 +2344,7 @@ async function applyRemoteAction(
 		}
 		return;
 	}
-	if (action.kind === "compact" || action.kind === "rewind") {
+	if (action.kind === "btw" || action.kind === "compact" || action.kind === "rewind") {
 		throw new Error("This remote action must use its dedicated lifecycle handler.");
 	}
 	if (action.kind === "new_session") throw new Error("New session is handled by the remote controller.");

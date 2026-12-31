@@ -705,6 +705,14 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		},
 	},
 	{
+		name: "btw",
+		icon: "question",
+		description: "Ask a side question, or browse this session's BTW history",
+		inlineHint: "[question]",
+		allowArgs: true,
+		handleTui: wholeDraftHandler((ctx, question, images) => ctx.handleBtwCommand(question, images)),
+	},
+	{
 		name: "tan",
 		icon: "rocket",
 		description: "Run a full background agent on tangential work",

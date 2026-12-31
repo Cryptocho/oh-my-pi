@@ -63,6 +63,9 @@ void main() {
               'navigable': true,
             },
           ],
+          'btwTopics': [
+            {'topicId': 'topic-a', 'status': 'complete', 'turns': []},
+          ],
           'operations': [
             {
               'operationId': 'operation-a',
@@ -87,6 +90,7 @@ void main() {
         },
       });
       expect(controller.rewindPointsFor('b1').single.pointId, 'point-a');
+      expect(controller.btwTopics.single.topicId, 'topic-a');
       expect(controller.operations.single.state, 'running');
       expect(controller.compactModes, ['remote']);
       expect(controller.branchSummaryEnabled, isTrue);
@@ -118,6 +122,7 @@ void main() {
               'navigable': true,
             },
           ],
+          'btwTopics': [],
           'operations': [],
           'compactModes': [],
           'branchSummaryEnabled': false,
@@ -137,6 +142,7 @@ void main() {
         },
       });
       expect(controller.rewindPointsFor('b1').single.pointId, 'point-b');
+      expect(controller.btwTopics, isEmpty);
       expect(controller.operations, isEmpty);
       expect(controller.compactModes, isEmpty);
       expect(controller.branchSummaryEnabled, isFalse);
@@ -254,6 +260,10 @@ void main() {
         },
       });
 
+      final btwOperation = await controller.askBtw(
+        '  解释这段代码  ',
+        imageTransferIds: ['transfer-0'],
+      );
       final compactOperation = await controller.compact(
         mode: 'remote',
         focus: '保留 API 约定',
@@ -268,12 +278,21 @@ void main() {
           .map((item) => asJsonMap(item['action']))
           .toList();
       expect(actions[0], {
+        'kind': 'btw',
+        'operation': 'ask',
+        'operationId': btwOperation,
+        'question': '解释这段代码',
+        'images': [
+          {'transferId': 'transfer-0'},
+        ],
+      });
+      expect(actions[1], {
         'kind': 'compact',
         'operationId': compactOperation,
         'mode': 'remote',
         'focus': '保留 API 约定',
       });
-      expect(actions[1], {
+      expect(actions[2], {
         'kind': 'rewind',
         'operation': 'select',
         'operationId': rewindOperation,
@@ -282,22 +301,22 @@ void main() {
         'confirmed': true,
         'summarize': false,
       });
-      expect(actions[2], {
+      expect(actions[3], {
         'kind': 'rewind',
         'operation': 'tree',
         'before': 'older-point',
-        'operationId': actions[2]['operationId'],
+        'operationId': actions[3]['operationId'],
       });
-      expect(actions[2]['operationId'], isA<String>());
-      expect(actions[3], {
+      expect(actions[3]['operationId'], isA<String>());
+      expect(actions[4], {
         'kind': 'rewind',
         'operation': 'select',
         'pointId': 'tree-point',
         'confirmed': true,
         'summarize': false,
-        'operationId': actions[3]['operationId'],
+        'operationId': actions[4]['operationId'],
       });
-      expect(actions[3]['operationId'], isA<String>());
+      expect(actions[4]['operationId'], isA<String>());
 
       await expectLater(
         controller.compact(mode: 'not-advertised'),
@@ -316,7 +335,7 @@ void main() {
         ),
         throwsA(isA<StateError>()),
       );
-      expect(client.sentActions, hasLength(4));
+      expect(client.sentActions, hasLength(5));
     } finally {
       controller.dispose();
       await client.close();
@@ -1398,6 +1417,37 @@ class _FakeRemoteClient implements RemoteClient {
           'message': '已接受',
         }),
       );
+      if (action['kind'] == 'btw' && action['operation'] == 'ask') {
+        final seq = ++_sequence;
+        emit(
+          _delivery(instanceId, {
+            'type': 'delta',
+            'sessionId': sessionId,
+            'seq': seq,
+            'operations': [
+              {
+                'operationId': action['operationId'],
+                'kind': 'btw',
+                'state': 'running',
+                'result': {'topicId': 'topic-new'},
+              },
+            ],
+            'btwTopics': [
+              {
+                'topicId': 'topic-new',
+                'status': 'running',
+                'turns': [
+                  {
+                    'question': action['question'],
+                    'answer': '',
+                    'status': 'running',
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+      }
       if (action['kind'] == 'rewind' && action['operation'] == 'select') {
         final operationId = action['operationId'];
         final operationSeq = ++_sequence;

@@ -550,6 +550,33 @@ describe("desktop Remote backend", () => {
 		await expect(
 			backend.handle("sendAction", {
 				...target,
+				action: {
+					kind: "btw",
+					operation: "ask",
+					operationId: "question-1",
+					question: "What changed?",
+				},
+			}),
+		).resolves.toMatchObject({ accepted: true });
+		const routedBtw = relay.frames.findLast(
+			frame =>
+				frame.type === "send" &&
+				(frame.payload as Frame)?.type === "action" &&
+				((frame.payload as Frame)?.action as Frame)?.kind === "btw",
+		);
+		expect(routedBtw).toMatchObject({
+			instanceId: "instance-1",
+			payload: {
+				sessionId: "session-1",
+				action: { kind: "btw", operation: "ask", operationId: "question-1", question: "What changed?" },
+			},
+		});
+		await expect(backend.handle("requestControl", { ...target, action: { kind: "btw" } })).resolves.toMatchObject({
+			accepted: true,
+		});
+		await expect(
+			backend.handle("sendAction", {
+				...target,
 				action: { kind: "prompt_preset", preset: "creative" },
 			}),
 		).resolves.toMatchObject({ accepted: true });
@@ -1060,6 +1087,48 @@ describe("desktop Remote backend", () => {
 				payload: {
 					sessionId: target.sessionId,
 					action: { kind: "send", text: "Describe this.", images: [{ transferId }] },
+				},
+			});
+			const btwImage = (await backend.handle("beginImageUpload", {
+				...target,
+				mime: "image/png",
+				size: 3,
+			})) as Frame;
+			await backend.handle("sendImageChunk", {
+				...target,
+				transferId: btwImage.transferId,
+				offset: 0,
+				data: Buffer.from([0x0a, 0x0b, 0x0c]).toString("base64"),
+			});
+			await expect(
+				backend.handle("sendAction", {
+					...target,
+					action: {
+						kind: "btw",
+						operation: "ask",
+						operationId: "image-question",
+						question: "Describe this side image.",
+						images: [{ transferId: btwImage.transferId }],
+					},
+				}),
+			).resolves.toMatchObject({ accepted: true });
+			const routedBtwImage = relay.frames.findLast(
+				frame =>
+					frame.type === "send" &&
+					(frame.payload as Frame)?.type === "action" &&
+					((frame.payload as Frame)?.action as Frame)?.kind === "btw",
+			);
+			expect(routedBtwImage).toMatchObject({
+				instanceId: target.instanceId,
+				payload: {
+					sessionId: target.sessionId,
+					action: {
+						kind: "btw",
+						operation: "ask",
+						operationId: "image-question",
+						question: "Describe this side image.",
+						images: [{ transferId: btwImage.transferId }],
+					},
 				},
 			});
 

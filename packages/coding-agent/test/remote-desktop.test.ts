@@ -4,9 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { getMemoriesDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../src/config/settings";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { RemoteDesktopActionLedger, RemoteDesktopController } from "../src/remote/desktop-controller";
 import { createRemoteDesktopHost, type RemoteSessionUi } from "../src/remote/session-host";
+import { cfgSteeringTarget } from "../src/modes/settings";
 import type {
 	RemoteAsk,
 	RemoteActionAuthorization,
@@ -1431,8 +1433,9 @@ describe("remote desktop controller", () => {
 		controller.dispose();
 	});
 
-	test("keeps private remote operations from advancing another subscriber's sequence", async () => {
+	test("keeps private BTW and operation deltas from advancing another subscriber's sequence", async () => {
 		let blockText = "shared";
+		let ownerBtwTopics: RemoteSessionProjection["btwTopics"] = [];
 		let ownerOperations: RemoteSessionProjection["operations"] = [];
 		const listeners = new Set<() => void>();
 		const frames: RemoteDesktopFrame[] = [];
@@ -1444,7 +1447,8 @@ describe("remote desktop controller", () => {
 				agents: [],
 				todos: [],
 			}),
-			getPrivateSnapshot: actor => (actor.deviceId === owner.deviceId ? { operations: ownerOperations } : {}),
+			getPrivateSnapshot: actor =>
+				actor.deviceId === owner.deviceId ? { btwTopics: ownerBtwTopics, operations: ownerOperations } : {},
 			subscribe: listener => {
 				listeners.add(listener);
 				return () => listeners.delete(listener);
@@ -1463,11 +1467,22 @@ describe("remote desktop controller", () => {
 		acknowledgeRegistration(controller, frames);
 		request(controller, owner, { type: "subscribe", id: "owner-seq", sessionId: "session-1" });
 		request(controller, guest, { type: "subscribe", id: "guest-seq", sessionId: "session-1" });
-		ownerOperations = [{ operationId: "rewind-1", kind: "rewind", state: "running" }];
+		ownerBtwTopics = [
+			{
+				topicId: "private-topic",
+				status: "running",
+				turns: [{ question: "private question", answer: "Thinking", status: "running" }],
+			},
+		];
+		ownerOperations = [{ operationId: "btw-1", kind: "btw", state: "running" }];
 		for (const listener of listeners) listener();
 		await new Promise(resolve => setTimeout(resolve, 60));
 
-		expect(response(frames, owner.connectionId, "delta")).toMatchObject({ seq: 1, operations: ownerOperations });
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
+			seq: 1,
+			btwTopics: ownerBtwTopics,
+			operations: ownerOperations,
+		});
 		expect(response(frames, guest.connectionId, "delta")).toBeUndefined();
 		blockText = "shared update";
 		for (const listener of listeners) listener();
@@ -1502,6 +1517,18 @@ describe("remote desktop controller", () => {
 			accepted: false,
 			code: "read_only",
 		});
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "blocked-btw",
+			sessionId: "session-1",
+			action: { kind: "btw", operation: "history" },
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "ack")).toMatchObject({
+			id: "blocked-btw",
+			accepted: false,
+			code: "read_only",
+		});
 		expect(fixture.actions).toHaveLength(0);
 
 		request(fixture.controller, guest, {
@@ -1528,6 +1555,32 @@ describe("remote desktop controller", () => {
 		await flush();
 		expect(response(fixture.frames, guest.connectionId, "ack")).toMatchObject({ id: "allowed", accepted: true });
 		expect(fixture.actions).toEqual([{ action: { kind: "send", text: "hello" }, actor: guest }]);
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "allowed-btw",
+			sessionId: "session-1",
+			action: {
+				kind: "btw",
+				operation: "ask",
+				operationId: "question-1",
+				question: "What did I miss?",
+			},
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "ack")).toMatchObject({
+			id: "allowed-btw",
+			accepted: true,
+		});
+		expect(fixture.actions.at(-1)).toEqual({
+			action: {
+				kind: "btw",
+				operation: "ask",
+				operationId: "question-1",
+				question: "What did I miss?",
+				images: undefined,
+			},
+			actor: guest,
+		});
 
 		const grantedRights = response(fixture.frames, guest.connectionId, "rights");
 		const grantId =
@@ -2279,6 +2332,44 @@ describe("remote desktop controller", () => {
 		const applied = fixture.actions.at(-1)?.action as { images?: { mime: string; bytes: Uint8Array }[] };
 		expect(applied.images?.[0]?.mime).toBe("image/png");
 		expect(Buffer.from(applied.images?.[0]?.bytes ?? []).equals(Buffer.from(imageBytes))).toBe(true);
+
+		request(fixture.controller, guest, {
+			type: "image_begin",
+			id: "btw-image-begin",
+			sessionId: "session-1",
+			mime: "image/png",
+			size: imageBytes.byteLength,
+		});
+		const btwUpload = response(fixture.frames, guest.connectionId, "image_upload");
+		if (btwUpload?.type !== "image_upload") throw new Error("BTW image upload did not begin");
+		request(fixture.controller, guest, {
+			type: "image_chunk",
+			id: "btw-image-chunk",
+			sessionId: "session-1",
+			transferId: btwUpload.transferId,
+			offset: 0,
+			data: Buffer.from(imageBytes).toString("base64"),
+		});
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "btw-image-action",
+			sessionId: "session-1",
+			action: {
+				kind: "btw",
+				operation: "ask",
+				operationId: "btw-image-question",
+				question: "What is this?",
+				images: [{ transferId: btwUpload.transferId }],
+			},
+		});
+		await flush();
+		const appliedBtw = fixture.actions.at(-1)?.action as {
+			kind: string;
+			images?: { mime: string; bytes: Uint8Array }[];
+		};
+		expect(appliedBtw.kind).toBe("btw");
+		expect(appliedBtw.images?.[0]?.mime).toBe("image/png");
+		expect(Buffer.from(appliedBtw.images?.[0]?.bytes ?? []).equals(Buffer.from(imageBytes))).toBe(true);
 
 		request(fixture.controller, guest, {
 			type: "action",
@@ -3851,6 +3942,86 @@ describe("remote live session projection", () => {
 		state.terminalTitle = "\uE0B0 Terminal";
 		expect(host.getStatus().title).toBe(state.terminalTitle);
 		expect(JSON.stringify(host.getStatus())).not.toContain("/private/workspaces/Terminal Ω");
+	});
+
+	test("reports the active steering target and notifies remote subscribers when it changes", async () => {
+		const settings = Settings.isolated({});
+		const state = { compacting: false };
+		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+		const session = {
+			settings,
+			get isCompacting() {
+				return state.compacting;
+			},
+			isStreaming: false,
+			isRunActive: false,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "steering target" }),
+				getBranch: () => [],
+				getEntry: () => undefined,
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			obfuscator: undefined,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionListener = listener;
+				return () => {
+					sessionListener = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const observed: Array<RemoteInstanceStatus["steeringTarget"]> = [];
+		const unsubscribe = host.subscribe(() => observed.push(host.getStatus().steeringTarget));
+
+		expect(host.getStatus().steeringTarget).toBe("steer");
+		cfgSteeringTarget.override(session, "aside");
+		await Promise.resolve();
+		expect(host.getStatus().steeringTarget).toBe("aside");
+		expect(observed).toEqual(["aside"]);
+		state.compacting = true;
+		sessionListener?.({ type: "auto_compaction_start", reason: "threshold", action: "context-full" });
+		expect(host.getStatus().steeringTarget).toBe("steer");
+		expect(observed).toEqual(["aside", "steer"]);
+		state.compacting = false;
+		sessionListener?.({
+			type: "auto_compaction_end",
+			action: "context-full",
+			result: undefined,
+			aborted: false,
+			willRetry: false,
+		});
+		expect(host.getStatus().steeringTarget).toBe("aside");
+		expect(observed).toEqual(["aside", "steer", "aside"]);
+		unsubscribe();
+		cfgSteeringTarget.override(session, "steer");
+		await Promise.resolve();
+		expect(observed).toEqual(["aside", "steer", "aside"]);
+
+		const reenabled: Array<RemoteInstanceStatus["steeringTarget"]> = [];
+		const unsubscribeAgain = host.subscribe(() => reenabled.push(host.getStatus().steeringTarget));
+		cfgSteeringTarget.override(session, "aside");
+		await Promise.resolve();
+		expect(reenabled).toEqual(["aside"]);
+		unsubscribeAgain();
 	});
 
 	test("retains persisted block IDs for simple assistant messages", () => {

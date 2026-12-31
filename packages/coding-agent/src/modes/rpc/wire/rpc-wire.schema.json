@@ -912,6 +912,39 @@
 				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
+			},
+			{
+				"name": "btw",
+				"doc": "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
+				"params": "BtwParams",
+				"result": "BtwResult",
+				"nullable": false,
+				"unwrap": "record",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "btw_cancel",
+				"doc": "Cancel the running side question (only topic `recordId` when given); false when none matches.",
+				"params": "BtwCancelParams",
+				"result": "BtwCancelResult",
+				"nullable": false,
+				"unwrap": "cancelled",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_btw_history",
+				"doc": "List the session's side-question records, newest first.",
+				"params": null,
+				"result": "GetBtwHistoryResult",
+				"nullable": false,
+				"unwrap": "records",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
 			}
 		]
 	},
@@ -5345,6 +5378,115 @@
 			],
 			"description": "A session event, discriminated by `type`; `set_event_filter` selects which are sent."
 		},
+		"BtwTurn": {
+			"type": "object",
+			"properties": {
+				"question": {
+					"type": "string"
+				},
+				"answer": {
+					"type": "string"
+				},
+				"status": {
+					"enum": [
+						"running",
+						"complete",
+						"cancelled",
+						"error",
+						"interrupted"
+					],
+					"type": "string"
+				},
+				"createdAt": {
+					"type": "number"
+				},
+				"updatedAt": {
+					"type": "number"
+				},
+				"images": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ImageContent"
+					}
+				},
+				"error": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"question",
+				"answer",
+				"status",
+				"createdAt",
+				"updatedAt"
+			],
+			"description": "One side-question turn."
+		},
+		"BtwHistoryRecord": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"question": {
+					"type": "string"
+				},
+				"answer": {
+					"type": "string"
+				},
+				"status": {
+					"enum": [
+						"running",
+						"complete",
+						"cancelled",
+						"error",
+						"interrupted"
+					],
+					"type": "string"
+				},
+				"createdAt": {
+					"type": "number"
+				},
+				"updatedAt": {
+					"type": "number"
+				},
+				"leafId": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"images": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ImageContent"
+					}
+				},
+				"error": {
+					"type": "string"
+				},
+				"followUps": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/BtwTurn"
+					}
+				}
+			},
+			"required": [
+				"id",
+				"question",
+				"answer",
+				"status",
+				"createdAt",
+				"updatedAt",
+				"leafId"
+			],
+			"description": "Persisted BTW topic without its TUI-only title."
+		},
 		"ReadyEvent": {
 			"type": "object",
 			"properties": {
@@ -5848,6 +5990,46 @@
 				"text"
 			],
 			"description": "Exactly one terminal frame per capture; text is the accumulated result."
+		},
+		"BtwDeltaEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "btw_delta"
+				},
+				"recordId": {
+					"type": "string"
+				},
+				"delta": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"recordId",
+				"delta"
+			],
+			"description": "Text appended to the running side question's latest answer."
+		},
+		"BtwRecordEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "btw_record"
+				},
+				"record": {
+					"$ref": "#/$defs/BtwHistoryRecord"
+				},
+				"inject": {
+					"type": "string",
+					"description": "Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."
+				}
+			},
+			"required": [
+				"type",
+				"record"
+			],
+			"description": "Full BTW topic snapshot on start, settlement and history-changing state transitions."
 		},
 		"CommandOutputEvent": {
 			"type": "object",
@@ -6658,6 +6840,12 @@
 				},
 				{
 					"$ref": "#/$defs/DictationEndEvent"
+				},
+				{
+					"$ref": "#/$defs/BtwDeltaEvent"
+				},
+				{
+					"$ref": "#/$defs/BtwRecordEvent"
 				},
 				{
 					"$ref": "#/$defs/CommandOutputEvent"
@@ -7845,6 +8033,68 @@
 				"cursor",
 				"suggestion",
 				"accepted"
+			]
+		},
+		"BtwParams": {
+			"type": "object",
+			"properties": {
+				"question": {
+					"type": "string"
+				},
+				"recordId": {
+					"type": "string"
+				},
+				"inject": {
+					"type": "boolean",
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting."
+				}
+			},
+			"required": [
+				"question"
+			]
+		},
+		"BtwResult": {
+			"type": "object",
+			"properties": {
+				"record": {
+					"$ref": "#/$defs/BtwHistoryRecord"
+				}
+			},
+			"required": [
+				"record"
+			]
+		},
+		"BtwCancelParams": {
+			"type": "object",
+			"properties": {
+				"recordId": {
+					"type": "string"
+				}
+			}
+		},
+		"BtwCancelResult": {
+			"type": "object",
+			"properties": {
+				"cancelled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"cancelled"
+			]
+		},
+		"GetBtwHistoryResult": {
+			"type": "object",
+			"properties": {
+				"records": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/BtwHistoryRecord"
+					}
+				}
+			},
+			"required": [
+				"records"
 			]
 		}
 	}

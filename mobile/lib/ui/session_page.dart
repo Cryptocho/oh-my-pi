@@ -864,6 +864,29 @@ class _SessionPageState extends State<SessionPage> {
     final images = List<_ImageAttachment>.of(_images);
     final phoneFiles = List<_PhoneAttachment>.of(_phoneFiles);
     final projectFiles = List<String>.of(_projectFiles);
+    final quickBtwQuestion = _quickBtwQuestion(submittedValue.text);
+    final asideQuestion =
+        quickBtwQuestion == null &&
+            phoneFiles.isEmpty &&
+            projectFiles.isEmpty &&
+            kind == 'steer' &&
+            _session.status?.state == InstanceState.working &&
+            _session.status?.steeringTarget == 'aside' &&
+            !text.startsWith('/') &&
+            (text.isNotEmpty || images.isNotEmpty)
+        ? text.isNotEmpty
+              ? text
+              : _imageOnlyBtwQuestion(images.length)
+        : null;
+    final btwQuestion = quickBtwQuestion ?? asideQuestion;
+    if (btwQuestion != null) {
+      if (phoneFiles.isNotEmpty || projectFiles.isNotEmpty) {
+        _message('顺便问暂不支持手机文件或项目文件；草稿已保留。');
+        return;
+      }
+      await _openQuickBtw(btwQuestion, images, submittedValue);
+      return;
+    }
     final messageText = [
       if (text.isNotEmpty) text,
       ...projectFiles.map(_projectFileReference),
@@ -1029,6 +1052,89 @@ class _SessionPageState extends State<SessionPage> {
         },
       );
       transferIds.add(uploaded.transferId);
+    }
+  }
+
+  Future<void> _openQuickBtw(
+    String question,
+    List<_ImageAttachment> images,
+    TextEditingValue submittedValue,
+  ) async {
+    final targetSession = _session.sessionId;
+    setState(() => _sending = true);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Mocha.base,
+      builder: (_) => _BtwSheet(
+        session: _session,
+        initialQuestion: question,
+        onSubmitInitial: () => _submitQuickBtw(
+          question: question,
+          images: images,
+          targetSession: targetSession,
+          submittedValue: submittedValue,
+        ),
+      ),
+    );
+  }
+
+  Future<String> _submitQuickBtw({
+    required String question,
+    required List<_ImageAttachment> images,
+    required String targetSession,
+    required TextEditingValue submittedValue,
+  }) async {
+    if (!mounted || _sessionId != targetSession) {
+      throw StateError('会话已切换，问题和图片草稿已保留。');
+    }
+    if (!_sending) setState(() => _sending = true);
+    final client = widget.app.client;
+    if (client == null || !client.isOpen) {
+      if (mounted) setState(() => _sending = false);
+      throw StateError('连接已断开，问题和图片草稿已保留。');
+    }
+    final transferClient = ImageTransferClient(client);
+    final transferIds = <String>[];
+    try {
+      await _uploadImages(
+        images: images,
+        transferIds: transferIds,
+        client: client,
+        targetSession: targetSession,
+      );
+      if (!mounted || _sessionId != targetSession) {
+        throw StateError('会话已切换，问题和图片草稿已保留。');
+      }
+      if (_transferProgress != null) setState(() => _transferProgress = null);
+      final operationId = await _session.askBtw(
+        question,
+        imageTransferIds: transferIds,
+      );
+      if (mounted && _sessionId == targetSession) {
+        _clearComposerAfterSend(submittedValue);
+        setState(() {
+          _images.removeWhere(images.contains);
+          _transferProgress = null;
+          _saveComposerDraft();
+        });
+        _scrollToLatest();
+        _message('顺便问已创建独立话题；不占用主会话回复。');
+      }
+      return operationId;
+    } catch (error) {
+      for (final transferId in transferIds) {
+        await transferClient.cancel(
+          instanceId: widget.instance.instanceId,
+          sessionId: targetSession,
+          transferId: transferId,
+          quiet: true,
+        );
+      }
+      if (mounted) setState(() => _transferProgress = null);
+      rethrow;
+    } finally {
+      if (mounted) setState(() => _sending = false);
     }
   }
 
@@ -1235,6 +1341,13 @@ class _SessionPageState extends State<SessionPage> {
         disabledReason: _imaginePending ? '正在等待电脑确认' : null,
       );
     }
+    add(
+      'btw',
+      '顺便问',
+      Icons.question_answer_outlined,
+      subtitle: '独立只读话题',
+      searchTerms: const ['顺便问', 'btw', '?'],
+    );
     add(
       'model',
       '临时换模型',
@@ -1517,6 +1630,9 @@ class _SessionPageState extends State<SessionPage> {
           _clearImaginePending();
           _message('$error');
         }
+      case 'btw':
+        await _openBtw();
+        return;
       case 'model':
         await _selectModelOrEffort(showModels: true);
       case 'effort':
@@ -1743,6 +1859,22 @@ class _SessionPageState extends State<SessionPage> {
         initiallyExpandedAgentId: expandAgentId,
       ),
     );
+  }
+
+  Future<void> _openBtw() async {
+    final target = _sessionId;
+    try {
+      await _session.sendAction({'kind': 'btw', 'operation': 'history'});
+      if (!mounted || target != _sessionId) return;
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Mocha.base,
+        builder: (_) => _BtwSheet(session: _session),
+      );
+    } catch (error) {
+      _message('$error');
+    }
   }
 
   Future<void> _openCompact() async {
@@ -2369,6 +2501,8 @@ class _SessionPageState extends State<SessionPage> {
       return code == null || code.isEmpty ? '$owner操作失败' : '$owner操作失败（$code）';
     }
     final fallback = switch ((operation.kind, operation.state)) {
+      ('btw', 'complete') => '顺便问已完成；答案保存在独立话题中。',
+      ('btw', 'cancelled') => '顺便问已取消。',
       ('compact', 'complete') => '上下文压缩已完成。',
       ('rewind', 'complete') => '已回退到选定节点；原来的后续内容保留为另一分支。',
       (_, 'cancelled') => '操作已取消。',
@@ -2381,6 +2515,7 @@ class _SessionPageState extends State<SessionPage> {
     final actor = operation.actorName?.trim();
     final owner = actor == null || actor.isEmpty ? '' : '$actor · ';
     return '$owner${switch (operation.kind) {
+      'btw' => '顺便问正在处理…',
       'compact' => '正在压缩当前会话上下文…',
       'rewind' => '正在切换到选定的会话节点…',
       _ => '操作正在进行…',
@@ -4943,6 +5078,373 @@ class _RewindTreeSheetState extends State<_RewindTreeSheet> {
   }
 }
 
+class _BtwSheet extends StatefulWidget {
+  const _BtwSheet({
+    required this.session,
+    this.initialQuestion,
+    this.onSubmitInitial,
+  });
+
+  final SessionController session;
+  final String? initialQuestion;
+  final Future<String> Function()? onSubmitInitial;
+
+  @override
+  State<_BtwSheet> createState() => _BtwSheetState();
+}
+
+class _BtwSheetState extends State<_BtwSheet> {
+  final TextEditingController _question = TextEditingController();
+  String? _followUpTopicId;
+  String? _initialOperationId;
+  String? _initialError;
+  bool _initialInFlight = false;
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialQuestion != null) {
+      _initialInFlight = true;
+      _sending = true;
+      unawaited(_completeInitialSubmit());
+    }
+  }
+
+  @override
+  void dispose() {
+    _question.dispose();
+    super.dispose();
+  }
+
+  String _topicTitle(RemoteBtwTopic topic) {
+    final title = topic.title?.trim();
+    if (title != null && title.isNotEmpty) return title;
+    return topic.turns.firstOrNull?.question ?? '顺便问话题';
+  }
+
+  Future<void> _completeInitialSubmit() async {
+    try {
+      final operationId = await widget.onSubmitInitial!();
+      final operation = widget.session.operations
+          .where((item) => item.operationId == operationId)
+          .firstOrNull;
+      final topicId = operation?.result?['topicId'];
+      if (topicId is! String || topicId.isEmpty) {
+        throw StateError('顺便问已提交，但没有找到对应话题。');
+      }
+      if (!mounted) return;
+      setState(() {
+        _initialOperationId = operationId;
+        _followUpTopicId = topicId;
+        _initialError = null;
+      });
+    } catch (error) {
+      if (mounted) setState(() => _initialError = '$error');
+    } finally {
+      _initialInFlight = false;
+      _sending = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _retryInitial() {
+    if (_initialInFlight || widget.onSubmitInitial == null) return;
+    setState(() {
+      _initialInFlight = true;
+      _sending = true;
+      _initialError = null;
+    });
+    unawaited(_completeInitialSubmit());
+  }
+
+  String _topicStatus(String status) => switch (status) {
+    'running' => '正在运行',
+    'complete' => '已完成',
+    'cancelled' => '已取消',
+    'error' => '失败',
+    'interrupted' => '已中断',
+    _ => status,
+  };
+
+  Future<void> _send() async {
+    if (_sending) return;
+    final question = _question.text.trim();
+    if (question.isEmpty) return;
+    setState(() => _sending = true);
+    try {
+      await widget.session.askBtw(question, topicId: _followUpTopicId);
+      _question.clear();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _cancel(String topicId) async {
+    try {
+      await widget.session.cancelBtw(topicId);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$error')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: widget.session,
+    builder: (context, _) {
+      final topics = widget.session.btwTopics;
+      final followUpTopic = topics
+          .where((topic) => topic.topicId == _followUpTopicId)
+          .firstOrNull;
+      final latestOperation = widget.session.operations
+          .where((operation) => operation.kind == 'btw')
+          .lastOrNull;
+      final canAct = widget.session.canControl && !widget.session.stale;
+      final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+      return SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(16, 10, 16, bottomInset + 12),
+          child: SizedBox(
+            height:
+                (MediaQuery.sizeOf(context).height - bottomInset - 24).clamp(
+                  240.0,
+                  600.0,
+                ) *
+                .85,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('顺便问', style: Theme.of(context).textTheme.titleLarge),
+                const SizedBox(height: 4),
+                const Text(
+                  '独立只读话题；问题和回答不会加入主会话消息。',
+                  style: TextStyle(color: Mocha.muted, fontSize: 12),
+                ),
+                const SizedBox(height: 10),
+                if (latestOperation?.state == 'running')
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      '顺便问正在处理；完成后会显示在独立话题中。',
+                      style: TextStyle(color: Mocha.blue, fontSize: 12),
+                    ),
+                  )
+                else if (latestOperation?.state == 'failed' ||
+                    latestOperation?.state == 'cancelled')
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      latestOperation?.message ?? '顺便问操作失败。',
+                      style: const TextStyle(color: Mocha.red, fontSize: 12),
+                    ),
+                  ),
+                if (widget.initialQuestion != null &&
+                    _initialOperationId == null)
+                  Card(
+                    color: Mocha.surface,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '问：${widget.initialQuestion}',
+                            style: const TextStyle(
+                              color: Mocha.blue,
+                              fontSize: 13,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            _initialError ??
+                                (_initialInFlight ? '正在创建独立话题…' : '等待发送'),
+                            style: TextStyle(
+                              color: _initialError == null
+                                  ? Mocha.muted
+                                  : Mocha.red,
+                              fontSize: 12,
+                            ),
+                          ),
+                          if (_initialError != null)
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton.icon(
+                                onPressed: canAct && !_initialInFlight
+                                    ? _retryInitial
+                                    : null,
+                                icon: const Icon(Icons.refresh_rounded),
+                                label: const Text('重试'),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                Expanded(
+                  child: topics.isEmpty
+                      ? const Center(
+                          child: Text(
+                            '暂无顺便问历史',
+                            style: TextStyle(color: Mocha.muted),
+                          ),
+                        )
+                      : ListView(
+                          children: [
+                            for (final topic in topics)
+                              Card(
+                                color: Mocha.surface,
+                                child: Column(
+                                  children: [
+                                    ListTile(
+                                      selected:
+                                          _followUpTopicId == topic.topicId,
+                                      title: Text(_topicTitle(topic)),
+                                      subtitle: Text(
+                                        _topicStatus(topic.status),
+                                      ),
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (topic.status == 'running')
+                                            IconButton(
+                                              tooltip: '取消此话题',
+                                              onPressed: canAct
+                                                  ? () => _cancel(topic.topicId)
+                                                  : null,
+                                              icon: const Icon(
+                                                Icons.stop_circle_outlined,
+                                                color: Mocha.red,
+                                              ),
+                                            ),
+                                          IconButton(
+                                            tooltip:
+                                                _followUpTopicId ==
+                                                    topic.topicId
+                                                ? '取消选择话题'
+                                                : '继续此话题',
+                                            onPressed: () => setState(
+                                              () => _followUpTopicId =
+                                                  _followUpTopicId ==
+                                                      topic.topicId
+                                                  ? null
+                                                  : topic.topicId,
+                                            ),
+                                            icon: Icon(
+                                              _followUpTopicId == topic.topicId
+                                                  ? Icons.check_circle
+                                                  : Icons.reply_rounded,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    for (final turn in topic.turns)
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          14,
+                                          0,
+                                          14,
+                                          12,
+                                        ),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              '问：${turn.question}',
+                                              style: const TextStyle(
+                                                color: Mocha.blue,
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 3),
+                                            if (turn.answer.isNotEmpty)
+                                              _MessageMarkdown(
+                                                text: turn.answer,
+                                                subdued:
+                                                    turn.status != 'complete',
+                                              ),
+                                            if (turn.error case final error?)
+                                              Text(
+                                                error,
+                                                style: const TextStyle(
+                                                  color: Mocha.red,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                ),
+                if (_followUpTopicId != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 5),
+                    child: Text(
+                      '继续：${followUpTopic == null ? '此话题' : _topicTitle(followUpTopic)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Mocha.blue, fontSize: 11),
+                    ),
+                  ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('btw-question'),
+                        controller: _question,
+                        minLines: 1,
+                        maxLines: 3,
+                        enabled: canAct && !_sending,
+                        onChanged: (_) => setState(() {}),
+                        decoration: InputDecoration(
+                          hintText: _followUpTopicId == null
+                              ? '输入独立问题'
+                              : '继续追问此话题',
+                          border: const OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filled(
+                      tooltip: _followUpTopicId == null ? '提出问题' : '追问',
+                      onPressed:
+                          canAct &&
+                              !_sending &&
+                              _question.text.trim().isNotEmpty
+                          ? _send
+                          : null,
+                      icon: _sending
+                          ? const SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.send_rounded),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
 class _Composer extends StatelessWidget {
   const _Composer({
     required this.controller,
@@ -5598,6 +6100,18 @@ String _blockState(String state) => switch (state) {
   'error' => '失败',
   _ => state,
 };
+
+String? _quickBtwQuestion(String input) {
+  final trimmed = input.trimLeft();
+  if (trimmed.length < 2 || !trimmed.startsWith('?') || trimmed[1] == '?') {
+    return null;
+  }
+  final question = trimmed.substring(1).trim();
+  return question.isEmpty ? null : question;
+}
+
+String _imageOnlyBtwQuestion(int imageCount) =>
+    List.generate(imageCount, (index) => '<IMG id="${index + 1}"/>').join();
 
 String _formatBytes(int count) {
   if (count < 1024) return '$count B';

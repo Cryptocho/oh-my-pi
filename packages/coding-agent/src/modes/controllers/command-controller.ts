@@ -1662,15 +1662,16 @@ export class CommandController {
 
 	/** Save source settings before preparing the session for a complete relocation operation. */
 	async #withSessionMove(operation: () => Promise<boolean>): Promise<boolean> {
-		try {
-			await this.ctx.settings.flush();
-		} catch (err) {
-			this.ctx.showError(`Failed to save pending settings: ${err instanceof Error ? err.message : String(err)}`);
-			return false;
-		}
-
-		await this.ctx.prepareSessionSwitch();
-		return operation();
+		return this.ctx.withBtwSessionMove(async () => {
+			try {
+				await this.ctx.settings.flush();
+			} catch (err) {
+				this.ctx.showError(`Failed to save pending settings: ${err instanceof Error ? err.message : String(err)}`);
+				return false;
+			}
+			await this.ctx.prepareSessionSwitch({ preserveLocalBtw: true });
+			return operation();
+		});
 	}
 
 	/** Relocate the session; false means no successful move. */

@@ -34,6 +34,7 @@ import { resolveModelRoleValue } from "../../config/model-resolver";
 import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
 import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
+import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
@@ -105,6 +106,7 @@ import {
 	cfgMotionResolved,
 	cfgPasteAutoFileThreshold,
 	cfgPasteLargeMenuThreshold,
+	cfgSteeringTarget,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
 	isContinueShortcut,
@@ -223,7 +225,7 @@ const SHELL_PROMPT_OPERATOR_RE = /(?:^|\s)(?:&&|\|\||\||2>&1|[<>]{1,2})(?:\s|$)/
 const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s+\S+\s+tok\/s:\s+\S+/m;
 
 /** Commands whose handler owns the submitted draft, images included: Enter takes it out of the editor first. */
-const DETACHED_DRAFT_COMMANDS = new Set(["imagine", "goal", "tan", "omfg", "handoff", "cleanse"]);
+const DETACHED_DRAFT_COMMANDS = new Set(["imagine", "goal", "tan", "btw", "omfg", "handoff", "cleanse"]);
 
 function looksLikePastedShellPrompt(code: string): boolean {
 	const firstLine = code.split("\n", 1)[0]?.trimStart() ?? "";
@@ -244,6 +246,12 @@ function pythonCommandPrefixLength(trimmedText: string): 0 | 1 | 2 {
 	const prefixLength = trimmedText.charCodeAt(1) === 36 /* $ */ ? 2 : 1;
 	const next = trimmedText.charCodeAt(prefixLength);
 	return next === 32 || next === 9 || next === 10 || next === 13 ? prefixLength : 0;
+}
+
+/** The side question after a single leading `?`, or undefined when the draft has no such sigil. */
+function parseBtwShortcutInput(text: string): string | undefined {
+	const trimmed = text.trimStart();
+	return trimmed[0] === "?" && trimmed[1] !== "?" ? trimmed.slice(1).trim() : undefined;
 }
 
 /** Whether the draft leads with `!!` or `$$`: a shell run kept from the model. */
@@ -797,6 +805,20 @@ export class InputController {
 			this.#handleLeftAtStart();
 			return true;
 		}
+		if (empty && key.kind === "press") {
+			if (key.id === "b" && this.ctx.handlesBtwBranchKey()) {
+				void this.ctx.handleBtwBranchKey();
+				return true;
+			}
+			if (key.id === "f" && this.ctx.canFollowUpBtw()) {
+				this.ctx.handleBtwFollowUpKey();
+				return true;
+			}
+			if (key.id === "c" && this.ctx.canCopyBtw()) {
+				void this.ctx.handleBtwCopyKey();
+				return true;
+			}
+		}
 		if (km.matches(key, "app.clipboard.pasteImage")) {
 			void this.handleImagePaste();
 			return true;
@@ -893,6 +915,8 @@ export class InputController {
 			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
 			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
+			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
+			["app.btw.fold", () => this.ctx.handleBtwFoldKey()],
 			["app.agents.hub", () => this.ctx.showAgentHub({ trayFirst: true })],
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
@@ -1246,6 +1270,10 @@ export class InputController {
 			return;
 		}
 
+		if (this.ctx.hasActiveBtw() && this.ctx.handleBtwEscape()) {
+			return;
+		}
+
 		// Side-channel panels own Esc for cancellation or closing before
 		// loop mode, maintenance, or the underlying main turn.
 		// Active context maintenance owns Esc: compaction and retry backoff advertise
@@ -1377,6 +1405,10 @@ export class InputController {
 			this.ctx.composer.setText("");
 			this.ctx.isPythonMode = false;
 			this.ctx.updateEditorBorderColor();
+		} else if (this.ctx.isBtwMode) {
+			this.ctx.composer.setText("");
+			this.ctx.isBtwMode = false;
+			this.ctx.updateEditorBorderColor();
 		} else if (awaitingAsyncWork) {
 			if (!hasTurnToStop && requiresDoubleEscape && !this.#confirmWorkingEscape()) return;
 			// End the wait: the run ends now. The jobs keep running; their results
@@ -1440,10 +1472,16 @@ export class InputController {
 		if (wasComposing !== (text.trim() !== "")) this.ctx.syncIdleMaintenanceView();
 		const wasBashMode = this.ctx.isBashMode;
 		const wasPythonMode = this.ctx.isPythonMode;
+		const wasBtwMode = this.ctx.isBtwMode;
 		const trimmed = text.trimStart();
 		this.ctx.isBashMode = trimmed.startsWith("!");
 		this.ctx.isPythonMode = parsePythonCommandInput(trimmed) !== undefined;
-		if (wasBashMode !== this.ctx.isBashMode || wasPythonMode !== this.ctx.isPythonMode) {
+		this.ctx.isBtwMode = parseBtwShortcutInput(trimmed) !== undefined;
+		if (
+			wasBashMode !== this.ctx.isBashMode ||
+			wasPythonMode !== this.ctx.isPythonMode ||
+			wasBtwMode !== this.ctx.isBtwMode
+		) {
 			this.ctx.updateEditorBorderColor();
 		} else if ((this.ctx.isBashMode || this.ctx.isPythonMode) && wasExcluded !== excludedShellRun(text)) {
 			// `!` ↔ `!!` (or `$` ↔ `$$`) keeps the mode but flips whether its run reaches the model.
@@ -1614,6 +1652,7 @@ export class InputController {
 			let { text, richText } = captured;
 			const { images: inputImages, imageLinks: inputImageLinks, audios: inputAudios } = captured;
 			this.#dropSubmittedPending(submittedImages, submittedAudios);
+			const draftText = this.ctx.composer.text();
 			const armed = this.#armedBareCommand;
 			this.#armedBareCommand = undefined;
 			const armedBareCommand =
@@ -1629,6 +1668,22 @@ export class InputController {
 				text = expandEmoticons(text);
 				richText = [text];
 			}
+			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
+			const btwQuestion = parseBtwShortcutInput(text);
+			if (btwQuestion) text = `/btw ${btwQuestion}`;
+
+			// A focused BTW note takes plain drafts as follow-ups; commands and shell drafts run as usual.
+			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
+				if (text || richText?.length)
+					await this.#submitBtwFollowUp(
+						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						richText,
+						inputImages,
+						inputImageLinks,
+					);
+				return;
+			}
+
 			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
 			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
@@ -1772,6 +1827,17 @@ export class InputController {
 				}
 			}
 
+			// A `side: true` file command answers privately as /btw rather than steering main.
+			if (
+				await this.#runSideFileCommand(text, {
+					detach: () => this.#detachSideSubmission(draftText, submittedImages),
+					restore: () =>
+						restoreDetachedDraft(this.ctx.composer, richText ?? submittedText, inputImages, inputImageLinks),
+				})
+			) {
+				return;
+			}
+
 			// Handle skill commands (/skill:name [args]). Enter ⇒ steer (matches the
 			// free-text Enter semantics below); Ctrl+Enter routes through `handleFollowUp`.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
@@ -1855,6 +1921,22 @@ export class InputController {
 				// Enter already cleared the editor synchronously. A later clear here
 				// can erase the tail of an unbracketed paste arriving after Enter.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				// `steeringTarget: aside`: answer plain messages in the run's side conversation,
+				// then steer main only with what the side answer marks necessary.
+				if (
+					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+					submittedMode !== "loop" &&
+					!inputAudios?.length &&
+					!text.startsWith("/") &&
+					!isCommandDraft(text, richText) &&
+					(await this.ctx.askBtwWhileWorking({
+						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						images,
+						draft: { text, richText, imageLinks: inputImageLinks },
+					}))
+				) {
+					return;
+				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
@@ -1993,6 +2075,48 @@ export class InputController {
 		);
 	}
 
+	/** Answer a `side: true` file slash command as a /btw question. */
+	async #runSideFileCommand(text: string, draft: { detach?: () => void; restore: () => void }): Promise<boolean> {
+		const invocation = parseFileSlashInvocation(text);
+		if (!invocation || !this.ctx.fileSlashCommands.has(invocation.name)) return false;
+		const session = this.ctx.session;
+		if (session.customCommands.some(loaded => loaded.command.name === invocation.name)) return false;
+		if (isKnownSkillCommand(this.ctx, text)) return false;
+		const command = session.slashCommands.find(item => item.name === invocation.name);
+		if (!command?.side) return false;
+		let question: string;
+		try {
+			question = renderFileSlashCommand(command, invocation.args);
+		} catch (error) {
+			draft.restore();
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			return true;
+		}
+		this.ctx.composer.addToHistory(text);
+		draft.detach?.();
+		const args = invocation.args.trim();
+		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
+		return true;
+	}
+
+	/** Route a plain composer draft into the focused /btw note, returning it if no follow-up starts. */
+	async #submitBtwFollowUp(
+		text: string,
+		richText?: readonly RichTextPart[],
+		images?: ImageContent[],
+		imageLinks?: (string | undefined)[],
+	): Promise<void> {
+		this.#clearDraft();
+		if (await this.ctx.submitBtwFollowUp(text, images)) return;
+		restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+	}
+
+	/** Detach a side-command submission without clearing text typed after Enter. */
+	#detachSideSubmission(draftText: string, images: ImageContent[] | undefined): void {
+		if (this.ctx.composer.text() === draftText) this.#clearDraft();
+		else this.#dropSubmittedPending(images);
+	}
+
 	/** Put back a submission the editor reset on Enter, unless a newer draft took its place. */
 	#restoreResetSubmission(rich: RichText): void {
 		if (!this.ctx.composer.text()) this.ctx.composer.setRichText(rich);
@@ -2035,6 +2159,7 @@ export class InputController {
 		imageLinks?: (string | undefined)[],
 	): Promise<void> {
 		const target = this.ctx.viewSession;
+		const draftText = this.ctx.composer.text();
 		if (!text && !images?.length && !richText?.length) {
 			if (target.isStreaming && target.hasInterruptibleInput) {
 				const aborting = target.abort({
@@ -2063,9 +2188,17 @@ export class InputController {
 				}
 			}
 		}
-		const fileCommandName = parseSlashCommand(text)?.name;
-		const isFileSlashCommand = fileCommandName !== undefined && this.ctx.fileSlashCommands.has(fileCommandName);
-		if (text && !isFileSlashCommand && (text.startsWith("/") || isCommandDraft(text, richText))) {
+		if (
+			text &&
+			!this.#matchesBuiltinSlashCommand(text) &&
+			(await this.#runSideFileCommand(text, {
+				detach: () => this.#detachSideSubmission(draftText, images),
+				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
+			}))
+		) {
+			return;
+		}
+		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
 			this.#showMainSessionRequired();
 			// Enter took the draft; give it back so the user can return to main and send it there.
 			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
@@ -2651,11 +2784,15 @@ export class InputController {
 		admitted: () => void,
 		audios?: AudioContent[],
 	): Promise<void> {
+		const restoreSideDraft = {
+			restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
+		};
 		// Compaction first: while compacting, free text gets queued via
 		// `queueCompactionMessage`, and `/skill:*` rides the same queue so a
 		// skill typed during compaction is not lost or short-circuited through
 		// `promptCustomMessage`. The compaction-resume path re-parses the
 		// queued text into a user-attributed skill invocation before delivery.
+		// Side commands answer now instead: the queue would deliver them as a main-turn prompt.
 		// A compaction queued for the next yield holds later follow-ups the same
 		// way, so they run after it.
 		this.releaseStaleYieldCompaction();
@@ -2664,6 +2801,13 @@ export class InputController {
 			!shouldSkipHistory(text) &&
 			parseSlashCommand(text)?.name !== "secrets"
 		) {
+			if (
+				text &&
+				!this.#matchesBuiltinSlashCommand(text) &&
+				(await this.#runSideFileCommand(text, restoreSideDraft))
+			) {
+				return;
+			}
 			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText });
 			return;
 		}
@@ -2691,6 +2835,8 @@ export class InputController {
 				return;
 			}
 		}
+
+		if (text && (await this.#runSideFileCommand(text, restoreSideDraft))) return;
 
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;

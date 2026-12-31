@@ -52,6 +52,7 @@ class SessionController extends ChangeNotifier {
   List<RemoteAgent> agents = const [];
   List<RemoteTodo> todos = const [];
   List<RemoteRewindPoint> rewindPoints = const [];
+  List<RemoteBtwTopic> btwTopics = const [];
   List<RemoteOperation> operations = const [];
   List<RemoteTransientEvent> transients = const [];
   RemoteTransientEvent? _latestIrcTransient;
@@ -202,6 +203,7 @@ class SessionController extends ChangeNotifier {
     agents = const [];
     todos = const [];
     rewindPoints = const [];
+    btwTopics = const [];
     operations = const [];
     transients = const [];
     _latestIrcTransient = null;
@@ -548,6 +550,7 @@ class SessionController extends ChangeNotifier {
     agents = const [];
     todos = const [];
     rewindPoints = const [];
+    btwTopics = const [];
     operations = const [];
     transients = const [];
     _latestIrcTransient = null;
@@ -739,6 +742,7 @@ class SessionController extends ChangeNotifier {
     agents = next.agents;
     todos = next.todos;
     rewindPoints = next.rewindPoints;
+    btwTopics = next.btwTopics;
     operations = next.operations;
     transients = _retainLatestIrcTransient(
       next.transients.where(
@@ -961,6 +965,12 @@ class SessionController extends ChangeNotifier {
         ),
         ...incoming,
       ];
+    }
+    if (payload['btwTopics'] is List) {
+      btwTopics = (payload['btwTopics'] as List)
+          .whereType<Map>()
+          .map((item) => RemoteBtwTopic.fromJson(asJsonMap(item)))
+          .toList(growable: false);
     }
     if (payload['operations'] is List) {
       operations = (payload['operations'] as List)
@@ -1595,6 +1605,85 @@ class SessionController extends ChangeNotifier {
     _recoveryNeeded.clear();
     _recoveringActionIds.clear();
     _clearRecoveryQuery();
+  }
+
+  Future<void> _waitForBtwTopic(String operationId) async {
+    final targetSession = sessionId;
+    final result = Completer<void>();
+    void inspect() {
+      if (result.isCompleted) return;
+      if (_disposed || sessionId != targetSession) {
+        result.completeError(StateError('会话已切换，顺便问草稿已保留。'));
+        return;
+      }
+      final operation = operations
+          .where((item) => item.operationId == operationId)
+          .firstOrNull;
+      if (operation == null) return;
+      final topicId = operation.result?['topicId'];
+      if (topicId is String && topicId.isNotEmpty) {
+        result.complete();
+      } else if (operation.state == 'failed' ||
+          operation.state == 'cancelled' ||
+          operation.state == 'complete') {
+        result.completeError(
+          StateError(operation.message ?? '顺便问未能创建话题；草稿已保留。'),
+        );
+      }
+    }
+
+    addListener(inspect);
+    final timer = Timer(const Duration(seconds: 20), () {
+      if (!result.isCompleted) {
+        result.completeError(StateError('顺便问尚未确认创建话题；草稿已保留，没有重试。'));
+      }
+    });
+    try {
+      inspect();
+      await result.future;
+    } finally {
+      timer.cancel();
+      removeListener(inspect);
+    }
+  }
+
+  Future<String> askBtw(
+    String question, {
+    String? topicId,
+    List<String> imageTransferIds = const [],
+  }) async {
+    final text = question.trim();
+    if (text.isEmpty) throw StateError('先输入要顺便问的问题。');
+    final operationId = const Uuid().v4();
+    await sendAction(
+      {
+        'kind': 'btw',
+        'operation': topicId == null ? 'ask' : 'follow_up',
+        'operationId': operationId,
+        'topicId': ?topicId,
+        'question': text,
+        if (imageTransferIds.isNotEmpty)
+          'images': imageTransferIds
+              .map((transferId) => {'transferId': transferId})
+              .toList(growable: false),
+      },
+      imageTransferIds: imageTransferIds,
+      awaitAck: true,
+      acknowledgementLabel: '顺便问',
+    );
+    await _waitForBtwTopic(operationId);
+    return operationId;
+  }
+
+  Future<String> cancelBtw(String topicId) async {
+    final operationId = const Uuid().v4();
+    await sendAction({
+      'kind': 'btw',
+      'operation': 'cancel',
+      'operationId': operationId,
+      'topicId': topicId,
+    });
+    return operationId;
   }
 
   Future<String> compact({String? mode, String? focus}) async {

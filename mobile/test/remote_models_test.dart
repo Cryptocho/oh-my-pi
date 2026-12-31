@@ -230,6 +230,20 @@ void main() {
             'navigable': true,
           },
         ],
+        'btwTopics': [
+          {
+            'topicId': 'topic-1',
+            'title': '解释这段代码',
+            'status': 'complete',
+            'turns': [
+              {
+                'question': '这段代码做什么？',
+                'answer': '它读取配置并返回结果。',
+                'status': 'complete',
+              },
+            ],
+          },
+        ],
         'operations': [
           {
             'operationId': 'operation-1',
@@ -237,6 +251,14 @@ void main() {
             'state': 'complete',
             'message': '上下文压缩已完成',
             'actor': {'name': '小林手机'},
+          },
+          {
+            'operationId': 'operation-btw',
+            'kind': 'btw',
+            'state': 'complete',
+            'message': '顺便问已完成',
+            'actor': {'name': '小林手机'},
+            'result': {'topicId': 'topic-1'},
           },
           {
             'operationId': 'tree-1',
@@ -286,11 +308,18 @@ void main() {
       expect(snapshot.branchRevision, 7);
       expect(snapshot.rewindPoints.single.pointId, 'point-1');
       expect(snapshot.rewindPoints.single.navigable, isTrue);
+      expect(snapshot.btwTopics.single.turns.single.answer, '它读取配置并返回结果。');
       expect(
         snapshot.operations
             .firstWhere((operation) => operation.operationId == 'operation-1')
             .kind,
         'compact',
+      );
+      expect(
+        snapshot.operations
+            .firstWhere((operation) => operation.operationId == 'operation-btw')
+            .result?['topicId'],
+        'topic-1',
       );
       expect(
         snapshot.operations

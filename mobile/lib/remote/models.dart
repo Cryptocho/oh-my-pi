@@ -65,6 +65,7 @@ class InstanceStatus {
     this.contextUsed,
     this.contextLimit,
     this.tokenRate,
+    this.steeringTarget,
     this.subagentCount,
     this.gitBranch,
     this.gitStatus,
@@ -90,6 +91,7 @@ class InstanceStatus {
   final int? contextUsed;
   final int? contextLimit;
   final double? tokenRate;
+  final String? steeringTarget;
   final int? subagentCount;
   final String? gitBranch;
   final GitStatus? gitStatus;
@@ -118,6 +120,11 @@ class InstanceStatus {
     contextUsed: json['contextUsed'] as int?,
     contextLimit: json['contextLimit'] as int?,
     tokenRate: _double(json, 'tokenRate'),
+    steeringTarget: switch (json['steeringTarget']) {
+      'steer' => 'steer',
+      'aside' => 'aside',
+      _ => null,
+    },
     subagentCount: json['subagentCount'] as int?,
     gitBranch: json['gitBranch'] as String?,
     gitStatus: json['gitStatus'] is Map
@@ -160,6 +167,7 @@ class InstanceStatus {
     if (contextUsed != null) 'contextUsed': contextUsed,
     if (contextLimit != null) 'contextLimit': contextLimit,
     if (tokenRate != null) 'tokenRate': tokenRate,
+    if (steeringTarget != null) 'steeringTarget': steeringTarget,
     if (subagentCount != null) 'subagentCount': subagentCount,
     if (gitBranch != null) 'gitBranch': gitBranch,
     if (gitStatus != null) 'gitStatus': gitStatus!.toJson(),
@@ -1030,6 +1038,48 @@ class RemoteRewindPoint {
   );
 }
 
+class RemoteBtwTurn {
+  const RemoteBtwTurn({
+    required this.question,
+    required this.answer,
+    required this.status,
+    this.error,
+  });
+
+  final String question;
+  final String answer;
+  final String status;
+  final String? error;
+
+  factory RemoteBtwTurn.fromJson(JsonMap json) => RemoteBtwTurn(
+    question: _string(json, 'question'),
+    answer: _string(json, 'answer'),
+    status: _string(json, 'status'),
+    error: json['error'] is String ? json['error']! as String : null,
+  );
+}
+
+class RemoteBtwTopic {
+  const RemoteBtwTopic({
+    required this.topicId,
+    required this.title,
+    required this.status,
+    required this.turns,
+  });
+
+  final String topicId;
+  final String? title;
+  final String status;
+  final List<RemoteBtwTurn> turns;
+
+  factory RemoteBtwTopic.fromJson(JsonMap json) => RemoteBtwTopic(
+    topicId: _string(json, 'topicId'),
+    title: json['title'] is String ? json['title']! as String : null,
+    status: _string(json, 'status'),
+    turns: _maps(json['turns']).map(RemoteBtwTurn.fromJson).toList(),
+  );
+}
+
 class RemoteOperation {
   const RemoteOperation({
     required this.operationId,
@@ -1264,6 +1314,7 @@ class RemoteSnapshot {
     this.ask,
     this.goal,
     this.rewindPoints = const [],
+    this.btwTopics = const [],
     this.operations = const [],
     this.compactModes = const [],
     this.branchSummaryEnabled,
@@ -1292,6 +1343,7 @@ class RemoteSnapshot {
   final RemoteAsk? ask;
   final RemoteGoal? goal;
   final List<RemoteRewindPoint> rewindPoints;
+  final List<RemoteBtwTopic> btwTopics;
   final List<RemoteOperation> operations;
   final List<String> compactModes;
   final bool? branchSummaryEnabled;
@@ -1328,6 +1380,7 @@ class RemoteSnapshot {
     rewindPoints: _maps(json['rewindPoints'])
         .map(RemoteRewindPoint.fromJson)
         .toList(),
+    btwTopics: _maps(json['btwTopics']).map(RemoteBtwTopic.fromJson).toList(),
     operations: _maps(json['operations'])
         .map(RemoteOperation.fromJson)
         .toList(),

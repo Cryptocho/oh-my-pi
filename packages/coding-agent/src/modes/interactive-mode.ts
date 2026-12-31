@@ -262,6 +262,7 @@ import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "./view-model/chrome/shared";
 import { isKnownSkillCommand } from "./skill-command";
+import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import type {
 	AgentHubOpenOptions,
 	AssistantView,
@@ -858,6 +859,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	bashRun: ExecRun | undefined = undefined;
 	pythonRun: ExecRun | undefined = undefined;
 	isPythonMode = false;
+	isBtwMode = false;
 	streaming: AssistantView | undefined = undefined;
 	streamingMessage: AssistantMessage | undefined = undefined;
 	lastAssistantUsage: Usage | undefined = undefined;
@@ -1350,6 +1352,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	mcpManager?: MCPManager;
 	readonly #toolUiContextSetter: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	#fireworks: OverlayHandle | undefined;
+	readonly #btwController: BtwController;
+	readonly #remoteMainBtwController: BtwController;
 	readonly #tanCommandController: TanCommandController;
 	readonly #omfgController: OmfgController;
 	readonly #cleanseController: CleanseCommandController;
@@ -1854,6 +1858,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 
 		this.#uiHelpers = new UiHelpers(this);
+		this.#btwController = new BtwController(this);
+		this.#remoteMainBtwController = new BtwController(this, { remoteMain: true, remoteOnly: true });
 		this.#tanCommandController = new TanCommandController(this);
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
@@ -1917,8 +1923,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.composer.setAddressee(id => (this.isAddressable(id) ? this.#fleet.addressee(id) : undefined));
 		this.#effect(() => this.composer.setPlaceholder(this.#composerHint()));
 		this.#effect(() => this.composer.setNativePlaceholder(this.#nativeComposerPlaceholder()));
-		// A tangent or a draft skipping the waiting ask changes the composer's role and chip.
+		// A /btw note, tangent or draft skipping the waiting ask changes the composer's role and chip.
 		this.#effect(() => {
+			this.#btwController.isFocused();
 			this.#tangents.focused();
 			this.#extensionUiController.composerAsk();
 			untrack(() => this.syncComposerState());
@@ -2337,6 +2344,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
 			disposeSession: async reason => {
+				await this.#btwController.dispose();
+				await this.#remoteMainBtwController.dispose();
 				await this.session.dispose({
 					reason,
 				});
@@ -2526,6 +2535,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
 
 		this.#eventBusUnsubscribers.push(
+			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
+			// abandoned without `agent_end` must not carry into this one.
+			this.session.subscribeRunState(state => {
+				if (state === "running") this.#btwController.beginWorkingRun();
+			}),
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
@@ -2533,6 +2547,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
+					// A side topic hands unjudged messages back when its main run closes.
+					if (!this.session.isRunActive)
+						this.#btwController.endWorkingSpan(
+							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
+						);
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
@@ -3307,6 +3326,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.clearOptimisticUserMessage();
 		this.#clearSubmissionRow();
 		this.rebuildChatFromMessages();
+		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
 		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
@@ -3542,7 +3562,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	updateEditorBorderColor(): void {
 		const accentEnabled = !isSettingsInitialized() || cfgStatusLineSessionAccent.get(settings) !== false;
 		const sessionName = accentEnabled ? this.sessionManager.getSessionName() : undefined;
-		const inputMode = this.isBashMode ? "bash" : this.isPythonMode ? "python" : undefined;
+		const inputMode = this.isBashMode ? "bash" : this.isPythonMode ? "python" : this.isBtwMode ? "btw" : undefined;
 		const color = composerBorderColor({
 			inputMode,
 			vimMode: this.composer.vimMode(),
@@ -3573,7 +3593,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				? { shell: { kind: "bash", excluded: draft.startsWith("!!") } }
 				: this.isPythonMode
 					? { shell: { kind: "python", excluded: draft.startsWith("$$") } }
-					: {}),
+					: this.isBtwMode
+						? { shell: { kind: "btw", excluded: false } }
+						: {}),
+			...(untrack(() => this.isBtwFocused) ? { btw: true } : {}),
 			...(tangent !== undefined ? { tangent } : {}),
 			...(viewing ? { viewing } : {}),
 			...(untrack(() => this.#extensionUiController.composerAsk()) === "skip" ? { skipsAsk: true } : {}),
@@ -3670,9 +3693,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
-	/** Tern's empty-composer text: the ask above, the focused subagent, else the session title in italics. */
+	/** Tern's empty-composer text: /btw, the ask above, the focused subagent, else the session title in italics. */
 	#nativeComposerPlaceholder(): TspText | undefined {
 		this.#composerHintRevision();
+		if (this.isBtwFocused) return "Ask about this…";
 		const tangent = this.#tangents.focused();
 		if (tangent !== undefined) return `Message ${tangent}`;
 		if (this.#extensionUiController.composerAsk()) return NATIVE_ASK_PLACEHOLDER;
@@ -3744,6 +3768,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// `renderSessionContext` clears `pendingTools`: restore the in-flight entries so deltas route into them.
 		for (const [id, tool] of livePendingTools) this.pendingTools.set(id, tool);
 		this.#eventController.reconcileReadGroupAfterRebuild();
+		void this.#btwController.placeNotes();
 		// Before its `message_start`, the just-submitted message lives only in the optimistic row (#2372).
 		this.#replayOptimisticUserMessage();
 	}
@@ -5576,6 +5601,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Bring transcript-anchored state in line with a transcript just replayed or cut in place. */
 	#reconcileWithTranscript(): void {
+		void this.#btwController.placeNotes();
 		this.syncRetryHintRow();
 		// A switch or tree move that changes the transcript strands a `/compact` queued for the old position.
 		this.#inputController.releaseStaleYieldCompaction();
@@ -5841,6 +5867,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				answerAsk: (askId, answers) => this.#extensionUiController.answerRemoteAsk(askId, answers),
 				getAgents: () => (this.#remoteAgentSnapshot ??= this.#remoteAgentSummaries()),
 				getSubagentCount: () => AgentRegistry.global().listVisibleTo(MAIN_AGENT_ID).length,
+				getBtwTopics: topicIds => this.#remoteMainBtwController.remoteTopics(topicIds),
+				startBtw: (question, topicId, signal, images) =>
+					this.#remoteMainBtwController.startRemote(question, topicId, signal, images),
+				cancelBtw: topicId => this.#remoteMainBtwController.cancelRemote(topicId),
+				subscribeBtw: listener => this.#remoteMainBtwController.subscribeRemote(listener),
 				getCompactModes: () => COMPACT_MODES.map(mode => mode.name),
 				isBranchSummaryEnabled: () => cfgBranchSummaryEnabled.get(this.settings),
 				getGitBranch: () => this.statusLine.cachedGitBranch(),
@@ -6025,15 +6056,18 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 	}
 
-	/** End the session-bound side requests (`/omfg`, `/cleanse`). */
-	async #disposeSideRequests(): Promise<void> {
+	/** End the session-bound side requests; a move's BTW gate disposes local BTW only after success. */
+	async #disposeSideRequests(options: { preserveLocalBtw?: boolean } = {}): Promise<void> {
+		const requests = [this.#remoteMainBtwController.dispose()];
+		if (!options.preserveLocalBtw) requests.push(this.#btwController.dispose());
+		await Promise.all(requests);
 		this.#omfgController.dispose();
 		this.#cleanseController.dispose();
 	}
 
-	async prepareSessionSwitch(): Promise<void> {
+	async prepareSessionSwitch(options?: { preserveLocalBtw?: boolean }): Promise<void> {
 		this.#clearJudgmentBatchProgress();
-		await this.#disposeSideRequests();
+		await this.#disposeSideRequests(options);
 		this.clearPinnedError();
 	}
 
@@ -6116,6 +6150,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (err) {
 			this.showWarning(`Worktree not created: ${errorMessage(err)}`);
 		}
+	}
+
+	withBtwSessionMove(operation: () => Promise<boolean>): Promise<boolean> {
+		return this.#btwController.withSessionMove(operation);
 	}
 
 	handleRenameCommand(title: string): Promise<void> {
@@ -6471,12 +6509,28 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#tanCommandController.start(work, images);
 	}
 
+	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
+		return this.#btwController.start(question, images, title);
+	}
+
+	hasActiveBtw(): boolean {
+		return this.#btwController.hasActiveRequest();
+	}
+
+	handleBtwEscape(): boolean {
+		return this.#btwController.handleEscape();
+	}
+
 	focusAsk(): boolean {
 		return this.#extensionUiController.focusAsk();
 	}
 
 	cancelAsk(): boolean {
 		return this.#extensionUiController.cancelAsk();
+	}
+
+	get isBtwFocused(): boolean {
+		return this.#btwController.isFocused();
 	}
 
 	get tangentFocus(): string | undefined {
@@ -6493,6 +6547,72 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	dispatchTangent(work: string, start: number): TanDispatch {
 		return this.#tangents.dispatch(work, start);
+	}
+
+	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
+		return this.#btwController.submitFollowUp(question, images);
+	}
+
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
+		return this.#btwController.askWhileWorking(message);
+	}
+
+	canBranchBtw(): boolean {
+		return this.#btwController.canBranch();
+	}
+
+	/** Reserves plain `b` only after /btw has a completed branch action to handle. */
+	handlesBtwBranchKey(): boolean {
+		return this.#btwController.handlesBranchKey();
+	}
+
+	handleBtwBranchKey(): Promise<boolean> {
+		return this.#btwController.handleBranch();
+	}
+
+	canCopyBtw(): boolean {
+		return this.#btwController.canCopy();
+	}
+
+	handleBtwCopyKey(): Promise<boolean> {
+		return this.#btwController.handleCopy();
+	}
+
+	canFollowUpBtw(): boolean {
+		return this.#btwController.canFollowUp();
+	}
+
+	handleBtwFollowUpKey(): boolean {
+		return this.#btwController.handleFollowUp();
+	}
+
+	handleBtwInjectKey(): boolean {
+		return this.#btwController.handleInject();
+	}
+
+	handleBtwFoldKey(): boolean {
+		return this.#btwController.handleFoldKey();
+	}
+
+	async handleBtwBranch(
+		question: string,
+		assistantMessage: AssistantMessage,
+		leafId: string,
+		sessionId: string,
+		images?: ImageContent[],
+	): Promise<void> {
+		try {
+			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			if (result.cancelled) return;
+			await this.#disposeSideRequests();
+			await this.renderInitialMessages({ clearTerminalHistory: true });
+			this.updateEditorBorderColor();
+			this.showStatus(
+				result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
+			);
+		} catch (error) {
+			this.showError(`Cannot branch /btw: ${errorMessage(error)}`);
+		}
 	}
 
 	handleOmfgCommand(complaint: string): Promise<void> {

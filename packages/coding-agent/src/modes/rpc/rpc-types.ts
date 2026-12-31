@@ -38,6 +38,7 @@ import type { LivePhase } from "../view-model/apps/live-visualizer";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
+import type { BtwHistoryRecord } from "../../session/btw-history";
 import type { StatusFacts } from "../../ui/status/facts";
 import type { EffectiveStatusSettings } from "../../ui/status/segments";
 import type { DashboardReportRange, RemoteDashboardReport, RemoteUsageReport } from "../../remote/report-provider";
@@ -226,7 +227,12 @@ export type RpcCommand =
 			cursor: number;
 			suggestion: string;
 			accepted: boolean;
-	  };
+	  }
+
+	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
+	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean }
+	| { id?: string; type: "btw_cancel"; recordId?: string }
+	| { id?: string; type: "get_btw_history" };
 
 // ============================================================================
 // RPC State
@@ -864,8 +870,37 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "predict_word"; success: true; data: { suffix: string | null } }
 	| { id?: string; type: "response"; command: "predict_word_feedback"; success: true }
 
+	// Side questions (/btw)
+	| { id?: string; type: "response"; command: "btw"; success: true; data: { record: RpcBtwHistoryRecord } }
+	| { id?: string; type: "response"; command: "btw_cancel"; success: true; data: { cancelled: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_btw_history";
+			success: true;
+			data: { records: readonly RpcBtwHistoryRecord[] };
+	  }
+
 	// Error response (any command can fail); `code` is an optional machine-readable reason.
 	| { id?: string; type: "response"; command: string; success: false; error: string; code?: string };
+
+/** A BTW topic as sent to RPC hosts. The TUI-only title is not included on the wire. */
+export type RpcBtwHistoryRecord = Omit<BtwHistoryRecord, "title">;
+
+/** Text appended to the running side question's latest answer. */
+export interface RpcBtwDeltaFrame {
+	type: "btw_delta";
+	recordId: string;
+	delta: string;
+}
+
+/** Full record snapshot on every lifecycle change. */
+export interface RpcBtwRecordFrame {
+	type: "btw_record";
+	record: RpcBtwHistoryRecord;
+	/** Steering prompt from a completed turn's `<inject>` block. */
+	inject?: string;
+}
 
 // ============================================================================
 // Subagent Events (stdout)

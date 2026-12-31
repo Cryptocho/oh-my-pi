@@ -1312,6 +1312,31 @@ export interface PromptPresetChangedEvent {
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
 export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ImagineModeChangedEvent | FastModeChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent | PromptPresetChangedEvent;
 
+/** One side-question turn. */
+export interface BtwTurn {
+	question: string;
+	answer: string;
+	status: "running" | "complete" | "cancelled" | "error" | "interrupted";
+	createdAt: number;
+	updatedAt: number;
+	images?: ImageContent[];
+	error?: string;
+}
+
+/** Persisted BTW topic without its TUI-only title. */
+export interface BtwHistoryRecord {
+	id: string;
+	question: string;
+	answer: string;
+	status: "running" | "complete" | "cancelled" | "error" | "interrupted";
+	createdAt: number;
+	updatedAt: number;
+	leafId: string | null;
+	images?: ImageContent[];
+	error?: string;
+	followUps?: BtwTurn[];
+}
+
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {
 	type: "ready";
@@ -1477,6 +1502,21 @@ export interface DictationEndEvent {
 	captureId: string;
 	text: string;
 	error?: string;
+}
+
+/** Text appended to the running side question's latest answer. */
+export interface BtwDeltaEvent {
+	type: "btw_delta";
+	recordId: string;
+	delta: string;
+}
+
+/** Full BTW topic snapshot on start, settlement and history-changing state transitions. */
+export interface BtwRecordEvent {
+	type: "btw_record";
+	record: BtwHistoryRecord;
+	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it. */
+	inject?: string;
 }
 
 /** Output of a builtin slash command. */
@@ -1720,7 +1760,7 @@ export interface RpcResponse {
 }
 
 /** Unsolicited outbound frame, discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ControlOpenStateEvent | ControlRequestsUpdateEvent | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ControlOpenStateEvent | ControlRequestsUpdateEvent | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcNotification;
@@ -2140,6 +2180,29 @@ export interface PredictWordFeedbackParams {
 	accepted: boolean;
 }
 
+export interface BtwParams {
+	question: string;
+	recordId?: string;
+	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting. */
+	inject?: boolean;
+}
+
+export interface BtwResult {
+	record: BtwHistoryRecord;
+}
+
+export interface BtwCancelParams {
+	recordId?: string;
+}
+
+export interface BtwCancelResult {
+	cancelled: boolean;
+}
+
+export interface GetBtwHistoryResult {
+	records: BtwHistoryRecord[];
+}
+
 /** Every RPC command's parameters and successful response `data`. */
 export interface RpcWireCommands {
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
@@ -2224,4 +2287,7 @@ export interface RpcWireCommands {
 	logout: { params: LogoutParams; result: LogoutResult };
 	predict_word: { params: PredictWordParams; result: PredictWordResult };
 	predict_word_feedback: { params: PredictWordFeedbackParams; result: undefined };
+	btw: { params: BtwParams; result: BtwResult };
+	btw_cancel: { params: BtwCancelParams; result: BtwCancelResult };
+	get_btw_history: { params: undefined; result: GetBtwHistoryResult };
 }

@@ -99,10 +99,11 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
+import { cfgBtwInject, cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
+import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
@@ -469,6 +470,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"predict_word",
 	"live_start",
 	"live_connect",
+	"btw_cancel",
 	"abort_branch_summary",
 ]);
 
@@ -1834,6 +1836,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
+	const btw = new RpcBtwController(session, output);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
 	setRemoteGoalAction?.((action, context) => goalController.handleRemoteAction(action, context));
@@ -2279,6 +2282,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		): Promise<T> =>
 			withSessionChange(async () => {
 				await stopDictationForSessionChange();
+				await btw.close();
 				await goalController.beginSessionChange();
 				using runEnd = watchRunEnd(session);
 				let result: T | undefined;
@@ -2354,6 +2358,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 */
 	const disposeAndExit = async (): Promise<never> => {
 		try {
+			// The process ends regardless; report an unsaved side answer instead of skipping disposal.
+			await btw.close().catch(btwError => {
+				const message = toError(btwError).message;
+				logger.error(message);
+				output({ type: "notice", level: "error", message, source: "btw-history" });
+			});
 			// Close the realtime call (microphone, socket) before the session it delegates into.
 			dictationBridge.dispose();
 			await liveBridge.stop();
@@ -2766,6 +2776,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				// Validate the target before stopping dictation or changing the goal continuation.
 				await stopDictationForSessionChange();
+				await btw.close();
 				await goalController.beginSessionChange();
 				using runEnd = watchRunEnd(session);
 				let result: RpcSessionChangeResult | undefined;
@@ -2813,6 +2824,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Held from the first await to the response, as a session change holds it.
 				const releaseSettle = settleWatcher.hold();
 				try {
+					await btw.close();
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
 					await goalController.beginSessionChange();
 					let result: NavigateTreeResult;
@@ -2873,6 +2885,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const target = await findRpcOpenSessionTarget(session, command);
 				await stopDictationForSessionChange();
 				const fileBeforeOpen = session.sessionFile;
+				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcOpenSessionResult | undefined;
 				try {
@@ -3706,6 +3719,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				return success(id, "predict_word_feedback");
 			}
+
+			case "btw": {
+				const record = await btw.ask(
+					command.question,
+					command.recordId,
+					typeof command.inject === "boolean" ? command.inject : cfgBtwInject.get(session.settings),
+				);
+				return success(id, "btw", { record });
+			}
+
+			case "btw_cancel":
+				return success(id, "btw_cancel", { cancelled: btw.cancel(command.recordId) });
+
+			case "get_btw_history":
+				return success(id, "get_btw_history", { records: await btw.history() });
 
 			default: {
 				const unknownCommand = command as { type: string };
