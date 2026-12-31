@@ -254,10 +254,7 @@ import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-
 import { OAuthManualInputManager } from "./oauth-manual-input";
 import { formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
-import {
-	getInspectableSubagentCount,
-	getRunningSubagentBadgeAgentIds,
-} from "./view-model/overlays/running-subagent-badge";
+import { getRunningSubagentBadgeAgentIds } from "./view-model/overlays/running-subagent-badge";
 import { getSubagentTreeRefs } from "./agent-hub-runtime";
 import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
@@ -1573,7 +1570,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #wordCompletion = new WordCompletionProvider(textPredictionBackend);
 	/** Bumped when state the composer hint reads may have changed. */
 	readonly #composerHintRevision = signal(0);
-	/** Agents the hub can show, running or not. */
+	/** Current-session subagents the Agent Hub can inspect, running or not. */
 	#inspectableSubagentCount = 0;
 	#agentRegistryUnsubscribe?: () => void;
 	#agentRegistrySubscriptionTarget?: AgentHubRegistry;
@@ -3657,7 +3654,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#runningSubagentCount = agentIds.length;
 			this.#composerHintRevision.set(this.#composerHintRevision.peek() + 1);
 		}
-		const inspectable = getInspectableSubagentCount(registry);
+		const inspectable = treeRefs.length;
 		const inspectableChanged = inspectable !== this.#inspectableSubagentCount;
 		this.#inspectableSubagentCount = inspectable;
 		const agentsChanged = this.statusLine.setRunningSubagents(agentIds);
