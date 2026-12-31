@@ -508,6 +508,22 @@ class _SessionPageState extends State<SessionPage> {
         child: Wrap(
           children: [
             ListTile(
+              leading: const Icon(Icons.file_upload_outlined),
+              title: const Text('上传本地文件（含 ZIP）'),
+              subtitle: Text(
+                _session.isOwner
+                    ? '发送时保存到电脑所有者的 ~/Downloads'
+                    : '发送时作为会话附件上传到电脑',
+              ),
+              onTap: () => Navigator.pop(context, 'phone'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_open_rounded),
+              title: const Text('引用电脑项目文件'),
+              subtitle: const Text('只引用当前项目中的文件，不上传'),
+              onTap: () => Navigator.pop(context, 'computer'),
+            ),
+            ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('从相册选择'),
               onTap: () => Navigator.pop(context, 'gallery'),
@@ -516,16 +532,6 @@ class _SessionPageState extends State<SessionPage> {
               leading: const Icon(Icons.camera_alt_outlined),
               title: const Text('拍摄照片'),
               onTap: () => Navigator.pop(context, 'camera'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.folder_open_rounded),
-              title: const Text('选择电脑文件'),
-              onTap: () => Navigator.pop(context, 'computer'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.phone_android_rounded),
-              title: const Text('选择手机文件'),
-              onTap: () => Navigator.pop(context, 'phone'),
             ),
           ],
         ),
@@ -679,14 +685,14 @@ class _SessionPageState extends State<SessionPage> {
 
   Future<void> _selectPhoneFilesUnlocked() async {
     if (!_session.loaded || _session.stale || !_session.canControl) {
-      _message('会话同步完成且拥有控制权后才能选择手机文件。');
+      _message('会话同步完成且拥有控制权后才能上传本地文件。');
       return;
     }
     final target = _sessionId;
     try {
       final selected = await FilePicker.pickFiles(
         type: FileType.any,
-        dialogTitle: '选择手机文件',
+        dialogTitle: '选择要上传的文件',
       );
       if (!mounted || target != _sessionId || _sending || selected.isEmpty) {
         return;
@@ -795,7 +801,7 @@ class _SessionPageState extends State<SessionPage> {
       ];
       if (feedback.isNotEmpty) _message(feedback.join('；'));
     } catch (_) {
-      if (mounted && target == _sessionId) _message('无法读取所选手机文件');
+      if (mounted && target == _sessionId) _message('无法读取所选文件');
     }
   }
 

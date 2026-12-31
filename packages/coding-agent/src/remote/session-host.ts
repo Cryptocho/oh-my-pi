@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
@@ -1992,21 +1993,29 @@ async function removeRemoteFiles(paths: readonly string[]): Promise<void> {
 async function prepareRemoteFileMentions(
 	session: AgentSession,
 	files: readonly RemoteFile[],
+	isOwner: boolean,
 ): Promise<PreparedRemoteFiles> {
 	if (files.length === 0) return { messages: [], paths: [] };
-	const localRoot = path.resolve(
-		resolveLocalRoot({
-			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
-			getSessionId: () => session.sessionManager.getSessionId(),
-		}),
-	);
-	await fs.mkdir(localRoot, { recursive: true, mode: 0o700 });
-	const realRoot = await fs.realpath(localRoot);
-	const uploadDirectory = path.join(realRoot, "remote-uploads");
-	await fs.mkdir(uploadDirectory, { recursive: true, mode: 0o700 });
-	const realUploadDirectory = await fs.realpath(uploadDirectory);
-	if (!isWithinDirectory(realRoot, realUploadDirectory)) {
-		throw new Error("Remote attachment storage must stay inside the session artifact directory.");
+	let uploadDirectory: string;
+	if (isOwner) {
+		uploadDirectory = path.join(os.homedir(), "Downloads");
+		await fs.mkdir(uploadDirectory, { recursive: true, mode: 0o700 });
+	} else {
+		const localRoot = path.resolve(
+			resolveLocalRoot({
+				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+				getSessionId: () => session.sessionManager.getSessionId(),
+			}),
+		);
+		await fs.mkdir(localRoot, { recursive: true, mode: 0o700 });
+		const realRoot = await fs.realpath(localRoot);
+		uploadDirectory = path.join(realRoot, "remote-uploads");
+		await fs.mkdir(uploadDirectory, { recursive: true, mode: 0o700 });
+		const realUploadDirectory = await fs.realpath(uploadDirectory);
+		if (!isWithinDirectory(realRoot, realUploadDirectory)) {
+			throw new Error("Remote attachment storage must stay inside the session artifact directory.");
+		}
+		uploadDirectory = realUploadDirectory;
 	}
 
 	const messages: AgentMessage[] = [];
@@ -2014,9 +2023,22 @@ async function prepareRemoteFileMentions(
 	try {
 		for (const file of files) {
 			const name = safeRemoteFileName(file.name);
-			const filePath = path.join(realUploadDirectory, `${randomUUID()}-${name}`);
+			const extension = path.extname(name);
+			const stem = extension ? name.slice(0, -extension.length) : name;
+			const prefix = isOwner ? "" : `${randomUUID()}-`;
+			let filePath: string;
+			let handle: fs.FileHandle;
+			for (let collision = 0; ; collision++) {
+				const candidateName = collision === 0 ? name : `${stem} (${collision})${extension}`;
+				filePath = path.join(uploadDirectory, `${prefix}${candidateName}`);
+				try {
+					handle = await fs.open(filePath, "wx", 0o600);
+					break;
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				}
+			}
 			try {
-				const handle = await fs.open(filePath, "wx", 0o600);
 				paths.push(filePath);
 				try {
 					await handle.writeFile(file.bytes);
@@ -2201,7 +2223,7 @@ async function applyRemoteAction(
 	};
 	const sender = sanitizeDisplayLine(actor.name);
 	const preparedFiles = action.files?.length
-		? await prepareRemoteFileMentions(session, action.files)
+		? await prepareRemoteFileMentions(session, action.files, authorization?.isOwner === true)
 		: { messages: [], paths: [] };
 	if (authorization && !authorization.isAuthorized()) {
 		await removeRemoteFiles(preparedFiles.paths);
