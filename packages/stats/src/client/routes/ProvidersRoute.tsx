@@ -10,7 +10,15 @@ import {
 	getProviderWeeklyValueStats,
 	type ProviderRosterEntry,
 } from "../api";
-import { formatCompact, formatCost, formatEstimatedCost, formatPercent, formatRelativeTime } from "../data/formatters";
+import {
+	formatCompact,
+	formatCost,
+	formatElapsed,
+	formatEstimatedCost,
+	formatPercent,
+	formatRelativeTime,
+} from "../data/formatters";
+import { hourlyQuotaConsumption, type HourlyQuotaConsumptionPoint } from "../data/hourly-quota";
 import { useQuery, type QueryResult } from "../data/query";
 import type {
 	CodexFullRateStats,
@@ -349,6 +357,7 @@ function WeeklyQuotaEstimates({
 	const rangeLabel = PROVIDER_WINDOW_RANGE_LABELS[range];
 	const rangePhrase = range === "all" ? rangeLabel : `the ${rangeLabel}`;
 	const visibleQuery = query.stale ? { ...query, data: null } : query;
+	const codexWeekly = provider === "openai-codex";
 	return (
 		<div
 			style={{
@@ -370,7 +379,7 @@ function WeeklyQuotaEstimates({
 						);
 					}
 					return (
-						<div className="stack" style={{ gap: 8 }}>
+						<div className="stack" style={{ gap: 16 }}>
 							{windows.map(item => {
 								const estimate = item.resetUsage;
 								return (
@@ -378,27 +387,66 @@ function WeeklyQuotaEstimates({
 										key={`${item.accountKey}:${item.windowKey}`}
 										style={{
 											display: "grid",
-											gridTemplateColumns: "minmax(0, 1fr) auto",
-											gap: "2px 12px",
-											alignItems: "baseline",
+											gap: 10,
 										}}
 									>
-										<strong style={{ fontSize: 12, fontWeight: 550 }}>{item.windowLabel}</strong>
-										<span className="dim" style={{ fontSize: 11, textAlign: "right" }}>
-											{item.accountLabel}
-										</span>
-										<span className="dim" style={{ fontSize: 12, gridColumn: "1 / -1" }}>
-											{estimate === undefined ? (
-												`Not enough weekly quota history to estimate usage for ${rangePhrase}.`
-											) : (
-												<>
-													Average daily {formatPercent(estimate.perDay)} of weekly quota/day · Utilization{" "}
-													{formatPercent(estimate.utilization)} · Unused at resets{" "}
-													{formatPercent(estimate.unusedAtResets)} (total lost) · {estimate.cycles}{" "}
-													completed {estimate.cycles === 1 ? "cycle" : "cycles"}
-												</>
-											)}
-										</span>
+										<div
+											style={{
+												display: "flex",
+												alignItems: "baseline",
+												justifyContent: "space-between",
+												gap: 12,
+												flexWrap: "wrap",
+											}}
+										>
+											<strong style={{ fontSize: 13, fontWeight: 550 }}>{item.windowLabel}</strong>
+											<span className="dim" style={{ fontSize: 11 }}>
+												{item.accountLabel}
+											</span>
+										</div>
+										{estimate === undefined ? (
+											<div className="dim" style={{ fontSize: 12 }}>
+												Not enough weekly quota history to estimate usage for {rangePhrase}.
+											</div>
+										) : !codexWeekly ? (
+											<div className="dim" style={{ fontSize: 12 }}>
+												Average daily {formatPercent(estimate.perDay)} of weekly quota/day · Utilization{" "}
+												{formatPercent(estimate.utilization)} · Unused at resets{" "}
+												{formatPercent(estimate.unusedAtResets)} (total lost) · {estimate.cycles} completed{" "}
+												{estimate.cycles === 1 ? "cycle" : "cycles"}
+											</div>
+										) : (
+											<StatGrid min={185}>
+												<Stat
+													label="Average daily quota consumption"
+													value={formatPercent(estimate.perDay)}
+													hint={`of weekly quota / day · ${rangeLabel}`}
+													title="Observed weekly-quota consumption divided by the selected number of days."
+												/>
+												<Stat
+													label="Utilization"
+													value={formatPercent(estimate.utilization)}
+													hint="against time-proportional quota"
+												/>
+												<Stat
+													label="Unused at resets"
+													value={formatPercent(estimate.unusedAtResets)}
+													hint="total weekly quota forfeited"
+												/>
+												<Stat
+													label="Completed cycles"
+													value={formatCompact(estimate.cycles)}
+													hint="observed quota resets"
+												/>
+											</StatGrid>
+										)}
+										{codexWeekly && (
+											<HourlyQuotaChart
+												points={item.points}
+												pointsDownsampled={item.pointsDownsampled}
+												range={range}
+											/>
+										)}
 									</div>
 								);
 							})}
@@ -407,6 +455,108 @@ function WeeklyQuotaEstimates({
 				}}
 			</QueryView>
 		</div>
+	);
+}
+
+function HourlyQuotaChart({
+	points,
+	pointsDownsampled = false,
+	range,
+}: {
+	points: UsageWindowSeries["points"];
+	pointsDownsampled?: boolean;
+	range: ProviderWindowRange;
+}) {
+	const hourly = hourlyQuotaConsumption(points);
+	const observed = hourly.filter(point => point.consumedFraction !== null);
+	const rangeLabel = PROVIDER_WINDOW_RANGE_LABELS[range];
+	if (pointsDownsampled) {
+		return (
+			<EmptyState
+				title="Hourly detail unavailable for this range"
+				hint="The quota history was downsampled to keep the dashboard responsive. Choose a shorter range for hourly values."
+			/>
+		);
+	}
+	if (observed.length === 0) {
+		return (
+			<EmptyState
+				title="No consecutive hourly quota snapshots"
+				hint={`Hourly changes are shown only between nearby recorded snapshots; gaps in ${rangeLabel} are left unknown.`}
+			/>
+		);
+	}
+	if (observed.every(point => point.consumedFraction === 0)) {
+		return (
+			<EmptyState
+				title="No quota increase in adjacent hourly samples"
+				hint="The observed quota usage did not increase between consecutive snapshots."
+			/>
+		);
+	}
+
+	return (
+		<div className="stack" style={{ gap: 5 }}>
+			<div className="dim" style={{ fontSize: 12 }}>
+				Hourly quota consumption · {rangeLabel}
+			</div>
+			<p className="dim" style={{ fontSize: 11, margin: 0 }}>
+				Each bar is the increase in weekly quota used since the previous nearby snapshot. Missing intervals are not
+				interpolated.
+			</p>
+			<Chart
+				slots={hourly.length}
+				tickLabel={index => format(new Date(hourly[index].timestamp), "MMM d HH")}
+				tooltipTitle={index => quotaIntervalLabel(hourly[index])}
+				series={[
+					{
+						key: "hourly-quota",
+						label: "Quota consumed",
+						color: "var(--chart-primary)",
+						kind: "bars",
+						values: hourly.map(point => point.consumedFraction),
+					},
+				]}
+				format={formatPercent}
+				formatTooltip={formatPercent}
+				height={220}
+				emptyLabel="No quota increase between these observations"
+				tooltipExtra={index => quotaIntervalDetails(hourly[index])}
+			/>
+		</div>
+	);
+}
+
+function quotaIntervalLabel(point: HourlyQuotaConsumptionPoint): string {
+	const end = format(new Date(point.timestamp), "MMM d, yyyy HH:mm");
+	if (point.previousTimestamp === null) return `No prior hourly snapshot · ${end}`;
+	const start = format(new Date(point.previousTimestamp), "MMM d, yyyy HH:mm");
+	return `${start} – ${end}`;
+}
+
+function quotaIntervalDetails(point: HourlyQuotaConsumptionPoint) {
+	if (point.previousTimestamp === null) {
+		return (
+			<div className="chart-tooltip-row">
+				<span className="chart-tooltip-label">Interval</span>
+				<span className="chart-tooltip-value">No prior sample</span>
+			</div>
+		);
+	}
+	const elapsed = point.timestamp - point.previousTimestamp;
+	return (
+		<>
+			<div className="chart-tooltip-row">
+				<span className="chart-tooltip-label">Observed interval</span>
+				<span className="chart-tooltip-value">{formatElapsed(elapsed)}</span>
+			</div>
+			{point.reset && (
+				<div className="chart-tooltip-row">
+					<span className="chart-tooltip-label">Quota reset</span>
+					<span className="chart-tooltip-value">new cycle</span>
+				</div>
+			)}
+		</>
 	);
 }
 

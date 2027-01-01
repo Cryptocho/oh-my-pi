@@ -71,8 +71,13 @@ const MIN_EXTRAPOLATION_FRACTION = 0.1;
 const TARGET_PEAK_UTILIZATION = 0.9;
 /** Used fraction at or above this counts as exhausted even without a status. */
 const EXHAUSTED_FRACTION = 0.999;
-/** Utilization series are downsampled (peak per bucket) to at most this many points. */
+/** General utilization series are downsampled (peak per bucket) to this size. */
 const MAX_SERIES_POINTS = 400;
+/**
+ * A year of hourly snapshots is about 8.8k points; preserve them for the
+ * OpenAI Codex weekly chart, while still bounding all-history queries.
+ */
+const MAX_CODEX_WEEKLY_POINTS = 10_000;
 
 /**
  * Read usage-limit snapshots recorded at or after `sinceMs`, oldest first.
@@ -208,14 +213,14 @@ function isExhausted(fraction: number | null, status: string | null): boolean {
 }
 
 /**
- * Reduce a point list to at most {@link MAX_SERIES_POINTS} by keeping the
- * peak-fraction point per time bucket, so utilization peaks survive downsampling.
+ * Reduce a point list to at most `maxPoints` by keeping the peak-fraction
+ * point per time bucket, so utilization peaks survive downsampling.
  */
-function downsamplePoints(points: UsageWindowPoint[]): UsageWindowPoint[] {
-	if (points.length <= MAX_SERIES_POINTS) return points;
+function downsamplePoints(points: UsageWindowPoint[], maxPoints = MAX_SERIES_POINTS): UsageWindowPoint[] {
+	if (points.length <= maxPoints) return points;
 	const first = points[0].timestamp;
 	const span = points[points.length - 1].timestamp - first;
-	const bucketMs = Math.max(1, Math.ceil(span / MAX_SERIES_POINTS));
+	const bucketMs = Math.max(1, Math.ceil(span / Math.max(1, maxPoints - 1)));
 	const out: UsageWindowPoint[] = [];
 	let bucket = -1;
 	for (const point of points) {
@@ -338,22 +343,27 @@ export function computeUsageWindowStats(
 		let exhaustedEvents = 0;
 
 		for (const account of group.accounts.values()) {
+			const weeklyQuota = account.rows.some(row => isWeeklyUsageWindow(undefined, undefined, row.windowLabel));
+			const maxPoints =
+				group.provider === "openai-codex" && weeklyQuota ? MAX_CODEX_WEEKLY_POINTS : MAX_SERIES_POINTS;
 			const points: UsageWindowPoint[] = account.rows.map(row => ({
 				timestamp: row.recordedAt,
 				usedFraction: row.usedFraction,
 				exhausted: isExhausted(row.usedFraction, row.status),
+				resetsAt: row.resetsAt,
 			}));
+			const pointsDownsampled = points.length > maxPoints;
 			const resetEstimate = resetUsage?.get(
 				resetUsageHistoryKey(group.provider, account.accountKey, group.windowKey),
 			);
-			const weeklyQuota = account.rows.some(row => isWeeklyUsageWindow(undefined, undefined, row.windowLabel));
 			usageSeries.push({
 				provider: group.provider,
 				accountKey: account.accountKey,
 				accountLabel: account.accountLabel,
 				windowKey: group.windowKey,
 				windowLabel: group.windowLabel,
-				points: downsamplePoints(points),
+				points: downsamplePoints(points, maxPoints),
+				...(pointsDownsampled ? { pointsDownsampled: true } : {}),
 				...(weeklyQuota ? { weeklyQuota: true } : {}),
 				...(weeklyQuota && resetEstimate ? { resetUsage: resetEstimate } : {}),
 			});

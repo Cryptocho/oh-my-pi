@@ -943,6 +943,8 @@ export interface UsageWindowPoint {
 	/** Used fraction 0..1 (>1 = overage) when the provider reported one. */
 	usedFraction: number | null;
 	exhausted: boolean;
+	/** Reset boundary reported with this snapshot, when available. */
+	resetsAt?: number | null;
 }
 
 /**
@@ -959,6 +961,8 @@ export interface UsageWindowSeries {
 	/** Human label of the limit (distinguishes same-duration windows). */
 	windowLabel: string;
 	points: UsageWindowPoint[];
+	/** Present when point history was downsampled and no longer supports hourly deltas. */
+	pointsDownsampled?: true;
 	/** Present only when this stable limit identity is an identifiable weekly quota. */
 	weeklyQuota?: true;
 	/** Weekly-quota consumption and forfeiture for the requested range. */

@@ -130,7 +130,26 @@ describe("ProvidersRoute", () => {
 					accountLabel: "codex@example.com",
 					windowKey: "codex-week",
 					windowLabel: "Weekly limit",
-					points: [],
+					points: [
+						{
+							timestamp: Date.now() - 3 * 60 * 60_000,
+							usedFraction: 0.2,
+							exhausted: false,
+							resetsAt: Date.now() + 4 * 24 * 60 * 60_000,
+						},
+						{
+							timestamp: Date.now() - 2 * 60 * 60_000,
+							usedFraction: 0.24,
+							exhausted: false,
+							resetsAt: Date.now() + 4 * 24 * 60 * 60_000,
+						},
+						{
+							timestamp: Date.now() - 60 * 60_000,
+							usedFraction: 0.27,
+							exhausted: false,
+							resetsAt: Date.now() + 4 * 24 * 60 * 60_000,
+						},
+					],
 					weeklyQuota: true,
 					resetUsage: {
 						consumed: 3.78,
@@ -250,14 +269,20 @@ describe("ProvidersRoute", () => {
 		expect(container.textContent).toContain("Weekly quota reset-cycle estimates · last 30 days");
 		expect(container.textContent).not.toContain("5-hour limit");
 		expect(container.textContent).toContain("codex@example.com");
+		expect(container.textContent).toContain("Average daily quota consumption");
+		expect(container.textContent).toContain("18.0%");
+		expect(container.textContent).toContain("Unused at resets");
+		expect(container.textContent).toContain("12.0%");
+		expect(container.textContent).toContain("Completed cycles");
+		expect(container.textContent).toContain("3");
+		expect(container.textContent).toContain("Hourly quota consumption · last 30 days");
 		expect(container.textContent).toContain(
-			"Average daily 18.0% of weekly quota/day · Utilization 126.0% · Unused at resets 12.0% (total lost) · 3 completed cycles",
+			"Each bar is the increase in weekly quota used since the previous nearby snapshot.",
 		);
 		expect(container.textContent).toContain("Weekly limit");
 		expect(container.textContent).toContain("team@example.com");
-		expect(container.textContent).toContain(
-			"Average daily 0.0% of weekly quota/day · Utilization 0.0% · Unused at resets 0.0% (total lost) · 1 completed cycle",
-		);
+		expect(container.textContent).toContain("No consecutive hourly quota snapshots");
+		expect(container.textContent).toContain("observed quota resets");
 		expect(container.textContent).toContain(
 			"Not enough weekly quota history to estimate usage for the last 30 days.",
 		);

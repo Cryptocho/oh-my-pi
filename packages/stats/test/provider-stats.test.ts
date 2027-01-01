@@ -145,6 +145,38 @@ describe("computeUsageWindowStats", () => {
 		expect(usageSeries.find(s => s.accountKey === "acct-2")?.points.some(p => p.exhausted)).toBe(true);
 	});
 
+	it("retains hourly observations for Codex weekly charts without widening other series", () => {
+		const hour = 60 * MINUTE;
+		const codexRows = Array.from({ length: 500 }, (_, index) =>
+			snapshot(index * 60, index / 1000, {
+				provider: "openai-codex",
+				accountKey: "codex-account",
+				limitId: "openai-codex:primary",
+				label: "Codex weekly",
+				windowLabel: "7 days",
+				resetsAt: T0 + (Math.floor(index / 168) + 1) * 168 * hour,
+			}),
+		);
+		const otherRows = Array.from({ length: 500 }, (_, index) =>
+			snapshot(index * 60, index / 1000, {
+				accountKey: "other-account",
+				limitId: "weekly",
+				label: "Other weekly",
+				windowLabel: "7 days",
+			}),
+		);
+		const { usageSeries } = computeUsageWindowStats([...codexRows, ...otherRows], new Map());
+		const codex = usageSeries.find(series => series.provider === "openai-codex");
+		const other = usageSeries.find(series => series.provider === "prov-a");
+
+		expect(codex?.points).toHaveLength(500);
+		expect(codex?.points[0].resetsAt).toBe(T0 + 168 * hour);
+		expect(codex?.pointsDownsampled).toBeUndefined();
+		expect(other?.points.length).toBeLessThanOrEqual(400);
+		expect(other?.points.length).toBeLessThan(500);
+		expect(other?.pointsDownsampled).toBe(true);
+	});
+
 	it("withholds capacity extrapolation when too little of the window was consumed", () => {
 		const { windowInsights } = computeUsageWindowStats(
 			[snapshot(0, 0.5), snapshot(1, 0.52)],
