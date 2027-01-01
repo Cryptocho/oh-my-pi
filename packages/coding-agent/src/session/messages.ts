@@ -76,7 +76,15 @@ import type {
 	UserMessage,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
-import { copyPerCallContextMessage, copySideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	copyPerCallContextMessage,
+	copySideRequestStart,
+	clearContextHistoryIndex,
+	getContextHistoryIndex,
+	hasContextSourceTracking,
+	setContextHistoryIndex,
+	setContextSourceMessage,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
@@ -937,6 +945,9 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 					timestamp: message.timestamp,
 				};
 	copyPerCallContextMessage(userMessage, message);
+	const sourceIndex = getContextHistoryIndex(message);
+	if (sourceIndex !== undefined) setContextHistoryIndex(userMessage, sourceIndex);
+	setContextSourceMessage(userMessage, message);
 	if (userMessage.richText) {
 		richSteeringEnvelopes.add(userMessage);
 		return userMessage;
@@ -1792,12 +1803,20 @@ function convertOneCached(
 	}
 	const cached = convertCache.get(m);
 	if (cached !== undefined && cached.interruptedNext === interruptedNext && cached.projection === key) {
+		const sourceIndex = getContextHistoryIndex(m);
+		for (const message of cached.fragment) {
+			if (message !== m) clearContextHistoryIndex(message);
+			if (sourceIndex !== undefined) setContextHistoryIndex(message, sourceIndex);
+		}
 		return cached.fragment;
 	}
 	const fragment = convertOne(m, interruptedNext, obfuscator);
+	const sourceIndex = getContextHistoryIndex(m);
 	for (const message of fragment) {
 		copyPerCallContextMessage(message, m);
 		copySideRequestStart(message, m);
+		if (message !== m) clearContextHistoryIndex(message);
+		if (sourceIndex !== undefined) setContextHistoryIndex(message, sourceIndex);
 	}
 	convertCache.set(m, { interruptedNext, projection: key, fragment });
 	return fragment;
@@ -1834,8 +1853,12 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	const supportsVideoRead =
 		model?.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
 	const memo = convertArrayCache.get(messages);
+	// Source indices are request-specific and the array memo may predate them.
+	// Revisit cached fragments so a one-to-many projection carries current lineage.
+	const hasContextLineage = messages.some(message => hasContextSourceTracking(message));
 	const reusable =
 		memo !== undefined &&
+		!hasContextLineage &&
 		memo.generation === convertGeneration &&
 		memo.projection === projection &&
 		memo.includeInterruptedThinking === includeInterruptedThinking &&

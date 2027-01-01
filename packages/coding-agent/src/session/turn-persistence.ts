@@ -17,7 +17,9 @@
  * the persistence-ordering logic is unit-testable without standing up an
  * `AgentSession`.
  */
+import { createHash } from "node:crypto";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { getSessionEntryId } from "@oh-my-pi/pi-ai/utils/block-symbols";
 
 /**
  * Stable identity for messages that pass through {@link AgentSession}'s
@@ -60,6 +62,68 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
 		default:
 			return undefined;
 	}
+}
+
+/** Stable identity derived from a persisted transcript entry. */
+export function sessionEntryEvidenceKey(entryId: string): string {
+	return `session-entry:${entryId}`;
+}
+
+/** Fallback identity before a message receives its persisted entry ID. */
+export function primaryEvidenceFallbackKey(message: AgentMessage): string | undefined {
+	if (message.role === "assistant") return undefined;
+	if (
+		(message.role === "custom" && (message.customType === "irc:outgoing" || message.excludeFromContext === true)) ||
+		((message.role === "bashExecution" || message.role === "pythonExecution") && message.excludeFromContext === true)
+	) {
+		return undefined;
+	}
+	if ("excludeFromContext" in message && message.excludeFromContext === true) return undefined;
+
+	const persistenceKey = sessionMessagePersistenceKey(message);
+	const attribution =
+		message.role === "custom"
+			? (message.attribution ?? "agent")
+			: "attribution" in message
+				? (message.attribution ?? "")
+				: "";
+	let detailKey = "";
+	if (message.role === "custom" && typeof message.details === "object" && message.details !== null) {
+		const details = message.details as Record<string, unknown>;
+		const id = typeof details.id === "string" ? details.id : undefined;
+		const key = typeof details.key === "string" ? details.key : undefined;
+		detailKey = id ?? key ?? "";
+	}
+	return (() => {
+		const identity =
+			persistenceKey ??
+			`${message.role}:${message.timestamp}:${message.role === "custom" ? message.customType : ""}:${attribution}:${detailKey}`;
+		const needsCollisionCheck =
+			message.role === "user" ||
+			message.role === "developer" ||
+			message.role === "fileMention" ||
+			(message.role === "custom" && detailKey.length === 0);
+		if (!needsCollisionCheck) return identity;
+		const payload =
+			message.role === "fileMention"
+				? message.files
+				: message.role === "custom"
+					? [message.content, message.details]
+					: message.content;
+		try {
+			const serialized = JSON.stringify(payload);
+			if (serialized === undefined) return undefined;
+			return `${identity}\u0000${createHash("sha256").update(serialized).digest("hex")}`;
+		} catch {
+			return undefined;
+		}
+	})();
+}
+
+/** Stable primary-input identity across copy-on-write transcript rewrites. */
+export function primaryEvidenceKey(message: AgentMessage): string | undefined {
+	const entryId = getSessionEntryId(message);
+	return entryId === undefined ? primaryEvidenceFallbackKey(message) : sessionEntryEvidenceKey(entryId);
 }
 
 /**

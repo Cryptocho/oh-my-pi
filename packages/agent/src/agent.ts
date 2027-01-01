@@ -540,8 +540,18 @@ export class Agent {
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#finalReview?: AgentFinalReview;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
-	#onModelCallDispatch?: () => void;
-	#onModelCallComplete?: () => void;
+	#onModelCallDispatch?: (
+		context: Context,
+		sourceContext: AgentContext,
+		sourceMessageIndexes: readonly number[],
+	) => void;
+	#onModelCallComplete?: (
+		sourceContext: AgentContext,
+		response?: AssistantMessage,
+		sourceMessageIndexes?: readonly number[],
+	) => void;
+	#onPrimaryResponseDecision?: AgentLoopConfig["onPrimaryResponseDecision"];
+	#shouldTrackSourceContext?: AgentLoopConfig["shouldTrackSourceContext"];
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#boundaryMessageProvider?: (phase: BoundaryPhase) => BoundaryMessage[] | Promise<BoundaryMessage[]>;
@@ -1512,13 +1522,35 @@ export class Agent {
 	}
 
 	/** Called right before each model request is handed to the stream function, once nothing can cancel it. */
-	setOnModelCallDispatch(fn: (() => void) | undefined): void {
+	setOnModelCallDispatch(
+		fn:
+			| ((context: Context, sourceContext: AgentContext, sourceMessageIndexes: readonly number[]) => void)
+			| undefined,
+	): void {
 		this.#onModelCallDispatch = fn;
 	}
 
-	/** Called once a dispatched model request and its response processing settle. */
-	setOnModelCallComplete(fn: (() => void) | undefined): void {
+	/** Called when a dispatched request settles, paired with its source context and completed reply if any. */
+	setOnModelCallComplete(
+		fn:
+			| ((
+					sourceContext: AgentContext,
+					response?: AssistantMessage,
+					sourceMessageIndexes?: readonly number[],
+			  ) => void)
+			| undefined,
+	): void {
 		this.#onModelCallComplete = fn;
+	}
+
+	/** Called after the loop resolves continuation and accepted live steering for a reply. */
+	setOnPrimaryResponseDecision(fn: AgentLoopConfig["onPrimaryResponseDecision"]): void {
+		this.#onPrimaryResponseDecision = fn;
+	}
+
+	/** Gate source-lineage work for hosts that have Advisor input gating enabled. */
+	setShouldTrackSourceContext(fn: AgentLoopConfig["shouldTrackSourceContext"]): void {
+		this.#shouldTrackSourceContext = fn;
 	}
 
 	/**
@@ -2486,11 +2518,29 @@ export class Agent {
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
-			onModelCallDispatch: context => {
+			onModelCallDispatch: (context, sourceContext, sourceMessageIndexes) => {
 				this.#noteDispatchedContext(context);
-				this.#onModelCallDispatch?.();
+				this.#onModelCallDispatch?.(context, sourceContext, sourceMessageIndexes);
 			},
-			onModelCallComplete: () => this.#onModelCallComplete?.(),
+			onModelCallComplete: (sourceContext, response, sourceMessageIndexes) =>
+				this.#onModelCallComplete?.(sourceContext, response, sourceMessageIndexes),
+			onPrimaryResponseDecision: (
+				sourceContext,
+				response,
+				willContinue,
+				liveAccepted,
+				liveDeferred,
+				sourceMessageIndexes,
+			) =>
+				this.#onPrimaryResponseDecision?.(
+					sourceContext,
+					response,
+					willContinue,
+					liveAccepted,
+					liveDeferred,
+					sourceMessageIndexes,
+				),
+			shouldTrackSourceContext: () => this.#shouldTrackSourceContext?.() === true,
 			getWireTools: requested => {
 				if (!requestWire) return this.#wireToolsFor(requested);
 				const wire = requestWire.wire;

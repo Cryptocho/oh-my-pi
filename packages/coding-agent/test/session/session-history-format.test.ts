@@ -96,6 +96,32 @@ describe("formatSessionHistoryMarkdown", () => {
 		expect(formatSessionHistoryMarkdown(history).trim()).toBe("[compaction] resume point");
 	});
 
+	it("omits context-update events from every generic history audience", () => {
+		const mainUpdate: AgentMessage = {
+			role: "custom",
+			customType: "context-update",
+			content: "main-only context delta",
+			display: false,
+			details: { key: "rules:/workspace/RULES.md", audience: "main" },
+			timestamp: 2,
+		};
+		const sharedUpdate: AgentMessage = {
+			role: "custom",
+			customType: "context-update",
+			content: "shared memory delta",
+			display: false,
+			details: { key: "memory:global", audience: "both" },
+			timestamp: 3,
+		};
+		const history = [mainUpdate, sharedUpdate];
+
+		for (const options of [undefined, { audience: "human" as const }, { audience: "advisor" as const }]) {
+			const rendered = formatSessionHistoryMarkdown(history, options);
+			expect(rendered).not.toContain("main-only context delta");
+			expect(rendered).not.toContain("shared memory delta");
+		}
+	});
+
 	it("renders role headers, collapses tool pairs to one line, and elides thinking", () => {
 		const output = formatSessionHistoryMarkdown(messages);
 

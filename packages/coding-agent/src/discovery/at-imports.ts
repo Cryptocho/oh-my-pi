@@ -66,12 +66,15 @@ export interface ExpandAtImportsOptions {
 	home?: string;
 	/** Read imported files through a caller-owned discovery cache. */
 	readFile?: (filePath: string) => Promise<string | null>;
+	/** Observe the root and every resolved import path for change detection. */
+	onPath?: (filePath: string) => void;
 }
 
 interface Expansion {
 	maxDepth: number;
 	home: string;
 	readFile: (filePath: string) => Promise<string | null>;
+	onPath?: (filePath: string) => void;
 	remaining: number;
 }
 
@@ -91,8 +94,10 @@ export async function expandAtImports(
 		maxDepth: options.maxDepth ?? MAX_AT_IMPORT_DEPTH,
 		home: options.home ?? os.homedir(),
 		readFile: options.readFile ?? readFile,
+		onPath: options.onPath,
 		remaining: MAX_AT_IMPORT_EXPANSIONS,
 	};
+	expansion.onPath?.(source);
 	return await expand(content, path.dirname(source), [source], expansion);
 }
 
@@ -180,6 +185,7 @@ async function resolveAndExpand(
 		return null;
 	}
 	const resolved = resolveImportPath(importPath, baseDir, expansion.home);
+	expansion.onPath?.(resolved);
 	// Only an ancestor in the current import chain counts as a cycle. The
 	// same file imported twice from unrelated places is expanded twice.
 	if (chain.includes(resolved)) {

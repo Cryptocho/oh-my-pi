@@ -31,7 +31,7 @@ interface MemoryInstructionSession {
 	>;
 }
 
-interface MemoryDocumentSnapshot {
+export interface MemoryDocumentSnapshot {
 	global: string;
 	project: string;
 }
@@ -186,6 +186,98 @@ function cacheMemoryInstructions(
 	const value = renderMemoryDocumentSnapshot(snapshot);
 	memoryInstructionsBySession.set(session, { key, snapshot, value });
 	return value;
+}
+
+/**
+ * Read the snapshot this session currently uses for its prompt. On resume this
+ * may intentionally be older than disk; the next context refresh compares it
+ * before replacing it so an edit made while the process was down is not lost.
+ */
+export async function getMemoryDocumentSnapshot(
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	session: MemoryInstructionSession,
+	memoryName?: string,
+): Promise<MemoryDocumentSnapshot> {
+	const resolvedMemoryName = selectedMemoryName(session, memoryName);
+	const projectRoot = getMemoryRoot(agentDir, cwd);
+	const globalDocumentPath = memoryDocumentPath(agentDir, cwd, "global", resolvedMemoryName);
+	const key = getMemoryCacheKey(session, projectRoot, globalDocumentPath);
+	const cached = memoryInstructionsBySession.get(session);
+	if (cached && sameMemoryCacheKey(cached.key, key)) return cached.snapshot;
+	const persisted = readPersistedMemoryDocumentSnapshot(
+		session,
+		projectRoot,
+		globalDocumentPath,
+		resolvedMemoryName === undefined,
+	);
+	return persisted ?? (await readMemoryDocumentSnapshot(agentDir, cwd, settings, resolvedMemoryName));
+}
+
+/** Read the first prompt snapshot on the current branch, for cumulative context diffs after resume. */
+export async function getInitialMemoryDocumentSnapshot(
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	session: MemoryInstructionSession,
+	memoryName?: string,
+): Promise<MemoryDocumentSnapshot> {
+	const resolvedMemoryName = selectedMemoryName(session, memoryName);
+	const projectRoot = getMemoryRoot(agentDir, cwd);
+	const globalDocumentPath = memoryDocumentPath(agentDir, cwd, "global", resolvedMemoryName);
+	const branch = session.sessionManager.getBranch();
+	let start = 0;
+	for (let index = branch.length - 1; index >= 0; index--) {
+		if (branch[index]?.type === "reset_boundary") {
+			start = index + 1;
+			break;
+		}
+	}
+	for (let index = start; index < branch.length; index++) {
+		const entry = branch[index];
+		if (entry?.type !== "custom" || entry.customType !== MEMORY_SNAPSHOT_ENTRY_TYPE) continue;
+		if (!isPersistedMemoryDocumentSnapshot(entry.data) || entry.data.root !== projectRoot) continue;
+		if (
+			entry.data.globalDocumentPath !== undefined
+				? entry.data.globalDocumentPath !== globalDocumentPath
+				: resolvedMemoryName !== undefined
+		) {
+			continue;
+		}
+		return { global: entry.data.global, project: entry.data.project };
+	}
+	return getMemoryDocumentSnapshot(agentDir, cwd, settings, session, memoryName);
+}
+
+/** Read and budget the current files on disk without changing the session snapshot. */
+export function readCurrentMemoryDocumentSnapshot(
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	memoryName?: string,
+): Promise<MemoryDocumentSnapshot> {
+	return readMemoryDocumentSnapshot(agentDir, cwd, settings, memoryName);
+}
+
+/** Commit a refreshed source snapshot for later prompt rebuilds and process resumes. */
+export function updateMemoryDocumentSnapshot(
+	agentDir: string,
+	cwd: string,
+	session: MemoryInstructionSession,
+	snapshot: MemoryDocumentSnapshot,
+	memoryName?: string,
+): void {
+	const resolvedMemoryName = selectedMemoryName(session, memoryName);
+	const projectRoot = getMemoryRoot(agentDir, cwd);
+	const globalDocumentPath = memoryDocumentPath(agentDir, cwd, "global", resolvedMemoryName);
+	const key = getMemoryCacheKey(session, projectRoot, globalDocumentPath);
+	session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, {
+		root: projectRoot,
+		globalDocumentPath,
+		...snapshot,
+	});
+	cacheMemoryInstructions(session, key, snapshot);
 }
 
 /** Invalidate this conversation’s prompt snapshot after an explicit memory clear. */

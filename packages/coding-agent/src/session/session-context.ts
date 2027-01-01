@@ -21,6 +21,7 @@ import {
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
+import { setSessionEntryId } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -59,6 +60,117 @@ const LEGACY_SNAPCOMPACT_ARCHIVE_TEXT_GUARD = 250_000;
 const LEGACY_SNAPCOMPACT_TRUNCATED_CHARS_GUARD = 1_000_000;
 const SUPERSEDED_COMPACTION_SUMMARY = "[Superseded compaction summary elided after a newer compaction]";
 const SUPERSEDED_COMPACTION_SHORT_SUMMARY = "Superseded compaction elided";
+export const CONTEXT_UPDATE_CUSTOM_TYPE = "context-update";
+
+/** Which model context a durable context-update baseline belongs to. */
+export type ContextUpdateAudience = "main" | "advisor" | "both";
+
+/** Durable source state carried by a context-update custom-message entry. */
+export interface ContextUpdateDetails {
+	key: string;
+	/** Current source contents or a stable opaque fingerprint, or null when the source is absent. */
+	content: string | null;
+	/** Baseline-only entries persist state that is already present in the system prompt. */
+	baselineOnly?: true;
+	/** Model replay treats preceding updates for this key as absorbed by the committed head. */
+	foldedHead?: true;
+	/** Missing audience defaults to Main for existing writers. */
+	audience?: ContextUpdateAudience;
+	/** Optional recipient for a context source scoped to one Advisor. */
+	advisorName?: string;
+}
+
+/** Read validated context-update details from a custom-message entry. */
+function contextUpdateDetails(entry: SessionEntry): ContextUpdateDetails | undefined {
+	if (entry.type !== "custom_message" || entry.customType !== CONTEXT_UPDATE_CUSTOM_TYPE) return undefined;
+	if (!isRecord(entry.details)) return undefined;
+	const { key, content, baselineOnly, foldedHead, audience, advisorName } = entry.details;
+	if (
+		typeof key !== "string" ||
+		key.length === 0 ||
+		(content !== null && typeof content !== "string") ||
+		(baselineOnly !== undefined && baselineOnly !== true) ||
+		(foldedHead !== undefined && foldedHead !== true) ||
+		(foldedHead === true && baselineOnly !== true) ||
+		(audience !== undefined && audience !== "main" && audience !== "advisor" && audience !== "both") ||
+		(advisorName !== undefined && (typeof advisorName !== "string" || advisorName.length === 0)) ||
+		(advisorName !== undefined && audience !== "advisor" && audience !== "both")
+	) {
+		return undefined;
+	}
+	return {
+		key,
+		content,
+		...(baselineOnly === true ? { baselineOnly: true } : {}),
+		...(foldedHead === true ? { foldedHead: true } : {}),
+		...(audience !== undefined ? { audience } : {}),
+		...(advisorName !== undefined ? { advisorName } : {}),
+	};
+}
+
+/**
+ * The latest durable baseline per key for one model audience, ordered by each
+ * key's latest event. Tombstones remain in the result so removals survive resume.
+ */
+export function latestContextUpdateEntries(
+	entries: readonly SessionEntry[],
+	audience: Exclude<ContextUpdateAudience, "both"> = "main",
+): Map<string, CustomMessageEntry<ContextUpdateDetails>> {
+	const latest = new Map<string, CustomMessageEntry<ContextUpdateDetails>>();
+	for (const entry of entries) {
+		if (entry.type === "reset_boundary") {
+			latest.clear();
+			continue;
+		}
+		const details = contextUpdateDetails(entry);
+		if (!details) continue;
+		if (details.audience !== undefined && details.audience !== "both" && details.audience !== audience) continue;
+		latest.delete(details.key);
+		latest.set(details.key, entry as CustomMessageEntry<ContextUpdateDetails>);
+	}
+	return latest;
+}
+
+/**
+ * The original durable baseline per key for one model audience, ordered by
+ * each key's first event after the latest reset. Tombstones remain included.
+ */
+export function initialContextUpdateEntries(
+	entries: readonly SessionEntry[],
+	audience: Exclude<ContextUpdateAudience, "both"> = "main",
+): Map<string, CustomMessageEntry<ContextUpdateDetails>> {
+	const initial = new Map<string, CustomMessageEntry<ContextUpdateDetails>>();
+	for (const entry of entries) {
+		if (entry.type === "reset_boundary") {
+			initial.clear();
+			continue;
+		}
+		const details = contextUpdateDetails(entry);
+		if (!details) continue;
+		if (details.audience !== undefined && details.audience !== "both" && details.audience !== audience) continue;
+		if (!initial.has(details.key)) initial.set(details.key, entry as CustomMessageEntry<ContextUpdateDetails>);
+	}
+	return initial;
+}
+
+function latestFoldedContextUpdateIndices(
+	entries: readonly SessionEntry[],
+	audience: Exclude<ContextUpdateAudience, "both">,
+): Map<string, number> {
+	const latest = new Map<string, number>();
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") {
+			latest.clear();
+			continue;
+		}
+		const details = contextUpdateDetails(entry);
+		if (!details?.foldedHead) continue;
+		if (details.audience !== undefined && details.audience !== "both" && details.audience !== audience) continue;
+		latest.set(details.key, index);
+	}
+	return latest;
+}
 
 function isRolloverRequestEntry(entry: SessionEntry): boolean {
 	return (
@@ -619,6 +731,11 @@ export function buildBranchContext(
 	// after it (see the emission branch below); the full-history export path
 	// ignores it.
 	const resetBoundaryIdx = path.reduce((latest, entry, i) => (entry.type === "reset_boundary" ? i : latest), -1);
+	const foldedContextUpdateIndices = options?.transcript ? undefined : latestFoldedContextUpdateIndices(path, "main");
+	const contextUpdateEntryIndices =
+		foldedContextUpdateIndices && foldedContextUpdateIndices.size > 0
+			? new Map(path.map((entry, index) => [entry.id, index] as const))
+			: undefined;
 
 	// Build messages and collect corresponding entries
 	// When there's a compaction, we need to:
@@ -655,7 +772,8 @@ export function buildBranchContext(
 		return cacheMissExplained;
 	};
 
-	const pushMessage = (msg: AgentMessage) => {
+	const pushMessage = (msg: AgentMessage, entryId?: string) => {
+		if (entryId) setSessionEntryId(msg, entryId);
 		messages.push(msg);
 		if (!options?.transcript) return;
 		cacheMissExplainedAt.push(trackMessageCacheState(msg));
@@ -697,13 +815,26 @@ export function buildBranchContext(
 			) {
 				return;
 			}
-			pushMessage(entry.message);
+			pushMessage(entry.message, entry.id);
 		} else if (entry.type === "custom_message") {
 			if (
 				!options?.transcript &&
 				(entry.customType === LEGACY_PLAN_MODE_CONTEXT_MESSAGE_TYPE || entry.customType === "plan-mode-reference")
 			) {
 				return;
+			}
+			if (!options?.transcript && entry.customType === CONTEXT_UPDATE_CUSTOM_TYPE) {
+				const details = contextUpdateDetails(entry);
+				const entryIndex = contextUpdateEntryIndices?.get(entry.id);
+				const foldedHeadIndex = details ? foldedContextUpdateIndices?.get(details.key) : undefined;
+				if (
+					!details ||
+					details.baselineOnly ||
+					(details.audience !== undefined && details.audience !== "both" && details.audience !== "main") ||
+					(foldedHeadIndex !== undefined && entryIndex !== undefined && entryIndex < foldedHeadIndex)
+				) {
+					return;
+				}
 			}
 			if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE && isIdleCompactionMarkerInfo(entry.details)) {
 				// The compaction commit can append a hidden eval snapshot before the old marker.
@@ -718,7 +849,7 @@ export function buildBranchContext(
 				}
 			}
 			const message = customMessageEntryMessage(entry);
-			if (message) pushMessage(message);
+			if (message) pushMessage(message, entry.id);
 		} else if (options?.transcript && entry.type === "custom") {
 			if (
 				entry.customType === SHAKE_DELTA_TYPE &&
@@ -731,7 +862,7 @@ export function buildBranchContext(
 				if (message) pushMessage(message);
 			}
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
-			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
+			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp), entry.id);
 		}
 	};
 
@@ -839,6 +970,9 @@ export function buildBranchContext(
 					  snapshotIdx < compactionIdx
 					? snapshotIdx + 1
 					: compactionIdx;
+		const removedContextUpdates = options?.transcript
+			? undefined
+			: latestContextUpdateEntries(path.slice(resetBoundaryIdx + 1, retainedStart));
 		let historyRewriteAt: number | undefined;
 		if (anthropicPayload !== undefined) {
 			const firstRetained = path[retainedStart < compactionIdx ? retainedStart : compactionIdx + 1];
@@ -908,7 +1042,16 @@ export function buildBranchContext(
 		// Agent context (non-transcript): summary first so the LLM sees the
 		// compacted context before recent messages.
 		if (!options?.transcript) {
-			pushMessage(compactionSummaryMsg);
+			pushMessage(compactionSummaryMsg, compaction.id);
+			for (const update of removedContextUpdates?.values() ?? []) {
+				const details = contextUpdateDetails(update);
+				if (!details || details.baselineOnly) continue;
+				const updateIndex = contextUpdateEntryIndices?.get(update.id);
+				const foldedHeadIndex = foldedContextUpdateIndices?.get(details.key);
+				if (foldedHeadIndex !== undefined && updateIndex !== undefined && updateIndex < foldedHeadIndex) continue;
+				const message = customMessageEntryMessage(update);
+				if (message) pushMessage(message);
+			}
 		}
 
 		// A notebook does not summarize the discarded prefix of the current
@@ -986,7 +1129,7 @@ export function buildBranchContext(
 		// pre-compaction one — is marked as a cache miss.
 		if (options?.transcript) handleEntryResetTracking(compaction);
 		if (options?.transcript) {
-			pushMessage(compactionSummaryMsg);
+			pushMessage(compactionSummaryMsg, compaction.id);
 		}
 
 		// Emit messages after compaction

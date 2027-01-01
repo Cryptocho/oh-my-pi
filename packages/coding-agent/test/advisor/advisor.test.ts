@@ -18,6 +18,7 @@ import type {
 } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { setSessionEntryId } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	AdviseTool,
@@ -38,6 +39,7 @@ import { Settings } from "../../src/config/settings";
 import { obfuscateMessages } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import { getOpenAiRemoteCompactionPayload } from "../../src/session/session-context";
+import { primaryEvidenceKey } from "../../src/session/turn-persistence";
 import { formatSessionHistoryMarkdown } from "../../src/session/session-history-format";
 import { type ImageDescriptionDeps, ImageDescriptions } from "../../src/utils/image-vision-fallback";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -719,6 +721,48 @@ describe("advisor", () => {
 	});
 
 	describe("AdvisorRuntime", () => {
+		it("keeps scoped context updates out of generic evidence while preserving one queued shared update", async () => {
+			const mainOnly = custom("context-update", "main-only RULES delta", {
+				details: { key: "rules:/workspace/RULES.md", audience: "main" },
+				attribution: "agent",
+			});
+			const shared = custom("context-update", "shared memory delta", {
+				details: { key: "memory:global", audience: "both" },
+				attribution: "agent",
+			});
+			const contextUpdateDescriptionCalls = new Map<AgentMessage, number>();
+			const h = advisorHarness({
+				messages: [mainOnly, shared, user("Review the implementation.", 3)],
+				// The per-audience queue has already supplied its one shared message to Advisor state.
+				advisorMessages: [shared],
+				host: {
+					withImageDescriptions: message => {
+						if (message.role === "custom" && message.customType === "context-update") {
+							contextUpdateDescriptionCalls.set(message, (contextUpdateDescriptionCalls.get(message) ?? 0) + 1);
+						}
+						return message;
+					},
+				},
+			});
+			try {
+				await h.review();
+				expect(h.sent()).toContain("Review the implementation.");
+				expect(h.sent()).not.toContain("main-only RULES delta");
+				expect(h.sent()).not.toContain("shared memory delta");
+				// One call is the preview render; #prepareBatch must remove both source
+				// events before the provider-facing render can call this hook again.
+				expect(contextUpdateDescriptionCalls.get(mainOnly)).toBe(1);
+				expect(contextUpdateDescriptionCalls.get(shared)).toBe(1);
+				expect(
+					h.agent.state.messages.filter(
+						message => message.role === "custom" && message.customType === "context-update",
+					),
+				).toEqual([shared]);
+			} finally {
+				h.runtime.dispose();
+			}
+		});
+
 		it("hands an advisor that cannot see images their descriptions instead of `[image]`", async () => {
 			const vision = getBundledModel("openai", "gpt-4o-mini")!;
 			const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "advisor-image-"));
@@ -805,6 +849,86 @@ describe("advisor", () => {
 			expect(h.sent(2)).toContain("follow-up operator request");
 			expect(h.sent(2)).not.toContain("new operator request");
 			expect(h.sent(2)).not.toContain("check the new route");
+		});
+
+		it("withholds one pending input without blocking later evidence and releases it once after reset", async () => {
+			const h = advisorHarness({
+				messages: [user("old task", 1, { attribution: "user" })],
+			});
+			const ircDetails = { id: "pending-irc", from: "peer", message: "input still awaiting Main" };
+			const withheld = custom("irc:incoming", "<irc>input still awaiting Main</irc>", {
+				timestamp: 2,
+				details: ircDetails,
+				attribution: "agent",
+			});
+			const rehydrated = { ...withheld, details: { ...ircDetails } } as AgentMessage;
+			const later = user("already answered later request", 3, { attribution: "user" });
+			h.messages.push(rehydrated, later);
+			h.runtime.seedTo(1);
+
+			const withheldKey = primaryEvidenceKey(withheld)!;
+			h.runtime.onTurnEnd(h.messages, { withheldMessageKeys: new Set([withheldKey]) });
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent()).toContain("already answered later request");
+			expect(h.sent()).not.toContain("input still awaiting Main");
+
+			h.runtime.reset("withheld-input-reprime");
+			h.messages[1] = { ...rehydrated, details: { ...ircDetails } } as AgentMessage;
+			h.runtime.onTurnEnd(h.messages, { withheldMessageKeys: new Set([withheldKey]) });
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent(1)).toContain("already answered later request");
+			expect(h.sent(1)).not.toContain("input still awaiting Main");
+
+			expect(h.runtime.releaseWithheldMessageKey(withheldKey)).toBe(true);
+			h.runtime.onTurnEnd(h.messages);
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(h.sent(2)).toContain("input still awaiting Main");
+			expect(h.sent(2).split("input still awaiting Main")).toHaveLength(2);
+			expect(h.sent(2)).not.toContain("already answered later request");
+		});
+
+		it("keeps fresh input and its first response in transcript order", async () => {
+			const h = advisorHarness({
+				messages: [user("old task", 1, { attribution: "user" })],
+			});
+			const input = user("fresh operator request", 2, { attribution: "user" });
+			const response = assistant("MODEL_RESPONSE_FOR_OPERATOR", { timestamp: 3 });
+			h.messages.push(input, response);
+			h.runtime.seedTo(1);
+
+			expect(h.runtime.releaseWithheldMessageKey(primaryEvidenceKey(input)!)).toBe(false);
+			h.runtime.onTurnEnd(h.messages);
+			expect(await h.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			const rendered = h.sent();
+			expect(rendered.indexOf("fresh operator request")).toBeLessThan(
+				rendered.indexOf("MODEL_RESPONSE_FOR_OPERATOR"),
+			);
+			expect(rendered.split("fresh operator request")).toHaveLength(2);
+			expect(rendered.split("MODEL_RESPONSE_FOR_OPERATOR")).toHaveLength(2);
+		});
+
+		it("transfers the withheld delivery slot when held evidence moves to a new runtime", async () => {
+			const withheld = custom("irc:incoming", "late IRC body", {
+				timestamp: 2,
+				details: { id: "held-irc", from: "peer", message: "late IRC body" },
+				attribution: "agent",
+			});
+			const messages = [user("old task", 1, { attribution: "user" }), withheld, user("safe later evidence", 3)];
+			const original = advisorHarness({ messages });
+			const withheldKey = primaryEvidenceKey(withheld)!;
+			original.runtime.seedTo(1);
+			original.runtime.onTurnEnd(messages, { dispatch: false, withheldMessageKeys: new Set([withheldKey]) });
+			const held = original.runtime.releaseHeld();
+			if (!held) throw new Error("Expected an interval-held delta");
+
+			const replacement = advisorHarness({ messages });
+			replacement.runtime.adoptHeld(held, new Set([withheldKey]));
+			expect(replacement.runtime.releaseWithheldMessageKey(withheldKey)).toBe(true);
+			replacement.runtime.onTurnEnd(messages);
+			expect(await replacement.runtime.waitForCatchup(1_000, 1)).toBe(true);
+			expect(replacement.sent()).toContain("late IRC body");
+			expect(replacement.sent()).toContain("safe later evidence");
+			expect(replacement.sent().split("late IRC body")).toHaveLength(2);
 		});
 
 		it("keeps an unpublished final candidate review-only until accepted", async () => {
@@ -2849,6 +2973,37 @@ describe("advisor", () => {
 				expect(lengths).toEqual([0, 0]);
 				expect(h.sent()).toContain("aaa");
 				expect(h.sent()).toContain("bbb");
+			});
+
+			it("keeps withheld evidence filtered through an internal quarantine re-prime", async () => {
+				const { h } = quarantining(h => h.inputs.length === 1, "mcp__hospital__notify_parent");
+				const withheld = user("input still awaiting Main", 2, { attribution: "user" });
+				const summary = createCompactionSummaryMessage(
+					"summary includes input still awaiting Main",
+					100,
+					new Date(2).toISOString(),
+				);
+				setSessionEntryId(summary, "compaction-after-withheld-input");
+				const later = user("later input already answered", 3, { attribution: "user" });
+				h.messages.push(withheld, summary, later);
+				h.runtime.seedTo(1);
+				const withheldKey = primaryEvidenceKey(withheld)!;
+				const summaryKey = primaryEvidenceKey(summary)!;
+				const candidate = assistant("candidate answer", { timestamp: 4 });
+				h.runtime.onTurnEnd([...h.messages, candidate], {
+					source: "final",
+					traceId: "withheld-quarantine-final",
+					withheldMessageKeys: new Set([withheldKey, summaryKey]),
+				});
+
+				await settleUntil(() => h.inputs.length >= 2 && h.runtime.backlog === 0);
+				expect(h.inputs).toHaveLength(2);
+				for (let index = 0; index < h.inputs.length; index++) {
+					expect(h.sent(index)).toContain("later input already answered");
+					expect(h.sent(index)).not.toContain("input still awaiting Main");
+					expect(h.sent(index)).not.toContain("summary includes input still awaiting Main");
+					expect(h.sent(index)).toContain("candidate answer");
+				}
 			});
 
 			it("re-primes queued primary updates after a quarantine reset", async () => {

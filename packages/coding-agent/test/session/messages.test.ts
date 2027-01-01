@@ -2,7 +2,15 @@ import { describe, expect, it } from "bun:test";
 import { type AgentMessage, filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
 import { LiveSteeringChannel } from "@oh-my-pi/pi-agent-core/live-steering";
 import type { AssistantMessage, ImageContent, Message, UserMessage } from "@oh-my-pi/pi-ai";
+import {
+	getContextHistoryIndex,
+	getContextSourceMessage,
+	setContextHistoryIndex,
+	setContextSourceTracking,
+	setSessionEntryId,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { primaryEvidenceKey } from "../../src/session/turn-persistence";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import {
 	buildReplanTitleContext,
@@ -263,6 +271,48 @@ describe("convertMessagesForContextView", () => {
 		expect(converted.map(entry => entry.message)).toEqual(convertToLlm(messages));
 		for (const index of [2, 4]) expect(blockTypes(converted[index].message)).toContain("image");
 		expect(convertMessagesForContextView([])).toEqual([]);
+	});
+
+	it("preserves exact source lineage through steering wrappers and same-timestamp split projections", () => {
+		const steer = { ...userMessage("change the answer", 7), steering: true } as AgentMessage;
+		const [wrapped] = wrapSteeringForModel([steer]);
+		expect(getContextSourceMessage(wrapped)).toBe(steer);
+
+		const textAndImage = {
+			role: "fileMention",
+			files: [
+				{ path: "notes.txt", content: "notes" },
+				{ path: "picture.png", content: "", image: png("bbbb") },
+			],
+			timestamp: 7,
+		} as AgentMessage;
+		const textOnly = {
+			role: "fileMention",
+			files: [{ path: "later.txt", content: "later" }],
+			timestamp: 7,
+		} as AgentMessage;
+		const source = [textAndImage, textOnly];
+		convertToLlm(source);
+		setContextHistoryIndex(textAndImage, 2);
+		setContextHistoryIndex(textOnly, 4);
+		setContextSourceTracking(textAndImage);
+		setContextSourceTracking(textOnly);
+
+		const projected = convertToLlm(source);
+		expect(projected.map(message => getContextHistoryIndex(message))).toEqual([2, 2, 4]);
+	});
+
+	it("uses persisted entry identity across content rewrites and same-timestamp user collisions", () => {
+		const first = userMessage("first steer", 7);
+		const second = userMessage("second steer", 7);
+		setSessionEntryId(first, "entry-first");
+		setSessionEntryId(second, "entry-second");
+		const firstKey = primaryEvidenceKey(first);
+		expect(firstKey).not.toBe(primaryEvidenceKey(second));
+
+		const shaken = { ...first, content: [{ type: "text", text: "first steer" }] } as AgentMessage;
+		setSessionEntryId(shaken, "entry-first");
+		expect(primaryEvidenceKey(shaken)).toBe(firstKey);
 	});
 
 	it("omits provider refusals the send path drops, keeping source indices of later messages", () => {

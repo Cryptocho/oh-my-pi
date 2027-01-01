@@ -264,21 +264,121 @@ export function isSideRequestStart(message: SideRequestStartCarrier | null | und
  * to distinguish byte-identical historical copies from inserted messages.
  */
 export const kContextHistoryIndex = Symbol("agent.message.contextHistoryIndex");
+export const kContextHistoryIndexes = Symbol("agent.message.contextHistoryIndexes");
 
-/** Carries a context message's original history position. */
-export type ContextHistoryIndexCarrier = object & { [kContextHistoryIndex]?: number };
+/** Carries one or more context-message history positions through provider projection. */
+export type ContextHistoryIndexCarrier = object & {
+	[kContextHistoryIndex]?: number;
+	[kContextHistoryIndexes]?: readonly number[];
+};
 
 /** Reads a context message's original history position. */
 export function getContextHistoryIndex(message: ContextHistoryIndexCarrier | null | undefined): number | undefined {
 	return message?.[kContextHistoryIndex];
 }
 
+/** Reads every original history position represented by a transformed provider message. */
+export function getContextHistoryIndexes(message: ContextHistoryIndexCarrier | null | undefined): number[] {
+	if (!message) return [];
+	const indexes = new Set(message[kContextHistoryIndexes] ?? []);
+	const single = message[kContextHistoryIndex];
+	if (single !== undefined) indexes.add(single);
+	return [...indexes];
+}
+
 /** Records a context message's original history position. */
 export function setContextHistoryIndex(message: ContextHistoryIndexCarrier, index: number): void {
+	delete message[kContextHistoryIndexes];
 	message[kContextHistoryIndex] = index;
+}
+
+/** Records multiple source positions represented by a merged provider message. */
+export function setContextHistoryIndexes(message: ContextHistoryIndexCarrier, indexes: readonly number[]): void {
+	const unique = [...new Set(indexes)];
+	delete message[kContextHistoryIndex];
+	if (unique.length === 1) message[kContextHistoryIndex] = unique[0];
+	else if (unique.length > 1) message[kContextHistoryIndexes] = unique;
+	else delete message[kContextHistoryIndexes];
+}
+
+/** Copies all source positions represented by one message to a transformed copy. */
+export function copyContextHistoryIndexes(
+	source: ContextHistoryIndexCarrier | null | undefined,
+	target: ContextHistoryIndexCarrier,
+): void {
+	setContextHistoryIndexes(target, getContextHistoryIndexes(source));
 }
 
 /** Removes context-history tracking before provider conversion. */
 export function clearContextHistoryIndex(message: ContextHistoryIndexCarrier): void {
 	delete message[kContextHistoryIndex];
+	delete message[kContextHistoryIndexes];
+}
+
+/** Source message identity for a primary-context wrapper created before LLM projection. */
+export const kContextSourceMessage = Symbol("agent.message.contextSource");
+
+export type ContextSourceMessageCarrier = object & { [kContextSourceMessage]?: object };
+
+/** Reads the original message identity carried by a context wrapper. */
+export function getContextSourceMessage(message: ContextSourceMessageCarrier | null | undefined): object | undefined {
+	return message?.[kContextSourceMessage];
+}
+
+/** Carries a source identity across a context wrapper without changing provider-visible bytes. */
+export function setContextSourceMessage(message: ContextSourceMessageCarrier, source: object): void {
+	message[kContextSourceMessage] = source;
+}
+
+/** Stable persisted transcript-entry identity, retained across copy-on-write message projections. */
+export const kSessionEntryId = Symbol("agent.message.sessionEntryId");
+
+export type SessionEntryIdCarrier = object & { [kSessionEntryId]?: string };
+
+export function getSessionEntryId(message: SessionEntryIdCarrier | null | undefined): string | undefined {
+	return message?.[kSessionEntryId];
+}
+
+export function setSessionEntryId(message: SessionEntryIdCarrier, entryId: string): void {
+	message[kSessionEntryId] = entryId;
+}
+
+/** Request-scoped marker for hosts that need a cached LLM projection to retain lineage. */
+export const kContextSourceTracking = Symbol("agent.message.contextSourceTracking");
+
+export type ContextSourceTrackingCarrier = object & { [kContextSourceTracking]?: true };
+
+export function hasContextSourceTracking(message: ContextSourceTrackingCarrier | null | undefined): boolean {
+	return message?.[kContextSourceTracking] === true;
+}
+
+export function setContextSourceTracking(message: ContextSourceTrackingCarrier): void {
+	message[kContextSourceTracking] = true;
+}
+
+export function clearContextSourceTracking(message: ContextSourceTrackingCarrier): void {
+	delete message[kContextSourceTracking];
+}
+
+/** Per-request identity attached only to source context sent through a provider projection. */
+export const kProviderProjectionRequest = Symbol("agent.message.providerProjectionRequest");
+
+export type ProviderProjectionRequestCarrier = object & { [kProviderProjectionRequest]?: object };
+
+export function getProviderProjectionRequest(
+	message: ProviderProjectionRequestCarrier | null | undefined,
+): object | undefined {
+	return message?.[kProviderProjectionRequest];
+}
+
+export function setProviderProjectionRequest(message: ProviderProjectionRequestCarrier, request: object): void {
+	message[kProviderProjectionRequest] = request;
+}
+
+export function copyProviderProjectionRequest(
+	source: ProviderProjectionRequestCarrier | null | undefined,
+	target: ProviderProjectionRequestCarrier,
+): void {
+	const request = getProviderProjectionRequest(source);
+	if (request !== undefined) setProviderProjectionRequest(target, request);
 }

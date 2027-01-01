@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -139,6 +140,69 @@ describe("/reload re-reads prompt files", () => {
 		expect(text).toContain("TEMPLATE v2");
 		expect(text).toContain("APPEND v2");
 		expect(text).not.toContain("v1");
+	});
+
+	it("rebuilds the Main prompt on the next same-turn model step without an unsolicited request", async () => {
+		const session = await start({ promptFiles: {} }, "TEMPLATE v1");
+		const requests: string[][] = [];
+		session.agent.streamFn = createMockModel({
+			handler: async context => {
+				requests.push([...(context.systemPrompt ?? [])]);
+				if (requests.length === 1) {
+					await Bun.write(kit.dir.join("project", CONFIG_DIR_NAME, "SYSTEM_TEMPLATE.md"), "TEMPLATE v2");
+					return {
+						content: [
+							{
+								type: "toolCall",
+								name: "read",
+								arguments: { path: `${CONFIG_DIR_NAME}/SYSTEM_TEMPLATE.md` },
+							},
+						],
+					};
+				}
+				return { content: ["ok"] };
+			},
+		}).stream;
+
+		expect(await session.prompt("first")).toBe(true);
+		await session.waitForIdle();
+		expect(requests).toHaveLength(2);
+		expect(requests[0]!.join("\n")).toContain("TEMPLATE v1");
+		expect(requests[1]!.join("\n")).toContain("TEMPLATE v2");
+		expect(requests[1]!.join("\n")).not.toContain("TEMPLATE v1");
+	});
+
+	it("re-prepares a template changed during credential lookup before dispatch", async () => {
+		let updateDuringCredentialLookup = false;
+		const templateFile = kit.dir.join("project", CONFIG_DIR_NAME, "SYSTEM_TEMPLATE.md");
+		const session = await start(
+			{
+				promptFiles: {},
+				getApiKey: async () => {
+					if (updateDuringCredentialLookup) {
+						updateDuringCredentialLookup = false;
+						await Bun.write(templateFile, "TEMPLATE v2");
+					}
+					return "test-key";
+				},
+			},
+			"TEMPLATE v1",
+		);
+		const requests: string[][] = [];
+		session.agent.streamFn = createMockModel({
+			handler: context => {
+				requests.push([...(context.systemPrompt ?? [])]);
+				return { content: ["ok"] };
+			},
+		}).stream;
+		updateDuringCredentialLookup = true;
+
+		await session.prompt("first");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.join("\n")).toContain("TEMPLATE v2");
+		expect(requests[0]!.join("\n")).not.toContain("TEMPLATE v1");
 	});
 
 	it("applies edits to a --system-prompt-template file", async () => {

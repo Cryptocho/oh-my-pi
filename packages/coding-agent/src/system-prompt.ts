@@ -267,7 +267,7 @@ export interface SystemPromptOverride {
  */
 export async function discoverSystemPromptOverride(
 	cwd?: string,
-	options: { agentDir?: string; promptPreset?: string } = {},
+	options: { agentDir?: string; promptPreset?: string; onPath?: (filePath: string) => void } = {},
 ): Promise<SystemPromptOverride | undefined> {
 	const result = await loadCapability<SystemPromptFile>(systemPromptCapability.id, {
 		cwd: cwd ?? getProjectDir(),
@@ -275,7 +275,13 @@ export async function discoverSystemPromptOverride(
 	});
 	for (const level of ["project", "user"] as const) {
 		const text = result.items.find(item => item.level === level && (item.kind ?? "text") === "text");
-		if (text) return { kind: "text", path: text.path, content: await expandAtImports(text.content, text.path) };
+		if (text) {
+			return {
+				kind: "text",
+				path: text.path,
+				content: await expandAtImports(text.content, text.path, { onPath: options.onPath }),
+			};
+		}
 		const template = result.items.find(item => item.level === level && (item.kind ?? "text") === "template");
 		if (template) {
 			if (!template.content.trim()) {
@@ -300,6 +306,8 @@ export async function loadSystemPromptTemplateFile(filePath: string): Promise<st
 export interface ResolvePromptInputOptions {
 	/** Expand `@path` imports when the input is read from a file. Literal strings are never expanded. */
 	expandAtImports?: boolean;
+	/** Observe the root and imported paths when expansion is enabled. */
+	onPath?: (filePath: string) => void;
 }
 
 /** Resolve input as file path or literal string */
@@ -316,7 +324,7 @@ export async function resolvePromptInput(
 
 	try {
 		const text = await Bun.file(input).text();
-		return options.expandAtImports ? await expandAtImports(text, input) : text;
+		return options.expandAtImports ? await expandAtImports(text, input, { onPath: options.onPath }) : text;
 	} catch (error) {
 		if (!hasFsCode(error, "ENAMETOOLONG") && !isEnoent(error)) {
 			logger.warn(`Could not read ${description} file`, { path: input, error: String(error) });
@@ -330,6 +338,8 @@ export interface LoadContextFilesOptions {
 	cwd?: string;
 	/** Disabled extension IDs to honor instead of the process-global settings. */
 	disabledExtensions?: string[];
+	/** Observe source files and expanded imports for change detection. */
+	onPath?: (filePath: string) => void;
 }
 
 /**
@@ -396,7 +406,7 @@ export async function loadProjectContextFiles(
 			const contextFile = item as ContextFile;
 			return {
 				path: contextFile.path,
-				content: await expandAtImports(contextFile.content, contextFile.path),
+				content: await expandAtImports(contextFile.content, contextFile.path, { onPath: options.onPath }),
 				depth: contextFile.depth,
 			};
 		}),

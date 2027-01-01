@@ -43,6 +43,12 @@ export interface ConfigCandidate {
 	depth: number;
 }
 
+/** One expanded WATCHDOG.md source, retaining its path for change detection. */
+export interface WatchdogSource {
+	path: string;
+	content: string;
+}
+
 /**
  * Walk the watchdog/advisor config search path — the user agent dir plus every
  * directory from `cwd` up to the repo root (or home), probing both `<F>` and
@@ -132,6 +138,16 @@ export async function discoverWatchdogFiles(
 	agentDir?: string,
 	promptPreset: string = DEFAULT_PROMPT_PRESET,
 ): Promise<string[]> {
+	return (await discoverWatchdogSources(cwd, agentDir, promptPreset)).map(source => source.content);
+}
+
+/** Discover expanded watchdog blocks with source paths, for scoped live refresh. */
+export async function discoverWatchdogSources(
+	cwd: string,
+	agentDir?: string,
+	promptPreset: string = DEFAULT_PROMPT_PRESET,
+	onPath?: (filePath: string) => void,
+): Promise<WatchdogSource[]> {
 	const items = await collectConfigCandidates(cwd, agentDir, ["WATCHDOG.md"], { includeUser: false });
 	const userFile = await resolvePromptPresetFile(agentDir ?? getAgentDir(), promptPreset, "WATCHDOG.md");
 	if (userFile) {
@@ -142,10 +158,10 @@ export async function discoverWatchdogFiles(
 			depth: 0,
 		});
 	}
-	const blocks: string[] = [];
+	const blocks: WatchdogSource[] = [];
 	for (const item of items) {
-		const expanded = await expandAtImports(item.content, item.path);
-		blocks.push(`Especially pay attention to:\n<attention>\n${expanded}\n</attention>`);
+		const expanded = await expandAtImports(item.content, item.path, { onPath });
+		blocks.push({ path: item.path, content: `Especially pay attention to:\n<attention>\n${expanded}\n</attention>` });
 	}
 	return blocks;
 }

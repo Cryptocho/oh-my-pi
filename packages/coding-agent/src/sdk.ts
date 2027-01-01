@@ -53,11 +53,16 @@ import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi
 import personaPortraitReferencePrompt from "./prompts/system/persona-portrait-reference.md" with { type: "text" };
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
-import { discoverWatchdogFiles, formatActiveRepoWatchdogPrompt, formatAdvisorMemoryPrompt } from "./advisor/watchdog";
+import {
+	discoverWatchdogSources,
+	formatActiveRepoWatchdogPrompt,
+	formatAdvisorMemoryPrompt,
+	type WatchdogSource,
+} from "./advisor/watchdog";
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
-import { loadCapability } from "./capability";
+import { loadCapability, reset as resetCapabilityCache } from "./capability";
 import {
 	MAIN_AGENT_RULE_NAME,
 	type Rule,
@@ -285,10 +290,13 @@ import {
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
 	composeAppendPrompt,
+	dedupeContainedContextFiles,
+	discoverSystemPromptOverride,
 	loadDiscoveredAppendSystemPrompt,
 	loadProjectContextFiles as loadContextFilesInternal,
 	loadSystemPromptTemplateFile,
 	type PromptFiles,
+	type SystemPromptOverride,
 	projectSystemPromptToolMetadata,
 	withoutAgentsMd,
 } from "./system-prompt";
@@ -402,7 +410,7 @@ import {
 	cfgToolsCommandInline,
 	cfgSessionToolGates,
 } from "./tools/settings";
-import { cfgToolsFormat, cfgToolsTextToolCalls } from "./session/context-settings";
+import { cfgContextFilesExtra, cfgToolsFormat, cfgToolsTextToolCalls } from "./session/context-settings";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
@@ -446,6 +454,8 @@ import {
 	type SessionModelPreset,
 } from "./config/model-settings";
 import {
+	applyModelPreset,
+	applyPromptPresetModelLink,
 	formatModelPresetSwitch,
 	getModelPreset,
 	sameSessionModelPreset,
@@ -486,6 +496,34 @@ import {
 	cfgSnapcompactToolResults,
 	cfgWorkspaceAdditionalDirectories,
 } from "./session/context-settings";
+import {
+	getMemoryDocumentSnapshot,
+	getMemoryRoot,
+	memoryDocumentPath,
+	readCurrentMemoryDocumentSnapshot,
+	updateMemoryDocumentSnapshot,
+	type MemoryDocumentSnapshot,
+} from "./memories";
+import {
+	changedContextPaths,
+	contextFileSources,
+	contextPathSignatures,
+	contextRefreshWatchPaths,
+	contextSourceBaselineValue,
+	contextSourceStateValue,
+	memoryDocumentSources,
+	renderContextSourceDelta,
+	settleContextPathSignatures,
+	stickyRuleSources,
+	type ContextSourceSnapshot,
+	watchdogConfigSources,
+	watchdogContextSources,
+} from "./session/context-refresh";
+import {
+	CONTEXT_UPDATE_CUSTOM_TYPE,
+	latestContextUpdateEntries,
+	type ContextUpdateDetails,
+} from "./session/session-context";
 import {
 	cfgTaskBatch,
 	cfgTaskCrossInstance,
@@ -688,6 +726,10 @@ export interface CreateAgentSessionOptions {
 	promptPreset?: string;
 	/** @internal Startup-resolved metadata, so model and memory links use one file snapshot. */
 	promptPresetConfig?: PromptPresetConfig;
+	/** @internal The CLI-provided config is a startup snapshot, not a pinned caller override. */
+	promptPresetConfigFromDisk?: boolean;
+	/** @internal Whether the active model preset follows this prompt preset's disk config. */
+	promptPresetModelLinkFollowsConfig?: boolean;
 	/** Inherited session-local memory scope, used by child sessions instead of preset metadata. */
 	promptPresetMemory?: string;
 	/**
@@ -1171,10 +1213,12 @@ export async function discoverContextFiles(
 	cwd?: string,
 	_agentDir?: string,
 	disabledExtensions?: string[],
+	onPath?: (filePath: string) => void,
 ): Promise<Array<{ path: string; content: string; depth?: number }>> {
 	return await loadContextFilesInternal({
 		cwd: cwd ?? getProjectDir(),
 		disabledExtensions,
+		onPath,
 	});
 }
 
@@ -1957,15 +2001,20 @@ async function createAgentSessionScoped(
 	// Programmatic in-memory Settings are isolated from the host's ambient default preset metadata
 	// unless the caller explicitly selects a preset, supplies its metadata, or names an agentDir.
 	const hasSuppliedSettings = options.settings !== undefined || options.settingsManager !== undefined;
-	const promptPresetConfig =
-		options.promptPresetConfig ??
-		(options.agentDir === undefined &&
+	const isolatedPromptPresetConfig =
+		options.promptPresetConfig === undefined &&
+		options.agentDir === undefined &&
 		options.promptPreset === undefined &&
 		hasSuppliedSettings &&
 		settings.getStorage() === null &&
-		!settings.hasExplicitAgentDir
-			? {}
-			: await resolvePromptPresetConfig(agentDir, promptPreset));
+		!settings.hasExplicitAgentDir;
+	const promptPresetConfig =
+		options.promptPresetConfig ??
+		(isolatedPromptPresetConfig ? {} : await resolvePromptPresetConfig(agentDir, promptPreset));
+	let livePromptPresetConfig = promptPresetConfig;
+	const canRefreshPromptPresetConfigFromDisk =
+		options.promptPresetConfigFromDisk === true ||
+		(options.promptPresetConfig === undefined && !isolatedPromptPresetConfig);
 	const recordedPromptPresetMemory =
 		recordedPromptPresetEntry?.memory === null ||
 		(typeof recordedPromptPresetEntry?.memory === "string" && recordedPromptPresetEntry.memory.trim() !== "")
@@ -1975,21 +2024,53 @@ async function createAgentSessionScoped(
 		recordedPromptPreset !== undefined &&
 		promptPreset === recordedPromptPreset &&
 		(options.promptPreset === undefined || options.promptPreset === recordedPromptPreset);
-	const promptPresetMemory = Object.hasOwn(options, "promptPresetMemory")
+	const previousPresetConfigEntry = options.sessionManager
+		? latestContextUpdateEntries(options.sessionManager.getBranch(), "main").get(`preset-config:${promptPreset}`)
+		: undefined;
+	let previousPresetConfigForMemory: PromptPresetConfig | undefined;
+	if (typeof previousPresetConfigEntry?.details?.content === "string") {
+		try {
+			const parsed: unknown = JSON.parse(previousPresetConfigEntry.details.content);
+			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+				const record = parsed as { modelPreset?: unknown; memory?: unknown };
+				previousPresetConfigForMemory = {
+					...(typeof record.modelPreset === "string" ? { modelPreset: record.modelPreset } : {}),
+					...(typeof record.memory === "string" ? { memory: record.memory } : {}),
+				};
+			}
+		} catch {
+			// Current disk config remains authoritative when the saved config baseline is malformed.
+		}
+	}
+	const normalizedRecordedMemory = recordedPromptPresetMemory ?? undefined;
+	const recordedMemoryFollowsPresetConfig =
+		previousPresetConfigForMemory?.memory === normalizedRecordedMemory ||
+		(previousPresetConfigForMemory === undefined && promptPresetConfig.memory === normalizedRecordedMemory);
+	const hasExplicitPromptPresetMemory = Object.hasOwn(options, "promptPresetMemory");
+	const promptPresetMemory = hasExplicitPromptPresetMemory
 		? options.promptPresetMemory
-		: reuseRecordedPromptMemory && recordedPromptPresetMemory !== undefined
-			? (recordedPromptPresetMemory ?? undefined)
+		: reuseRecordedPromptMemory && recordedPromptPresetMemory !== undefined && !recordedMemoryFollowsPresetConfig
+			? normalizedRecordedMemory
 			: promptPresetConfig.memory;
+	let effectivePromptPresetMemoryFromConfig = promptPresetMemory;
 	const startupPromptPresetChanged =
 		recordedPromptPresetEntry !== undefined
 			? promptPreset !== recordedPromptPreset || promptPresetMemory !== (recordedPromptPresetMemory ?? undefined)
 			: options.promptPreset !== undefined;
-	const usePromptPresetModelLink =
+	let promptPresetModelLinkActive =
+		canRefreshPromptPresetConfigFromDisk &&
 		bindsProcessState &&
-		promptPresetConfig.modelPreset !== undefined &&
-		(options.promptPreset !== undefined || recordedModelPresetForStartup === undefined);
+		(options.promptPresetModelLinkFollowsConfig ??
+			(options.modelPreset === undefined &&
+				(options.promptPreset !== undefined || recordedModelPresetForStartup === undefined)));
+	let promptPresetMemoryFollowsConfig =
+		canRefreshPromptPresetConfigFromDisk &&
+		!hasExplicitPromptPresetMemory &&
+		(!reuseRecordedPromptMemory || recordedPromptPresetMemory === undefined || recordedMemoryFollowsPresetConfig);
 	const startupModelPreset = bindsProcessState
-		? (options.modelPreset ?? (usePromptPresetModelLink ? promptPresetConfig.modelPreset : undefined))
+		? promptPresetModelLinkActive
+			? promptPresetConfig.modelPreset
+			: options.modelPreset
 		: undefined;
 	if (bindsProcessState && startupModelPreset !== undefined) {
 		const lookup = getModelPreset(settings, startupModelPreset);
@@ -2131,8 +2212,26 @@ async function createAgentSessionScoped(
 	// at their respective consumer sites. Their work can overlap with model resolution, secret loading,
 	// session-context build, tool creation, and MCP discovery.
 	const excludeAgentsMd = options.excludeAgentsMd === true;
+	const contextDependencyPaths = new Set<string>();
+	const trackContextDependency = (filePath: string): void => {
+		contextDependencyPaths.add(path.resolve(filePath));
+	};
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
+	const retainUnreadableContextFiles = <T extends { path: string }>(
+		previous: readonly T[],
+		current: T[],
+		unreadablePaths: ReadonlySet<string>,
+	): T[] => {
+		const currentPaths = new Set(current.map(file => path.resolve(file.path)));
+		return [
+			...current,
+			...previous.filter(file => {
+				const resolved = path.resolve(file.path);
+				return unreadablePaths.has(resolved) && !currentPaths.has(resolved);
+			}),
+		];
+	};
 	let pinnedRules = options.rules;
 	let pinnedContextFiles = options.contextFiles
 		? contextFileFilter(options.contextFiles)
@@ -2141,7 +2240,9 @@ async function createAgentSessionScoped(
 			: undefined;
 	const contextFilesPromise = pinnedContextFiles
 		? Promise.resolve(pinnedContextFiles)
-		: logger.time("discoverContextFiles", discoverContextFiles, cwd, agentDir).then(contextFileFilter);
+		: logger
+				.time("discoverContextFiles", discoverContextFiles, cwd, agentDir, undefined, trackContextDependency)
+				.then(contextFileFilter);
 	contextFilesPromise.catch(() => {});
 	// Races startup work against STARTUP_SCAN_DEADLINE_MS; `undefined` means it timed out. The
 	// work keeps running in the background so caches still warm.
@@ -2197,11 +2298,21 @@ async function createAgentSessionScoped(
 	};
 	const activeRepoContextPromise = logger.time("resolveActiveRepoContext", resolveRepoContext, cwd);
 	activeRepoContextPromise.catch(() => {});
-	const watchdogFilesPromise = logger.time("discoverWatchdogFiles", () =>
-		discoverWatchdogFiles(cwd, agentDir, promptPreset),
+	const watchdogDependencyPaths = new Set<string>();
+	const trackWatchdogDependency = (filePath: string): void => {
+		watchdogDependencyPaths.add(path.resolve(filePath));
+	};
+	const watchdogSourcesPromise = logger.time("discoverWatchdogFiles", () =>
+		discoverWatchdogSources(cwd, agentDir, promptPreset, trackWatchdogDependency),
 	);
-	watchdogFilesPromise.catch(() => {});
-	const advisorConfigsPromise = logger.time("discoverAdvisorConfigs", () => discoverAdvisorConfigs(cwd, agentDir));
+	watchdogSourcesPromise.catch(() => {});
+	const advisorConfigDependencyPaths = new Set<string>();
+	const trackAdvisorConfigDependency = (filePath: string): void => {
+		advisorConfigDependencyPaths.add(path.resolve(filePath));
+	};
+	const advisorConfigsPromise = logger.time("discoverAdvisorConfigs", () =>
+		discoverAdvisorConfigs(cwd, agentDir, trackAdvisorConfigDependency),
+	);
 	advisorConfigsPromise.catch(() => {});
 	const promptTemplatesPromise = options.promptTemplates
 		? Promise.resolve(options.promptTemplates)
@@ -2280,6 +2391,26 @@ async function createAgentSessionScoped(
 		const merged = [...new Set([...existing, ...configuredDirs])];
 		await sessionManager.setAdditionalDirectories(merged);
 	}
+	const discoverMainContextFiles = async (
+		cwdPath: string,
+		primary: readonly { path: string; content: string }[],
+	): Promise<Array<{ path: string; content: string; depth?: number }>> => {
+		if (options.noContextFiles) return [...primary];
+		const additionalRoots = sessionManager
+			.getAdditionalDirectories()
+			.filter(root => path.resolve(root) !== path.resolve(cwdPath));
+		if (additionalRoots.length === 0) return [...primary];
+		const additional = await Promise.all(
+			additionalRoots.map(root =>
+				loadContextFilesInternal({
+					cwd: root,
+					disabledExtensions: [...cfgDisabledExtensions.get(settings)],
+					onPath: trackContextDependency,
+				}).catch(() => []),
+			),
+		);
+		return contextFileFilter(dedupeContainedContextFiles([...primary, ...additional.flat()]));
+	};
 	const providerSessionId = options.providerSessionId ?? sessionManager.getSessionId();
 	const taskPromptCacheKey = options.taskPromptCacheKey ?? sessionManager.getHeader()?.taskPromptCacheKey;
 	if (taskPromptCacheKey !== undefined) await sessionManager.setTaskPromptCacheKey(taskPromptCacheKey);
@@ -2627,21 +2758,37 @@ async function createAgentSessionScoped(
 	let rulebookRules = discovered.rulebookRules;
 	let alwaysApplyRules = discovered.alwaysApplyRules;
 
-	const [initialContextFiles, resolvedWorkspaceTree, watchdogFiles, initialActiveRepoContext, discoveredAdvisors] =
-		await Promise.all([
-			contextFilesPromise,
-			raceWithDeadline("buildWorkspaceTree", workspaceTreePromise ?? Promise.resolve(emptyWorkspaceTree)),
-			watchdogFilesPromise,
-			activeRepoContextPromise,
-			advisorConfigsPromise,
-		]);
+	const [
+		initialContextFiles,
+		resolvedWorkspaceTree,
+		initialWatchdogSources,
+		initialActiveRepoContext,
+		discoveredAdvisors,
+	] = await Promise.all([
+		contextFilesPromise,
+		raceWithDeadline("buildWorkspaceTree", workspaceTreePromise ?? Promise.resolve(emptyWorkspaceTree)),
+		watchdogSourcesPromise,
+		activeRepoContextPromise,
+		advisorConfigsPromise,
+	]);
 	let contextFiles = initialContextFiles;
+	let lastBuiltMainContextFiles: readonly { path: string; content: string }[] = initialContextFiles;
+	let watchdogSources = initialWatchdogSources;
+	let watchdogFiles = watchdogSources.map(source => source.content);
 	let toolRepoContext = initialActiveRepoContext;
 
 	let agent: Agent;
 	const effectiveGetApiKey =
 		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
+	let syncHotContext: NonNullable<AgentOptions["syncContextBeforeModelCall"]> = async () => false;
+	let captureRenderedContextSources: (() => Promise<ContextSourceSnapshot[]>) | undefined;
+	let recordRenderedPrompt:
+		| ((systemPrompt: readonly string[], sources: readonly ContextSourceSnapshot[]) => void)
+		| undefined;
+	let systemPromptOverride: SystemPromptOverride | undefined;
 	let session!: AgentSession;
+	let promptPresetConfigBaseline = JSON.stringify(livePromptPresetConfig);
+	let persistPromptPresetConfigBaseline: ((preset: string, config: PromptPresetConfig) => void) | undefined;
 	let hasSession = false;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
@@ -3811,7 +3958,7 @@ async function createAgentSessionScoped(
 				if (
 					!model &&
 					!hasExplicitModel &&
-					usePromptPresetModelLink &&
+					promptPresetModelLinkActive &&
 					startupModelPreset !== undefined &&
 					startupModelPreset === promptPresetConfig.modelPreset
 				) {
@@ -4467,7 +4614,14 @@ async function createAgentSessionScoped(
 				const [repoContext, refreshedContextFiles, ruleItems] = await Promise.all([
 					logger.time("resolveActiveRepoContext", resolveRepoContext, promptCwd),
 					pinnedContextFiles === undefined
-						? logger.time("discoverContextFiles", discoverContextFiles, promptCwd, agentDir, disabledExtensions)
+						? logger.time(
+								"discoverContextFiles",
+								discoverContextFiles,
+								promptCwd,
+								agentDir,
+								disabledExtensions,
+								trackContextDependency,
+							)
 						: undefined,
 					pinnedRules ??
 						logger
@@ -4532,9 +4686,10 @@ async function createAgentSessionScoped(
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors);
-				return {
-					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
-				};
+				const systemPrompt =
+					typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt;
+				recordRenderedPrompt?.(systemPrompt, []);
+				return { systemPrompt };
 			}
 
 			// Build combined append prompt: memory instructions + auto-learn guidance
@@ -4613,13 +4768,30 @@ async function createAgentSessionScoped(
 							readPromptFile(files.systemPromptTemplateFile, loadSystemPromptTemplateFile),
 						files.appendSystemPromptFile
 							? readPromptFile(files.appendSystemPromptFile, async file =>
-									expandAtImports(await Bun.file(file).text(), file),
+									expandAtImports(await Bun.file(file).text(), file, { onPath: trackContextDependency }),
 								)
 							: options.appendSystemPrompt === undefined
 								? loadDiscoveredAppendSystemPrompt()
 								: undefined,
 					])
 				: [];
+			if (files?.systemPromptTemplateFile && fileTemplate !== undefined) {
+				systemPromptOverride = {
+					kind: "template",
+					path: files.systemPromptTemplateFile,
+					content: fileTemplate,
+				};
+			} else if (
+				options.systemPrompt === undefined &&
+				options.systemPromptTemplate === undefined &&
+				files?.systemPromptFile === undefined
+			) {
+				systemPromptOverride = await discoverSystemPromptOverride(promptCwd, {
+					agentDir,
+					promptPreset: session?.promptPreset ?? promptPreset,
+					onPath: trackContextDependency,
+				});
+			}
 			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
@@ -4669,6 +4841,8 @@ async function createAgentSessionScoped(
 					? { mode: "compact", toolNames: [...toolNames, ...mountedPromptToolNames] }
 					: { mode: "full" },
 			);
+			const mainContextFilesForPrompt = await discoverMainContextFiles(promptCwd, contextFiles);
+			lastBuiltMainContextFiles = mainContextFilesForPrompt;
 			const defaultPrompt = await buildSystemPromptInternal({
 				cwd: promptCwd,
 				agentDir,
@@ -4685,7 +4859,7 @@ async function createAgentSessionScoped(
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
 				hiddenSkills: hiddenSkillNames,
-				contextFiles,
+				contextFiles: mainContextFilesForPrompt,
 				tools: promptTools,
 				toolNames,
 				rules: rulebookRules,
@@ -4734,6 +4908,7 @@ async function createAgentSessionScoped(
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
+				recordRenderedPrompt?.(defaultPrompt.systemPrompt, (await captureRenderedContextSources?.()) ?? []);
 				return defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
@@ -4741,6 +4916,7 @@ async function createAgentSessionScoped(
 			const catalog = defaultPrompt.toolCatalog;
 			const toolCatalog = catalog && promptBlocks.some(block => block.includes(catalog.text)) ? catalog : undefined;
 			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
+			recordRenderedPrompt?.(promptBlocks, (await captureRenderedContextSources?.()) ?? []);
 			return {
 				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
@@ -5320,24 +5496,25 @@ async function createAgentSessionScoped(
 			// per turn from the SessionManager.
 			cwdResolver: () => sessionManager.getCwd(),
 			convertToLlm: convertToLlmFinal,
-			syncContextBeforeModelCall: synchronizeInheritedRequestState
-				? async (_context, _signal, preparedModel) => {
-						if (options.modelRoleSync) await session?.settings.syncMirror();
-						await session?.waitForModelRoleSync();
-						const currentModel = session?.model;
-						const currentState = JSON.stringify([
-							currentModel ? formatModelStringWithRouting(currentModel) : undefined,
-							session?.thinkingLevel,
-							Object.entries(session?.serviceTierByFamily ?? {}).sort(([a], [b]) => a.localeCompare(b)),
-						]);
-						const changedAfterPreparation =
-							preparedModel !== undefined &&
-							lastLiveRequestState !== undefined &&
-							currentState !== lastLiveRequestState;
-						lastLiveRequestState = currentState;
-						return changedAfterPreparation;
-					}
-				: undefined,
+			syncContextBeforeModelCall: async (context, signal, preparedModel) => {
+				let changedAfterPreparation = false;
+				if (synchronizeInheritedRequestState) {
+					if (options.modelRoleSync) await session?.settings.syncMirror();
+					await session?.waitForModelRoleSync();
+					const currentModel = session?.model;
+					const currentState = JSON.stringify([
+						currentModel ? formatModelStringWithRouting(currentModel) : undefined,
+						session?.thinkingLevel,
+						Object.entries(session?.serviceTierByFamily ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+					]);
+					changedAfterPreparation =
+						preparedModel !== undefined &&
+						lastLiveRequestState !== undefined &&
+						currentState !== lastLiveRequestState;
+					lastLiveRequestState = currentState;
+				}
+				return (await syncHotContext(context, signal, preparedModel)) || changedAfterPreparation;
+			},
 			sessionId: providerSessionId,
 			promptCacheKey: providerPromptCacheKey,
 			deadline: options.deadline,
@@ -5750,8 +5927,25 @@ async function createAgentSessionScoped(
 					promptPresetAgentDir: agentDir,
 					promptPresetMemory,
 					applyPromptPreset: async preset => {
-						const files = await discoverWatchdogFiles(sessionManager.getCwd(), agentDir, preset);
-						const blocks = [...files];
+						watchdogDependencyPaths.clear();
+						const [files, presetConfig] = await Promise.all([
+							discoverWatchdogSources(sessionManager.getCwd(), agentDir, preset, trackWatchdogDependency),
+							resolvePromptPresetConfig(agentDir, preset),
+						]);
+						watchdogSources = files;
+						watchdogFiles = files.map(source => source.content);
+						livePromptPresetConfig = presetConfig;
+						promptPresetConfigBaseline = JSON.stringify(presetConfig);
+						promptPresetModelLinkActive =
+							canRefreshPromptPresetConfigFromDisk &&
+							bindsProcessState &&
+							!isSubagentSession &&
+							(options.promptPresetModelLinkFollowsConfig ?? options.modelPreset === undefined);
+						promptPresetMemoryFollowsConfig =
+							canRefreshPromptPresetConfigFromDisk && !Object.hasOwn(options, "promptPresetMemory");
+						effectivePromptPresetMemoryFromConfig = presetConfig.memory;
+						persistPromptPresetConfigBaseline?.(preset, presetConfig);
+						const blocks = [...watchdogFiles];
 						if (toolRepoContext) blocks.push(formatActiveRepoWatchdogPrompt(toolRepoContext));
 						session.setAdvisorWatchdogPrompt(blocks.length > 0 ? blocks.join("\n\n") : undefined);
 					},
@@ -5915,12 +6109,1098 @@ async function createAgentSessionScoped(
 				extensionRunner,
 			),
 		);
+		const memoryBackendForRefresh = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
+		const localMemoryForRefresh = memoryBackendForRefresh?.id === "local";
+		const startupCwd = sessionManager.getCwd();
+		const startupMemorySnapshot = localMemoryForRefresh
+			? await getMemoryDocumentSnapshot(agentDir, startupCwd, settings, session, session.promptPresetMemory)
+			: undefined;
+		const mainUsesGeneratedPrompt = options.systemPrompt === undefined || typeof options.systemPrompt === "function";
+		const startupMainContextFiles = await discoverMainContextFiles(startupCwd, contextFiles);
+		const explicitTemplatePath = options.promptFiles?.systemPromptTemplateFile;
+		const fixedSystemPrompt =
+			(options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") ||
+			options.promptFiles?.systemPromptFile !== undefined ||
+			options.systemPromptTemplate !== undefined;
+		if (explicitTemplatePath) {
+			systemPromptOverride = {
+				kind: "template",
+				path: explicitTemplatePath,
+				content: loadedPromptFiles.get(explicitTemplatePath),
+			};
+		} else if (!fixedSystemPrompt) {
+			systemPromptOverride = await discoverSystemPromptOverride(startupCwd, {
+				agentDir,
+				promptPreset: session.promptPreset,
+				onPath: trackContextDependency,
+			});
+		}
+		const memoryPathsFor = (cwdPath: string, memoryName: string | undefined): string[] => {
+			if (!localMemoryForRefresh) return [];
+			const root = getMemoryRoot(agentDir, cwdPath);
+			return [
+				memoryDocumentPath(agentDir, cwdPath, "global", memoryName),
+				memoryDocumentPath(agentDir, cwdPath, "project"),
+				path.join(root, "MEMORY.md"),
+				path.join(root, "learned.md"),
+			];
+		};
+		let currentAdvisorConfigs = discoveredAdvisors;
+		const sourcesFor = (
+			cwdPath: string,
+			mainContextItems: readonly { path: string; content: string }[],
+			advisorContextItems: readonly { path: string; content: string }[],
+			activeRuleItems: readonly Rule[],
+			watchdogItems: readonly WatchdogSource[],
+			advisorConfigItems: typeof discoveredAdvisors,
+			memorySnapshot: MemoryDocumentSnapshot | undefined,
+			memoryName: string | undefined,
+			promptOverride: SystemPromptOverride | undefined,
+		): ContextSourceSnapshot[] => {
+			const contextFilesByPath = new Map<
+				string,
+				{ file: { path: string; content: string }; main: boolean; advisor: boolean }
+			>();
+			const addContextFiles = (files: readonly { path: string; content: string }[], target: "main" | "advisor") => {
+				for (const file of files) {
+					const key = path.resolve(file.path);
+					const existing = contextFilesByPath.get(key);
+					if (existing) existing[target] = true;
+					else contextFilesByPath.set(key, { file, main: target === "main", advisor: target === "advisor" });
+				}
+			};
+			if (mainUsesGeneratedPrompt) addContextFiles(mainContextItems, "main");
+			addContextFiles(advisorContextItems, "advisor");
+			return [
+				...[...contextFilesByPath.values()].flatMap(({ file, main, advisor }) =>
+					contextFileSources([file], main && advisor ? "both" : main ? "main" : "advisor"),
+				),
+				...(mainUsesGeneratedPrompt && promptOverride?.kind === "template"
+					? [
+							{
+								key: `system-template:${path.resolve(promptOverride.path)}`,
+								label: promptOverride.path,
+								content: promptOverride.content ?? "",
+								audience: "main" as const,
+							},
+						]
+					: []),
+				...(mainUsesGeneratedPrompt ? stickyRuleSources(activeRuleItems) : []),
+				...watchdogContextSources(watchdogItems),
+				...watchdogConfigSources(advisorConfigItems),
+				...(memorySnapshot
+					? memoryDocumentSources(
+							memorySnapshot,
+							memoryDocumentPath(agentDir, cwdPath, "global", memoryName),
+							memoryDocumentPath(agentDir, cwdPath, "project"),
+							mainUsesGeneratedPrompt ? "both" : "advisor",
+						)
+					: []),
+			];
+		};
+		let pendingRenderedHead: { systemPrompt: readonly string[]; sources: ContextSourceSnapshot[] } | undefined;
+		let pendingHeadFoldForDispatch: { systemPrompt: readonly string[]; sources: ContextSourceSnapshot[] } | undefined;
+		captureRenderedContextSources = async () =>
+			sourcesFor(
+				sessionManager.getCwd(),
+				lastBuiltMainContextFiles,
+				contextFiles,
+				alwaysApplyRules,
+				watchdogSources,
+				currentAdvisorConfigs,
+				localMemoryForRefresh
+					? await getMemoryDocumentSnapshot(
+							agentDir,
+							sessionManager.getCwd(),
+							settings,
+							session,
+							session.promptPresetMemory,
+						)
+					: undefined,
+				session.promptPresetMemory,
+				systemPromptOverride,
+			);
+		recordRenderedPrompt = (systemPrompt, sources) => {
+			pendingRenderedHead = { systemPrompt: [...systemPrompt], sources: [...sources] };
+		};
+		const appendContextUpdateEntry = (
+			details: ContextUpdateDetails,
+			content: string,
+			baselineOnly = false,
+			persist = true,
+		): AgentMessage => {
+			const fullDetails: ContextUpdateDetails = {
+				...details,
+				...(baselineOnly ? { baselineOnly: true as const } : {}),
+			};
+			const timestamp = Date.now();
+			if (persist) {
+				sessionManager.appendCustomMessageEntry(
+					CONTEXT_UPDATE_CUSTOM_TYPE,
+					content,
+					false,
+					fullDetails,
+					"agent",
+					timestamp,
+				);
+			}
+			return {
+				role: "custom",
+				customType: CONTEXT_UPDATE_CUSTOM_TYPE,
+				content,
+				display: false,
+				details: fullDetails,
+				attribution: "agent",
+				timestamp,
+			};
+		};
+		const startupSources = sourcesFor(
+			startupCwd,
+			startupMainContextFiles,
+			contextFiles,
+			alwaysApplyRules,
+			watchdogSources,
+			currentAdvisorConfigs,
+			startupMemorySnapshot,
+			session.promptPresetMemory,
+			systemPromptOverride,
+		);
+		const sourceTargetNames = (source: ContextSourceSnapshot): ("main" | "advisor")[] =>
+			source.audience === "both" ? ["main", "advisor"] : [source.audience];
+		const sourceBaselines: Record<"main" | "advisor", Map<string, string | null>> = {
+			main: new Map(),
+			advisor: new Map(),
+		};
+		const sourceLatest: Record<"main" | "advisor", Map<string, string | null>> = {
+			main: new Map(),
+			advisor: new Map(),
+		};
+		const sourceLabels = new Map<string, string>();
+		const sourceAudiences = new Map<string, Set<"main" | "advisor">>();
+		const resetContextKeys = new Set<string>();
+		const pendingMainContextUpdates = new Map<string, AgentMessage>();
+		const mutableMainContextUpdates = new Map<string, AgentMessage>();
+		const activeMainContextUpdates: AgentMessage[] = [];
+		let mainContextForCurrentPreparation:
+			| Parameters<NonNullable<AgentOptions["syncContextBeforeModelCall"]>>[0]
+			| undefined;
+		const foldedMainContextKeys = new Set<string>();
+		const foldedMainMessagesToRemove = new Set<AgentMessage>();
+		const foldedMainMessagesAwaitingCommit = new Set<AgentMessage>();
+		const startupBranch = sessionManager.getBranch();
+		const previousMainContext = latestContextUpdateEntries(startupBranch, "main");
+		const previousAdvisorContext = latestContextUpdateEntries(sessionManager.getBranch(), "advisor");
+		const startupHeadMatchesFreshPrompt =
+			!startupPromptPresetChanged && JSON.stringify(agent.state.systemPrompt) === JSON.stringify(systemPrompt);
+		const startupNeedsCleanMainHead = !startupHeadMatchesFreshPrompt;
+		for (const source of startupSources) {
+			const targets = sourceTargetNames(source);
+			for (const target of targets) {
+				const state = source.content ? contextSourceStateValue(source, target) : null;
+				sourceBaselines[target].set(source.key, source.content || null);
+				sourceLatest[target].set(source.key, state);
+				if (target === "main" && previousMainContext.has(source.key)) resetContextKeys.add(source.key);
+				const audiences = sourceAudiences.get(source.key) ?? new Set<"main" | "advisor">();
+				audiences.add(target);
+				sourceAudiences.set(source.key, audiences);
+				if (target === "advisor") {
+					appendContextUpdateEntry(
+						{
+							key: source.key,
+							content: source.content ? contextSourceBaselineValue(source, target) : null,
+							audience: target,
+							...(source.advisorName ? { advisorName: source.advisorName } : {}),
+						},
+						"",
+						true,
+					);
+				} else {
+					appendContextUpdateEntry(
+						{
+							key: source.key,
+							content: source.content ? contextSourceBaselineValue(source, target) : null,
+							audience: target,
+							...(startupHeadMatchesFreshPrompt && previousMainContext.has(source.key)
+								? { foldedHead: true as const }
+								: {}),
+						},
+						"",
+						true,
+					);
+				}
+			}
+			sourceLabels.set(source.key, source.label);
+		}
+		for (const [audience, entries] of [
+			["main", previousMainContext],
+			["advisor", previousAdvisorContext],
+		] as const) {
+			for (const [key, entry] of entries) {
+				if (key.startsWith("preset-config:")) continue;
+				const targets = sourceAudiences.get(key) ?? new Set<"main" | "advisor">();
+				if (targets.has(audience)) continue;
+				sourceLabels.set(key, key);
+				targets.add(audience);
+				sourceAudiences.set(key, targets);
+				const previousAdvisorName =
+					audience === "advisor" ? (entry.details as ContextUpdateDetails | undefined)?.advisorName : undefined;
+				sourceBaselines[audience].set(key, null);
+				sourceLatest[audience].set(key, null);
+				if (audience === "main") resetContextKeys.add(key);
+				appendContextUpdateEntry(
+					{
+						key,
+						content: null,
+						audience,
+						...(previousAdvisorName ? { advisorName: previousAdvisorName } : {}),
+						...(audience === "main" && startupHeadMatchesFreshPrompt ? { foldedHead: true as const } : {}),
+					},
+					"",
+					true,
+				);
+			}
+		}
+		for (let index = agent.state.messages.length - 1; index >= 0; index--) {
+			const message = agent.state.messages[index];
+			if (
+				message?.role !== "custom" ||
+				message.customType !== CONTEXT_UPDATE_CUSTOM_TYPE ||
+				typeof message.details !== "object" ||
+				message.details === null ||
+				!("key" in message.details) ||
+				typeof message.details.key !== "string" ||
+				!resetContextKeys.has(message.details.key)
+			) {
+				continue;
+			}
+			agent.state.messages.splice(index, 1);
+		}
+		const presetConfigKey = `preset-config:${session.promptPreset}`;
+		const previousPresetConfig = previousMainContext.get(presetConfigKey)?.details?.content;
+		if (typeof previousPresetConfig === "string") {
+			promptPresetConfigBaseline = previousPresetConfig;
+			try {
+				const parsed: unknown = JSON.parse(previousPresetConfig);
+				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+					const record = parsed as { modelPreset?: unknown; memory?: unknown };
+					livePromptPresetConfig = {
+						...(typeof record.modelPreset === "string" ? { modelPreset: record.modelPreset } : {}),
+						...(typeof record.memory === "string" ? { memory: record.memory } : {}),
+					};
+				}
+			} catch {
+				// A malformed legacy baseline is ignored; the current preset file is authoritative.
+			}
+		} else {
+			promptPresetConfigBaseline = JSON.stringify(livePromptPresetConfig);
+			appendContextUpdateEntry(
+				{
+					key: presetConfigKey,
+					content: promptPresetConfigBaseline,
+					audience: "main",
+				},
+				"",
+				true,
+			);
+		}
+		let lastAdvisorConfigSnapshot = JSON.stringify(discoveredAdvisors);
+		let contextSignatures: Map<string, string> | undefined;
+		let lastRefreshSettingsRevision = settings.revision;
+		let mainPromptRebuildPending = false;
+		let lastRefreshModelKey = session.model ? wireModelKey(session.model) : undefined;
+		const warnedUnreadableContextPaths = new Set<string>();
+		let currentRuleItems = allRules;
+		let currentMainContextFiles = startupMainContextFiles;
+		let currentMemoryName = session.promptPresetMemory;
+		let currentMemorySnapshot = startupMemorySnapshot;
+		const contextTargets = (source: ContextSourceSnapshot): ("main" | "advisor")[] => sourceTargetNames(source);
+		const forceMainPromptRefresh = async (
+			context: Parameters<NonNullable<AgentOptions["syncContextBeforeModelCall"]>>[0],
+			preparedModel: Parameters<NonNullable<AgentOptions["syncContextBeforeModelCall"]>>[2],
+		): Promise<boolean> => {
+			try {
+				await session.forceHeadFold();
+				mainPromptRebuildPending = false;
+			} catch (error) {
+				logger.warn("Could not rebuild Main prompt after hot context change", { error: String(error) });
+				return false;
+			}
+			const nextSystemPrompt = session.systemPrompt;
+			if (JSON.stringify(context.systemPrompt) === JSON.stringify(nextSystemPrompt)) return false;
+			context.systemPrompt = [...nextSystemPrompt];
+			return preparedModel !== undefined;
+		};
+		const persistPromptPresetBaseline = (preset: string, config: PromptPresetConfig): void => {
+			const content = JSON.stringify(config);
+			promptPresetConfigBaseline = content;
+			appendContextUpdateEntry({ key: `preset-config:${preset}`, content, audience: "main" }, "", true);
+		};
+		persistPromptPresetConfigBaseline = persistPromptPresetBaseline;
+		const queueContextUpdate = (
+			message: AgentMessage,
+			audience: "main" | "advisor" | "both",
+			advisorName?: string,
+		): void => {
+			if (audience !== "advisor" && message.role === "custom" && message.customType === CONTEXT_UPDATE_CUSTOM_TYPE) {
+				const details = message.details as Partial<ContextUpdateDetails> | undefined;
+				if (typeof details?.key === "string") pendingMainContextUpdates.set(details.key, message);
+			}
+			if (audience !== "main") session.queueAdvisorContextUpdate(message, advisorName);
+		};
+		const drainPendingMainContextUpdates = (
+			context: Parameters<NonNullable<AgentOptions["syncContextBeforeModelCall"]>>[0],
+			preparedModel: Parameters<NonNullable<AgentOptions["syncContextBeforeModelCall"]>>[2],
+		): boolean => {
+			if (preparedModel === undefined && context !== mainContextForCurrentPreparation) {
+				mainContextForCurrentPreparation = context;
+				mutableMainContextUpdates.clear();
+				activeMainContextUpdates.length = 0;
+			}
+			for (let index = context.messages.length - 1; index >= 0; index--) {
+				if (foldedMainMessagesAwaitingCommit.has(context.messages[index]!)) {
+					context.messages.splice(index, 1);
+				}
+			}
+			for (let index = agent.state.messages.length - 1; index >= 0; index--) {
+				if (foldedMainMessagesAwaitingCommit.has(agent.state.messages[index]!)) {
+					agent.state.messages.splice(index, 1);
+				}
+			}
+			for (const [key, message] of pendingMainContextUpdates) {
+				if (foldedMainMessagesAwaitingCommit.has(message)) pendingMainContextUpdates.delete(key);
+			}
+			for (const [key, message] of mutableMainContextUpdates) {
+				if (foldedMainMessagesAwaitingCommit.has(message)) mutableMainContextUpdates.delete(key);
+			}
+			for (let index = activeMainContextUpdates.length - 1; index >= 0; index--) {
+				if (foldedMainMessagesAwaitingCommit.has(activeMainContextUpdates[index]!)) {
+					activeMainContextUpdates.splice(index, 1);
+				}
+			}
+			if (foldedMainContextKeys.size > 0) {
+				for (const message of foldedMainMessagesToRemove) {
+					foldedMainMessagesAwaitingCommit.add(message);
+				}
+				for (let index = context.messages.length - 1; index >= 0; index--) {
+					if (foldedMainMessagesToRemove.has(context.messages[index]!)) context.messages.splice(index, 1);
+				}
+				for (let index = agent.state.messages.length - 1; index >= 0; index--) {
+					if (foldedMainMessagesToRemove.has(agent.state.messages[index]!)) {
+						agent.state.messages.splice(index, 1);
+					}
+				}
+				for (const [key, message] of pendingMainContextUpdates) {
+					if (foldedMainMessagesToRemove.has(message)) pendingMainContextUpdates.delete(key);
+				}
+				for (const [key, message] of mutableMainContextUpdates) {
+					if (foldedMainMessagesToRemove.has(message)) mutableMainContextUpdates.delete(key);
+				}
+				for (let index = activeMainContextUpdates.length - 1; index >= 0; index--) {
+					if (foldedMainMessagesToRemove.has(activeMainContextUpdates[index]!)) {
+						activeMainContextUpdates.splice(index, 1);
+					}
+				}
+				foldedMainMessagesToRemove.clear();
+				foldedMainContextKeys.clear();
+			}
+			if (pendingMainContextUpdates.size === 0) {
+				if (preparedModel !== undefined) {
+					mainContextForCurrentPreparation = undefined;
+					mutableMainContextUpdates.clear();
+				}
+				return false;
+			}
+			let contextChanged = false;
+			for (const [key, message] of pendingMainContextUpdates) {
+				const previous = mutableMainContextUpdates.get(key);
+				if (previous && previous !== message && !agent.state.messages.includes(previous)) {
+					const index = context.messages.indexOf(previous);
+					if (index >= 0) {
+						context.messages.splice(index, 1);
+						contextChanged = true;
+					}
+					const activeIndex = activeMainContextUpdates.indexOf(previous);
+					if (activeIndex >= 0) activeMainContextUpdates.splice(activeIndex, 1);
+				}
+				if (!context.messages.includes(message)) {
+					context.messages.push(message);
+					contextChanged = true;
+				}
+				if (!activeMainContextUpdates.includes(message)) activeMainContextUpdates.push(message);
+				mutableMainContextUpdates.set(key, message);
+			}
+			pendingMainContextUpdates.clear();
+			if (preparedModel !== undefined && !contextChanged) {
+				mainContextForCurrentPreparation = undefined;
+				mutableMainContextUpdates.clear();
+			}
+			return preparedModel !== undefined && contextChanged;
+		};
+		let contextRefreshTail: Promise<void> = Promise.resolve();
+		const syncHotContextFor = async (
+			context: Parameters<NonNullable<AgentOptions["syncContextBeforeModelCall"]>>[0],
+			signal: Parameters<NonNullable<AgentOptions["syncContextBeforeModelCall"]>>[1],
+			preparedModel: Parameters<NonNullable<AgentOptions["syncContextBeforeModelCall"]>>[2],
+			caller: "main" | "advisor",
+		): Promise<boolean> => {
+			const previousRefresh = contextRefreshTail;
+			let releaseRefresh!: () => void;
+			contextRefreshTail = new Promise<void>(resolve => {
+				releaseRefresh = resolve;
+			});
+			await previousRefresh;
+			try {
+				if (session.isDisposed || signal?.aborted) return false;
+				const cwdPath = sessionManager.getCwd();
+				const refreshModelKey = session.model ? wireModelKey(session.model) : undefined;
+				if (refreshModelKey !== lastRefreshModelKey) {
+					lastRefreshModelKey = refreshModelKey;
+					mainPromptRebuildPending = true;
+				}
+				const watchPaths = contextRefreshWatchPaths({
+					cwd: cwdPath,
+					agentDir,
+					promptPreset: session.promptPreset,
+					extraContextNames: cfgContextFilesExtra.get(settings),
+					additionalRoots: sessionManager.getAdditionalDirectories(),
+					disabledExtensions: cfgDisabledExtensions.get(settings),
+					observedFiles: [
+						...contextDependencyPaths,
+						...watchdogDependencyPaths,
+						...advisorConfigDependencyPaths,
+						...contextFiles.map(file => file.path),
+						...currentMainContextFiles.map(file => file.path),
+						...currentRuleItems.map(rule => rule.path),
+						...watchdogSources.map(source => source.path),
+					],
+					memoryFiles: memoryPathsFor(cwdPath, session.promptPresetMemory),
+					promptFiles: [
+						options.promptFiles?.systemPromptFile,
+						options.promptFiles?.systemPromptTemplateFile,
+						options.promptFiles?.appendSystemPromptFile,
+					],
+				});
+				const nextSignatures = await contextPathSignatures(watchPaths);
+				const changedPaths = changedContextPaths(contextSignatures, nextSignatures);
+				const unreadableContextPaths = new Set(
+					[...nextSignatures].filter(([, signature]) => signature.startsWith("unreadable:")).map(([file]) => file),
+				);
+				for (const file of [...contextFiles, ...currentMainContextFiles]) {
+					const resolved = path.resolve(file.path);
+					if (unreadableContextPaths.has(resolved)) {
+						if (!warnedUnreadableContextPaths.has(resolved)) {
+							warnedUnreadableContextPaths.add(resolved);
+							logger.warn("Context file is unreadable; keeping its last loaded text", { path: file.path });
+						}
+					} else warnedUnreadableContextPaths.delete(resolved);
+				}
+				const settingsChanged = settings.revision !== lastRefreshSettingsRevision;
+				if (contextSignatures !== undefined && changedPaths.length === 0 && !settingsChanged) {
+					const mainPromptChanged =
+						caller === "main" && mainPromptRebuildPending
+							? await forceMainPromptRefresh(context, preparedModel)
+							: false;
+					const mainContextChanged = caller === "main" && drainPendingMainContextUpdates(context, preparedModel);
+					return preparedModel !== undefined && (mainPromptChanged || mainContextChanged);
+				}
+				const scanSettingsRevision = settings.revision;
+
+				resetCapabilityCache();
+				contextDependencyPaths.clear();
+				watchdogDependencyPaths.clear();
+				advisorConfigDependencyPaths.clear();
+				const disabledExtensions = [...cfgDisabledExtensions.get(settings)];
+				let refreshedContextFiles: Array<{ path: string; content: string }>;
+				if (pinnedContextFiles !== undefined) refreshedContextFiles = pinnedContextFiles;
+				else if (options.noContextFiles) refreshedContextFiles = [];
+				else {
+					try {
+						const discovered = contextFileFilter(
+							await discoverContextFiles(cwdPath, agentDir, disabledExtensions, trackContextDependency),
+						);
+						refreshedContextFiles = retainUnreadableContextFiles(
+							contextFiles,
+							discovered,
+							unreadableContextPaths,
+						);
+					} catch (error) {
+						if (!warnedUnreadableContextPaths.has("context-discovery")) {
+							warnedUnreadableContextPaths.add("context-discovery");
+							logger.warn("Context-file refresh failed; keeping last loaded context", { error: String(error) });
+						}
+						refreshedContextFiles = contextFiles;
+					}
+				}
+				let refreshedMainContextFiles = await discoverMainContextFiles(cwdPath, refreshedContextFiles);
+				refreshedMainContextFiles = retainUnreadableContextFiles(
+					currentMainContextFiles,
+					refreshedMainContextFiles,
+					unreadableContextPaths,
+				);
+				for (const file of refreshedContextFiles) trackContextDependency(file.path);
+				const refreshedRules =
+					pinnedRules ??
+					(
+						await loadCapability<Rule>(ruleCapability.id, {
+							cwd: cwdPath,
+							agentDir,
+							promptPreset: session.promptPreset,
+							disabledExtensions,
+						})
+					).items;
+				const refreshedWatchdogSources = await discoverWatchdogSources(
+					cwdPath,
+					agentDir,
+					session.promptPreset,
+					trackWatchdogDependency,
+				);
+				const refreshedAdvisorConfigs = await discoverAdvisorConfigs(
+					cwdPath,
+					agentDir,
+					trackAdvisorConfigDependency,
+				);
+				let modelChanged = false;
+
+				let nextPromptPresetConfig: PromptPresetConfig;
+				try {
+					nextPromptPresetConfig = canRefreshPromptPresetConfigFromDisk
+						? await resolvePromptPresetConfig(agentDir, session.promptPreset)
+						: livePromptPresetConfig;
+				} catch (error) {
+					logger.warn("Could not refresh prompt preset settings; keeping their last loaded values", {
+						preset: session.promptPreset,
+						error: String(error),
+					});
+					nextPromptPresetConfig = livePromptPresetConfig;
+				}
+				const nextPromptPresetConfigText = JSON.stringify(nextPromptPresetConfig);
+				if (nextPromptPresetConfigText !== promptPresetConfigBaseline) {
+					const previousConfig = livePromptPresetConfig;
+					if (
+						promptPresetMemoryFollowsConfig &&
+						session.promptPresetMemory !== effectivePromptPresetMemoryFromConfig
+					) {
+						promptPresetMemoryFollowsConfig = false;
+					}
+					const activeModelPreset = settings.sessionModelPreset?.preset;
+					const modelLinkStillEffective =
+						promptPresetModelLinkActive &&
+						(activeModelPreset === previousConfig.modelPreset ||
+							activeModelPreset === promptPresetConfig.modelPreset);
+					if (promptPresetModelLinkActive && !modelLinkStillEffective) promptPresetModelLinkActive = false;
+					if (
+						!isSubagentSession &&
+						modelLinkStillEffective &&
+						previousConfig.modelPreset !== nextPromptPresetConfig.modelPreset
+					) {
+						const previousModel = session.model;
+						try {
+							const result = nextPromptPresetConfig.modelPreset
+								? await applyPromptPresetModelLink(settings, session, nextPromptPresetConfig.modelPreset)
+								: previousConfig.modelPreset &&
+									  settings.sessionModelPreset?.preset === previousConfig.modelPreset
+									? await applyModelPreset(settings, session, undefined, { updateDefault: false })
+									: undefined;
+							if (result && result.kind !== "switched") {
+								throw new Error(
+									formatModelPresetSwitch(
+										nextPromptPresetConfig.modelPreset ?? previousConfig.modelPreset ?? "",
+										result,
+									),
+								);
+							}
+							modelChanged =
+								(previousModel ? wireModelKey(previousModel) : undefined) !==
+								(session.model ? wireModelKey(session.model) : undefined);
+							// Keep following the disk link even when it was removed, so a later
+							// addition can become effective unless the operator overrides it.
+						} catch (error) {
+							logger.warn("Prompt preset model link could not be applied", {
+								preset: nextPromptPresetConfig.modelPreset ?? previousConfig.modelPreset,
+								error: String(error),
+							});
+						}
+					}
+					if (promptPresetMemoryFollowsConfig) {
+						if (mainUsesGeneratedPrompt && session.promptPresetMemory !== nextPromptPresetConfig.memory) {
+							mainPromptRebuildPending = true;
+						}
+						session.setPromptPresetMemory(nextPromptPresetConfig.memory);
+						effectivePromptPresetMemoryFromConfig = nextPromptPresetConfig.memory;
+					}
+					livePromptPresetConfig = nextPromptPresetConfig;
+					persistPromptPresetBaseline(session.promptPreset, nextPromptPresetConfig);
+					currentMemoryName = session.promptPresetMemory;
+				}
+
+				currentAdvisorConfigs = refreshedAdvisorConfigs;
+				const advisorConfigSnapshot = JSON.stringify(refreshedAdvisorConfigs);
+				if (advisorConfigSnapshot !== lastAdvisorConfigSnapshot) {
+					lastAdvisorConfigSnapshot = advisorConfigSnapshot;
+					session.queueAdvisorConfigReload(
+						refreshedAdvisorConfigs.advisors,
+						refreshedAdvisorConfigs.sharedInstructions,
+						refreshedAdvisorConfigs.sharedMaxNotesPerUpdate,
+						refreshedAdvisorConfigs.warnings,
+					);
+				}
+				const refreshedModelKey = session.model ? wireModelKey(session.model) : undefined;
+				if (refreshedModelKey !== lastRefreshModelKey) {
+					lastRefreshModelKey = refreshedModelKey;
+					mainPromptRebuildPending = true;
+				}
+
+				contextFiles = refreshedContextFiles;
+				currentMainContextFiles = refreshedMainContextFiles;
+				toolSession.contextFiles = contextFiles;
+				session.storeAdvisorContextFiles(contextFiles);
+				currentRuleItems = refreshedRules;
+				const ttsrSettings = cfgTtsr.get(settings);
+				const buckets = bucketRules(refreshedRules, ttsrManager, {
+					builtinRules: ttsrSettings.builtinRules,
+					disabledRules: ttsrSettings.disabledRules,
+					agentName: resolvedAgentName,
+					replaceTtsrRules: true,
+				});
+				rulebookRules = buckets.rulebookRules;
+				alwaysApplyRules = buckets.alwaysApplyRules;
+				const activeRules = [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()];
+				toolSession.rules = refreshedRules;
+				toolSession.activeRules = activeRules;
+				if (!options.parentTaskPrefix) setActiveRules(activeRules);
+				watchdogSources = refreshedWatchdogSources;
+				watchdogFiles = refreshedWatchdogSources.map(source => source.content);
+				toolRepoContext = await resolveRepoContext(cwdPath);
+				const watchdogPromptBlocks = [...watchdogFiles];
+				if (toolRepoContext) watchdogPromptBlocks.push(formatActiveRepoWatchdogPrompt(toolRepoContext));
+				session.storeAdvisorWatchdogPrompt(
+					watchdogPromptBlocks.length > 0 ? watchdogPromptBlocks.join("\n\n") : undefined,
+				);
+
+				let refreshedMemorySnapshot: MemoryDocumentSnapshot | undefined;
+				if (localMemoryForRefresh) {
+					refreshedMemorySnapshot = await readCurrentMemoryDocumentSnapshot(
+						agentDir,
+						cwdPath,
+						settings,
+						session.promptPresetMemory,
+					);
+					if (
+						currentMemoryName !== session.promptPresetMemory ||
+						JSON.stringify(refreshedMemorySnapshot) !== JSON.stringify(currentMemorySnapshot)
+					) {
+						updateMemoryDocumentSnapshot(
+							agentDir,
+							cwdPath,
+							session,
+							refreshedMemorySnapshot,
+							session.promptPresetMemory,
+						);
+						const memoryInstructions = await memoryBackendForRefresh!.buildDeveloperInstructions(
+							agentDir,
+							cwdPath,
+							settings,
+							session,
+							options.taskDepth ?? 0,
+							sessionManager,
+							session.promptPresetMemory,
+						);
+						session.setAdvisorMemoryPrompt(formatAdvisorMemoryPrompt(memoryInstructions));
+						currentMemoryName = session.promptPresetMemory;
+						currentMemorySnapshot = refreshedMemorySnapshot;
+					}
+				}
+
+				const previousSystemPromptOverride = systemPromptOverride;
+				let refreshedSystemPromptOverride = systemPromptOverride;
+				if (explicitTemplatePath && changedPaths.includes(path.resolve(explicitTemplatePath))) {
+					try {
+						refreshedSystemPromptOverride = {
+							kind: "template",
+							path: explicitTemplatePath,
+							content: await loadSystemPromptTemplateFile(explicitTemplatePath),
+						};
+					} catch (error) {
+						logger.warn("Explicit system prompt template is unreadable; keeping its last loaded text", {
+							path: explicitTemplatePath,
+							error: String(error),
+						});
+					}
+				} else if (!explicitTemplatePath && !fixedSystemPrompt) {
+					refreshedSystemPromptOverride = await discoverSystemPromptOverride(cwdPath, {
+						agentDir,
+						promptPreset: session.promptPreset,
+						onPath: trackContextDependency,
+					});
+				}
+				systemPromptOverride = refreshedSystemPromptOverride;
+				if (
+					mainUsesGeneratedPrompt &&
+					JSON.stringify(previousSystemPromptOverride) !== JSON.stringify(refreshedSystemPromptOverride)
+				) {
+					mainPromptRebuildPending = true;
+				}
+
+				const refreshedSources = sourcesFor(
+					cwdPath,
+					refreshedMainContextFiles,
+					contextFiles,
+					alwaysApplyRules,
+					watchdogSources,
+					refreshedAdvisorConfigs,
+					refreshedMemorySnapshot,
+					session.promptPresetMemory,
+					systemPromptOverride,
+				);
+				const refreshedByKey = new Map(refreshedSources.map(source => [source.key, source]));
+				const mainPromptChanged =
+					caller === "main" && mainPromptRebuildPending
+						? await forceMainPromptRefresh(context, preparedModel)
+						: false;
+				const allSourceKeys = new Set([...sourceAudiences.keys(), ...refreshedByKey.keys()]);
+				for (const key of allSourceKeys) {
+					const source = refreshedByKey.get(key);
+					const sourceTargets = source ? contextTargets(source) : [];
+					if (source) {
+						sourceLabels.set(key, source.label);
+						const targets = sourceAudiences.get(key) ?? new Set<"main" | "advisor">();
+						for (const target of sourceTargets) targets.add(target);
+						sourceAudiences.set(key, targets);
+					}
+					const targets = sourceAudiences.get(key);
+					if (!targets) continue;
+					const advisorName =
+						source?.advisorName ??
+						(previousAdvisorContext.get(key)?.details as ContextUpdateDetails | undefined)?.advisorName;
+					const sourceContentFor = (target: "main" | "advisor"): string | null =>
+						source && sourceTargets.includes(target) ? source.content || null : null;
+					const afterStateFor = (target: "main" | "advisor"): string | null =>
+						sourceContentFor(target)
+							? contextSourceStateValue({ ...source!, content: sourceContentFor(target)! }, target)
+							: null;
+					const plans: Array<{
+						target: "main" | "advisor";
+						content: string;
+						body: string;
+					}> = [];
+					for (const target of targets) {
+						const afterState = afterStateFor(target);
+						if (!sourceBaselines[target].has(key)) {
+							sourceBaselines[target].set(key, null);
+							sourceLatest[target].set(key, null);
+							appendContextUpdateEntry({ key, content: null, audience: target }, "", true);
+						}
+						const hadState = sourceLatest[target].has(key);
+						const beforeState = sourceLatest[target].get(key) ?? null;
+						if (hadState && beforeState === afterState) continue;
+						const baseline = sourceBaselines[target].get(key) ?? null;
+						const sourceContent = sourceContentFor(target);
+						plans.push({
+							target,
+							content: afterState ?? "",
+							body: renderContextSourceDelta(sourceLabels.get(key) ?? key, baseline, sourceContent),
+						});
+					}
+					for (const plan of plans) {
+						const afterState = plan.content || null;
+						const message = appendContextUpdateEntry(
+							{
+								key,
+								content: afterState,
+								audience: plan.target,
+								...(plan.target === "advisor" && advisorName ? { advisorName } : {}),
+							},
+							plan.body,
+							false,
+							plan.target === "advisor",
+						);
+						queueContextUpdate(message, plan.target, plan.target === "advisor" ? advisorName : undefined);
+						sourceLatest[plan.target].set(key, afterState);
+					}
+				}
+
+				const refreshedWatchPaths = contextRefreshWatchPaths({
+					cwd: cwdPath,
+					agentDir,
+					promptPreset: session.promptPreset,
+					extraContextNames: cfgContextFilesExtra.get(settings),
+					additionalRoots: sessionManager.getAdditionalDirectories(),
+					disabledExtensions,
+					observedFiles: [
+						...contextDependencyPaths,
+						...watchdogDependencyPaths,
+						...advisorConfigDependencyPaths,
+						...contextFiles.map(file => file.path),
+						...currentMainContextFiles.map(file => file.path),
+						...currentRuleItems.map(rule => rule.path),
+						...watchdogSources.map(source => source.path),
+					],
+					memoryFiles: memoryPathsFor(cwdPath, session.promptPresetMemory),
+					promptFiles: [
+						options.promptFiles?.systemPromptFile,
+						options.promptFiles?.systemPromptTemplateFile,
+						options.promptFiles?.appendSystemPromptFile,
+					],
+				});
+				const completedSignatures = await contextPathSignatures(refreshedWatchPaths);
+				const settledSignatures = settleContextPathSignatures(nextSignatures, completedSignatures);
+				contextSignatures = settledSignatures.signatures;
+				lastRefreshSettingsRevision = scanSettingsRevision;
+
+				const mainContextChanged = caller === "main" && drainPendingMainContextUpdates(context, preparedModel);
+				return (
+					preparedModel !== undefined &&
+					((caller === "main" && (modelChanged || mainContextChanged || mainPromptChanged)) ||
+						settledSignatures.unstable)
+				);
+			} finally {
+				releaseRefresh();
+			}
+		};
+		syncHotContext = (context, signal, preparedModel) => syncHotContextFor(context, signal, preparedModel, "main");
+		session.setAdvisorContextRefresher((context, signal, preparedModel) =>
+			syncHotContextFor(context, signal, preparedModel, "advisor"),
+		);
+		const commitMainHeadBaseline = (foldedSystemPrompt: readonly string[], alreadyPersisted = false): void => {
+			const rendered = pendingHeadFoldForDispatch;
+			if (!rendered || JSON.stringify(rendered.systemPrompt) !== JSON.stringify(foldedSystemPrompt)) return;
+			const renderedByKey = new Map(
+				rendered.sources
+					.filter(source => sourceTargetNames(source).includes("main"))
+					.map(source => [source.key, source]),
+			);
+			const keys = new Set(
+				[...sourceAudiences.entries()].filter(([, audiences]) => audiences.has("main")).map(([key]) => key),
+			);
+			for (const key of renderedByKey.keys()) keys.add(key);
+			for (const key of keys) {
+				const source = renderedByKey.get(key);
+				const baselineState = source?.content ? contextSourceStateValue(source, "main") : null;
+				appendContextUpdateEntry(
+					{
+						key,
+						content: source?.content ? contextSourceBaselineValue(source, "main") : null,
+						audience: "main",
+						foldedHead: true,
+					},
+					"",
+					true,
+				);
+				for (const message of activeMainContextUpdates) {
+					if (
+						message.role !== "custom" ||
+						message.customType !== CONTEXT_UPDATE_CUSTOM_TYPE ||
+						typeof message.content !== "string"
+					) {
+						continue;
+					}
+					const details = message.details as Partial<ContextUpdateDetails> | undefined;
+					if (
+						details?.key !== key ||
+						details.content === baselineState ||
+						details.baselineOnly === true ||
+						foldedMainMessagesToRemove.has(message)
+					) {
+						continue;
+					}
+					if (agent.state.messages.includes(message)) {
+						appendContextUpdateEntry(
+							{
+								key,
+								content: details.content ?? null,
+								audience: "main",
+							},
+							message.content,
+						);
+					}
+				}
+				sourceBaselines.main.set(key, source?.content || null);
+				if (!sourceLatest.main.has(key)) sourceLatest.main.set(key, baselineState);
+				const audiences = sourceAudiences.get(key) ?? new Set<"main" | "advisor">();
+				audiences.add("main");
+				sourceAudiences.set(key, audiences);
+				sourceLabels.set(key, source?.label ?? key);
+			}
+			pendingHeadFoldForDispatch = undefined;
+			if (!alreadyPersisted) {
+				for (let index = agent.state.messages.length - 1; index >= 0; index--) {
+					if (foldedMainMessagesAwaitingCommit.has(agent.state.messages[index]!)) {
+						agent.state.messages.splice(index, 1);
+					}
+				}
+				foldedMainMessagesAwaitingCommit.clear();
+				foldedMainMessagesToRemove.clear();
+				foldedMainContextKeys.clear();
+				activeMainContextUpdates.length = 0;
+				mutableMainContextUpdates.clear();
+			}
+		};
+		session.setMainHeadFoldCallback((foldedSystemPrompt, alreadyPersisted) => {
+			const rendered = pendingRenderedHead;
+			if (!rendered || JSON.stringify(rendered.systemPrompt) !== JSON.stringify(foldedSystemPrompt)) return;
+			contextSignatures = undefined;
+			const renderedByKey = new Map(
+				rendered.sources
+					.filter(source => sourceTargetNames(source).includes("main"))
+					.map(source => [source.key, source]),
+			);
+			pendingHeadFoldForDispatch = rendered;
+			const keys = new Set(
+				[...sourceAudiences.entries()].filter(([, audiences]) => audiences.has("main")).map(([key]) => key),
+			);
+			for (const key of renderedByKey.keys()) keys.add(key);
+			for (const key of keys) {
+				const source = renderedByKey.get(key);
+				const content = source?.content || null;
+				const state = source?.content ? contextSourceStateValue(source, "main") : null;
+				const matchesKey = (message: AgentMessage): boolean => {
+					if (message.role !== "custom" || message.customType !== CONTEXT_UPDATE_CUSTOM_TYPE) return false;
+					const details = message.details as Partial<ContextUpdateDetails> | undefined;
+					return details?.key === key;
+				};
+				for (const message of agent.state.messages) {
+					if (matchesKey(message)) foldedMainMessagesToRemove.add(message);
+				}
+				for (const message of pendingMainContextUpdates.values()) {
+					if (matchesKey(message)) foldedMainMessagesToRemove.add(message);
+				}
+				for (const message of mutableMainContextUpdates.values()) {
+					if (matchesKey(message)) foldedMainMessagesToRemove.add(message);
+				}
+				for (const message of activeMainContextUpdates) {
+					if (matchesKey(message)) foldedMainMessagesToRemove.add(message);
+				}
+				sourceBaselines.main.set(key, content);
+				sourceLatest.main.set(key, state);
+				const audiences = sourceAudiences.get(key) ?? new Set<"main" | "advisor">();
+				audiences.add("main");
+				sourceAudiences.set(key, audiences);
+				sourceLabels.set(key, source?.label ?? key);
+				foldedMainContextKeys.add(key);
+			}
+			pendingRenderedHead = undefined;
+			if (alreadyPersisted) commitMainHeadBaseline(foldedSystemPrompt, true);
+		});
+		session.setMainHeadDispatchedCallback(commitMainHeadBaseline);
+		session.setAdvisorRuntimeBuiltCallback(() => {
+			const currentSources = sourcesFor(
+				sessionManager.getCwd(),
+				currentMainContextFiles,
+				contextFiles,
+				alwaysApplyRules,
+				watchdogSources,
+				currentAdvisorConfigs,
+				currentMemorySnapshot,
+				session.promptPresetMemory,
+				systemPromptOverride,
+			);
+			const currentByKey = new Map(currentSources.map(source => [source.key, source]));
+			const advisorKeys = new Set(
+				[...sourceAudiences.entries()].filter(([, audiences]) => audiences.has("advisor")).map(([key]) => key),
+			);
+			for (const source of currentSources) {
+				if (source.audience !== "main") advisorKeys.add(source.key);
+			}
+			for (const key of advisorKeys) {
+				const source = currentByKey.get(key);
+				const content = source?.content || null;
+				const state = source?.content ? contextSourceStateValue(source, "advisor") : null;
+				if (sourceBaselines.advisor.get(key) === content && sourceLatest.advisor.get(key) === state) continue;
+				sourceBaselines.advisor.set(key, content);
+				sourceLatest.advisor.set(key, state);
+				const audiences = sourceAudiences.get(key) ?? new Set<"main" | "advisor">();
+				audiences.add("advisor");
+				sourceAudiences.set(key, audiences);
+				sourceLabels.set(key, source?.label ?? key);
+				appendContextUpdateEntry(
+					{
+						key,
+						content: state,
+						audience: "advisor",
+						...(source?.advisorName ? { advisorName: source.advisorName } : {}),
+					},
+					"",
+					true,
+				);
+			}
+		});
+		session.registerSessionChangeCallback(() => {
+			const priorMain = latestContextUpdateEntries(sessionManager.getBranch(), "main");
+			const priorAdvisor = latestContextUpdateEntries(sessionManager.getBranch(), "advisor");
+			contextSignatures = undefined;
+			mainPromptRebuildPending = false;
+			pendingMainContextUpdates.clear();
+			mutableMainContextUpdates.clear();
+			activeMainContextUpdates.length = 0;
+			mainContextForCurrentPreparation = undefined;
+			foldedMainContextKeys.clear();
+			foldedMainMessagesToRemove.clear();
+			foldedMainMessagesAwaitingCommit.clear();
+			pendingRenderedHead = undefined;
+			pendingHeadFoldForDispatch = undefined;
+			for (const target of ["main", "advisor"] as const) {
+				sourceBaselines[target].clear();
+				sourceLatest[target].clear();
+			}
+			sourceLabels.clear();
+			sourceAudiences.clear();
+			const currentSources = sourcesFor(
+				sessionManager.getCwd(),
+				currentMainContextFiles,
+				contextFiles,
+				alwaysApplyRules,
+				watchdogSources,
+				currentAdvisorConfigs,
+				currentMemorySnapshot,
+				session.promptPresetMemory,
+				systemPromptOverride,
+			);
+			for (const source of currentSources) {
+				const targets = sourceTargetNames(source);
+				for (const target of targets) {
+					const state = source.content ? contextSourceStateValue(source, target) : null;
+					sourceBaselines[target].set(source.key, source.content || null);
+					sourceLatest[target].set(source.key, state);
+					appendContextUpdateEntry(
+						{
+							key: source.key,
+							content: source.content ? contextSourceBaselineValue(source, target) : null,
+							audience: target,
+							...(target === "advisor" && source.advisorName ? { advisorName: source.advisorName } : {}),
+						},
+						"",
+						true,
+					);
+				}
+				sourceLabels.set(source.key, source.label);
+				sourceAudiences.set(source.key, new Set(targets));
+			}
+			for (const [audience, entries] of [
+				["main", priorMain],
+				["advisor", priorAdvisor],
+			] as const) {
+				for (const key of entries.keys()) {
+					if (key.startsWith("preset-config:") || sourceAudiences.get(key)?.has(audience)) continue;
+					sourceBaselines[audience].set(key, null);
+					sourceLatest[audience].set(key, null);
+					sourceAudiences.set(key, new Set([...(sourceAudiences.get(key) ?? []), audience]));
+					sourceLabels.set(key, key);
+					appendContextUpdateEntry({ key, content: null, audience }, "", true);
+				}
+			}
+			for (let index = agent.state.messages.length - 1; index >= 0; index--) {
+				const message = agent.state.messages[index];
+				if (message?.role === "custom" && message.customType === CONTEXT_UPDATE_CUSTOM_TYPE) {
+					agent.state.messages.splice(index, 1);
+				}
+			}
+		});
 		hasSession = true;
 		session.seedHeadSignature();
 		// A resumed transcript may still have a warm persisted head for the prior
 		// preset. Make an explicit startup override (or a deleted-preset fallback)
 		// a forced fold so its first request cannot reuse that stale prompt.
-		if (startupPromptPresetChanged) await session.forceHeadFold();
+		if (startupNeedsCleanMainHead) await session.forceHeadFold();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
 		credentialNoticeSession = session;

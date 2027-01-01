@@ -12,6 +12,7 @@ import {
 	type Context,
 	EventStream,
 	isApiKeyResolver,
+	type Message,
 	type Model,
 	resolveApiKeyOnce,
 	seedApiKeyResolver,
@@ -41,12 +42,24 @@ import {
 	wrapInbandToolStream,
 } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { appendDuplicateSuffix, MAX_TOOL_CALL_ID_LENGTH } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	appendDuplicateSuffix,
+	MAX_TOOL_CALL_ID_LENGTH,
+	withTransformMessagesProjection,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	type CursorExecResolvedCarrier,
+	clearContextHistoryIndex,
+	clearContextSourceTracking,
 	copyCursorExecResolved,
+	getContextHistoryIndexes,
+	getProviderProjectionRequest,
+	getContextSourceMessage,
 	getStreamingPartialJson,
 	kCursorExecResolved,
+	setContextHistoryIndexes,
+	setProviderProjectionRequest,
+	setContextSourceTracking,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { schemaDefinesProperty } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { stamp } from "@oh-my-pi/pi-ai/utils/schema/stamps";
@@ -1843,9 +1856,32 @@ async function runLoopBody(
 							: turnMessages,
 					);
 				};
+				const observedContextMessages = new Set(currentContext.messages);
+				const syncContextMessages = new Set<AgentMessage>();
+				const recordContextSyncInputs = () => {
+					const present = new Set(currentContext.messages);
+					for (const message of syncContextMessages) {
+						if (present.has(message)) continue;
+						syncContextMessages.delete(message);
+						observedContextMessages.delete(message);
+						for (const list of [turnMessages, newMessages]) {
+							for (let index = list.length - 1; index >= 0; index--) {
+								if (list[index] === message) list.splice(index, 1);
+							}
+						}
+					}
+					for (const message of currentContext.messages) {
+						if (observedContextMessages.has(message)) continue;
+						observedContextMessages.add(message);
+						syncContextMessages.add(message);
+						if (!turnMessages.includes(message)) turnMessages.push(message);
+						if (!newMessages.includes(message)) newMessages.push(message);
+					}
+				};
 				try {
 					if (config.syncContextBeforeModelCall) {
 						await config.syncContextBeforeModelCall(currentContext, signal);
+						recordContextSyncInputs();
 					}
 					prep.laps.lap("syncContextMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
@@ -1884,6 +1920,7 @@ async function runLoopBody(
 							signal,
 							preparedProviderCall.model,
 						);
+						recordContextSyncInputs();
 						if (!modelChangedDuringPreparation || signal?.aborted) break;
 					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
@@ -2007,6 +2044,7 @@ async function runLoopBody(
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
 					if (err instanceof RequestPreparationChanged) {
+						recordContextSyncInputs();
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 						prep.end("stopped", turnMessages.length);
 						emitTurnInputs();
@@ -2209,7 +2247,27 @@ async function runLoopBody(
 				// tool requirement, the continuation of a tool call cut at the output limit, a `pause_turn`
 				// reply (with or without tool calls that ran), or the nudge after a tool call leaked as text.
 				let continuesTurn = false;
+				let responseDecisionNotified = false;
+				const notifyPrimaryResponseDecision = (willContinue: boolean): void => {
+					if (responseDecisionNotified) return;
+					responseDecisionNotified = true;
+					try {
+						config.onPrimaryResponseDecision?.(
+							currentContext,
+							message,
+							willContinue,
+							liveAccepted,
+							liveDeferred,
+							preparedProviderCall.sourceCoverageValid ? preparedProviderCall.sourceMessageIndexes : [],
+						);
+					} catch (error) {
+						logger.warn("Primary response decision callback failed", {
+							errorName: error instanceof Error ? error.name : typeof error,
+						});
+					}
+				};
 				if (softNonCompliant && softRequiredTool !== undefined) {
+					notifyPrimaryResponseDecision(true);
 					SpeculativeOperationCoordinator.discardForMessage(message, "soft tool requirement deferred execution");
 					// A soft-required tool is pending but the model called something else
 					// (or yielded). Do NOT execute the detour — pair each call with a
@@ -2253,6 +2311,7 @@ async function runLoopBody(
 					hasMoreToolCalls = true;
 					continuesTurn = true;
 				} else if (hasMoreToolCalls) {
+					notifyPrimaryResponseDecision(true);
 					const executionResult = await executeToolCalls(
 						currentContext,
 						message,
@@ -2345,6 +2404,7 @@ async function runLoopBody(
 					continuesTurn = true;
 				}
 
+				notifyPrimaryResponseDecision(continuesTurn || hasMoreToolCalls);
 				const hasPendingToolCalls = hasPendingToolCallBlocks(message);
 				const terminalCandidate =
 					finalReviewForCall !== undefined && !hasPendingToolCalls && !hasMoreToolCalls && !continuesTurn;
@@ -2576,6 +2636,10 @@ async function emitHarmonyAudit(
 interface PreparedProviderCall {
 	model: Model;
 	context: Context;
+	sourceMessageIndexes: readonly number[];
+	sourceContextTracked: boolean;
+	sourceProjectionRequest?: object;
+	sourceCoverageValid: boolean;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
@@ -2693,9 +2757,29 @@ async function prepareProviderCall(
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
 	}
+	const shouldTrackSourceContext = config.shouldTrackSourceContext?.() === true;
+	if (shouldTrackSourceContext) {
+		const sourceIndexes = new Map(context.messages.map((message, index) => [message, index]));
+		for (const message of messages) {
+			setContextSourceTracking(message);
+			const sourceMessage = (getContextSourceMessage(message) as AgentMessage | undefined) ?? message;
+			const identity = sourceIndexes.get(sourceMessage);
+			const provenance = getContextHistoryIndexes(message);
+			const sourceIndexesForMessage = identity === undefined ? provenance : [identity];
+			if (sourceIndexesForMessage.length === 0) clearContextHistoryIndex(message);
+			else setContextHistoryIndexes(message, sourceIndexesForMessage);
+		}
+	}
 	laps?.lap("transformContextMs");
 
-	const llmMessages = await config.convertToLlm(messages, model);
+	let llmMessages: Context["messages"];
+	try {
+		llmMessages = await config.convertToLlm(messages, model);
+	} finally {
+		if (shouldTrackSourceContext) {
+			for (const message of messages) clearContextSourceTracking(message);
+		}
+	}
 	laps?.lap("convertToLlmMs");
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
 	// The committed tool head, when the host pinned one for this model: live getters cannot move the prefix.
@@ -2731,7 +2815,6 @@ async function prepareProviderCall(
 		llmContext = await config.transformProviderContext(llmContext, model, signal);
 	}
 	laps?.lap("transformProviderContextMs");
-
 	let promptToolWireTools: Context["tools"];
 	if (ownedDialect && llmContext.tools && llmContext.tools.length > 0) {
 		promptToolWireTools = llmContext.tools;
@@ -2749,6 +2832,13 @@ async function prepareProviderCall(
 			tools: undefined,
 		};
 	}
+	const sourceMessageIndexes = shouldTrackSourceContext
+		? [...new Set((llmContext.messages ?? []).flatMap(message => getContextHistoryIndexes(message)))]
+		: [];
+	const sourceProjectionRequest = shouldTrackSourceContext ? {} : undefined;
+	if (sourceProjectionRequest) {
+		for (const message of llmContext.messages ?? []) setProviderProjectionRequest(message, sourceProjectionRequest);
+	}
 	// After `transformProviderContext`, so the recorded definitions are exactly what the provider receives.
 	if (config.sentToolDefinitions) {
 		if (llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
@@ -2757,7 +2847,17 @@ async function prepareProviderCall(
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	laps?.lap("finishContextMs");
-	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };
+	return {
+		model,
+		context: llmContext,
+		sourceMessageIndexes,
+		sourceContextTracked: shouldTrackSourceContext,
+		sourceProjectionRequest,
+		sourceCoverageValid: true,
+		promptToolWireTools,
+		ownedDialect,
+		laps,
+	};
 }
 
 /**
@@ -2936,612 +3036,672 @@ async function streamAssistantResponse(
 	};
 
 	let modelCallDispatched = false;
+	let completedResponse: AssistantMessage | undefined;
 	try {
-		return await runInActiveSpan(chatSpan, async () => {
-			if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
-				config.cursorExecHandlers = await config.loadCursorExecHandlers();
+		const onProviderProjection = (messages: readonly Message[]): void => {
+			if (!providerCall.sourceContextTracked) return;
+			const request = providerCall.sourceProjectionRequest;
+			if (!request || !messages.some(message => getProviderProjectionRequest(message) === request)) {
+				return;
 			}
-			if (agentPauseGate.paused) await waitForProcessPause(config, signal);
-			const cancelledMessages = config.beforeModelDispatch?.(context, pendingMessages);
-			if (cancelledMessages?.length) throw new ModelInputCancelledError(cancelledMessages);
-			providerCall.liveSteering = openLiveSteering(config, signal, providerCall);
-			onProviderStart?.();
-			modelCallDispatched = true;
-			config.onModelCallDispatch?.(llmContext);
-			const { tokenThroughputTokenizer, ...providerConfig } = config;
-			let response = await streamFunction(model, llmContext, {
-				...providerConfig,
-				apiKey,
-				metadata: resolvedMetadata,
-				toolChoice: effectiveToolChoice,
-				reasoning: effectiveReasoning,
-				disableReasoning: effectiveDisableReasoning,
-				temperature: effectiveTemperature,
-				serviceTier: effectiveServiceTier,
-				cwd: effectiveCwd,
-				signal: finalRequestSignal,
-				onResponse: captureOnResponse,
-				cursorOnToolResult: collectCursorToolResult,
-				liveSteering: providerCall.liveSteering,
-			});
-			if (promptToolWireTools && ownedDialect) {
-				// Re-materialize in-band tool-call text as native toolCall content blocks
-				// so the rest of the loop executes them unchanged. When the model starts
-				// fabricating tool results, the abort callback cancels the provider — unless
-				// `abortOnFabricatedToolResult` is false, in which case the stream drains and
-				// the fabricated continuation is discarded without aborting.
-				response = wrapInbandToolStream(
-					response,
-					promptToolWireTools,
-					ownedDialect,
-					() => promptToolAbortController?.abort(),
-					config.abortOnFabricatedToolResult ?? true,
-					model,
-				);
-			}
-			let partialMessage: AssistantMessage | null = null;
-			let addedPartial = false;
-			let deferAssistantEvents = finalReview !== undefined;
-			let deferredStart: AssistantMessage | undefined;
-			let deferredUpdate:
-				| { type: "message_update"; message: AssistantMessage; assistantMessageEvent: AssistantMessageEvent }
-				| undefined;
-			let publishedAssistantMessage: AssistantMessage | undefined;
-			let deferredIntercept: { message: AssistantMessage; event: AssistantMessageEvent } | undefined;
-			const emitAssistantStart = (message: AssistantMessage): void => {
-				if (deferAssistantEvents) {
-					deferredStart ??= message;
-					return;
+			const indexes = new Set<number>();
+			for (const message of messages) for (const index of getContextHistoryIndexes(message)) indexes.add(index);
+			providerCall.sourceMessageIndexes = [...indexes];
+		};
+		const runProviderRequest = () =>
+			runInActiveSpan(chatSpan, async () => {
+				if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
+					config.cursorExecHandlers = await config.loadCursorExecHandlers();
 				}
-				stream.push({ type: "message_start", message });
-				onAssistantStartPublished?.();
-			};
-			const emitAssistantUpdate = (
-				message: AssistantMessage,
-				assistantMessageEvent: AssistantMessageEvent,
-			): void => {
-				const update = { type: "message_update" as const, message, assistantMessageEvent };
-				if (deferAssistantEvents) {
-					deferredUpdate = update;
-					return;
-				}
-				stream.push(update);
-				if (publishedAssistantMessage) publishedAssistantMessage = message;
-			};
-			const flushDeferredAssistantEvents = (fallback?: AssistantMessage, preferBufferedSnapshot = false): void => {
-				if (!deferAssistantEvents) return;
-				if (deferredIntercept) {
-					config.onAssistantMessageEvent?.(deferredIntercept.message, deferredIntercept.event);
-					deferredIntercept = undefined;
-				}
-				const start = preferBufferedSnapshot
-					? (deferredUpdate?.message ?? fallback ?? deferredStart)
-					: (fallback ?? deferredUpdate?.message ?? deferredStart);
-				if (start) {
-					if (publishedAssistantMessage) {
-						publishedAssistantMessage = emitCoalescedAssistantContinuation(
-							stream,
-							start,
-							publishedAssistantMessage,
-						);
-					} else {
-						publishedAssistantMessage = emitCoalescedAssistantStart(stream, start);
-						onAssistantStartPublished?.();
-					}
-				}
-				const updateType = deferredUpdate?.assistantMessageEvent.type;
-				if (
-					deferredUpdate &&
-					updateType &&
-					!updateType.startsWith("text_") &&
-					!updateType.startsWith("thinking_") &&
-					updateType !== "image_end"
-				) {
-					stream.push(deferredUpdate);
-				}
-				deferredStart = undefined;
-				deferredUpdate = undefined;
-				deferAssistantEvents = false;
-			};
-			// Previous `message_update` snapshot for the incremental rebuild below;
-			// null until the turn's `start` event seeds it.
-			let turnSnapshot: AssistantMessage | null = null;
-			// Content indices of blocks that started streaming but have not ended
-			// yet — re-cloned on every delta because live blocks may be patched
-			// without a paired event (Cursor's silent edit-block merge).
-			const openBlocks = new Set<number>();
-			const completedToolCallIds = new Set<string>();
-			const argStreams = new Map<number, { id: string; stream: AgentToolArgStream }>();
-			const cancelArgStreams = (): void => {
-				for (const { id, stream: argStream } of argStreams.values()) {
-					try {
-						argStream.cancel();
-					} catch (error) {
-						logger.debug("Tool argument stream cancel failed", { toolCallId: id, error });
-					}
-				}
-				argStreams.clear();
-			};
-			const speculationConfig =
-				config.speculativeToolExecution?.enabled === true ? config.speculativeToolExecution : undefined;
-			const speculationCoordinator = speculationConfig
-				? new SpeculativeOperationCoordinator(speculationConfig)
-				: undefined;
-			const speculationPlansFromStream =
-				!config.transformAssistantMessage || config.transformAssistantMessagePreservesToolCalls === true;
-
-			let providerStreamSettled = false;
-			let speculationSettled = false;
-			const responseIterator = response[Symbol.asyncIterator]();
-			const throughput = createTokenThroughputRecorder(
-				model,
-				context.messages,
-				context.systemPrompt,
-				tokenThroughputTokenizer,
-			);
-			const finishAbortedStream = async (): Promise<AssistantMessage> => {
-				try {
-					const cleanup = responseIterator.return?.();
-					if (cleanup) void cleanup.catch(() => {});
-				} catch {
-					// Provider cancellation failures cannot change the committed aborted message.
-				}
-				await speculationCoordinator?.close("run aborted");
-				speculationSettled = true;
-				flushDeferredAssistantEvents(partialMessage ?? undefined);
-				const aborted = emitAbortedAssistantMessage(
-					partialMessage,
-					addedPartial,
-					completedToolCallIds,
-					context,
-					config,
-					stream,
-					requestSignal,
-				);
-				await finishChat(aborted);
-				throughput.finish(aborted);
-				return aborted;
-			};
-
-			// Set up a single abort race: register the abort listener once for the whole
-			// stream and reuse the same race promise for every iterator.next() instead of
-			// allocating Promise.withResolvers and add/removeEventListener per event.
-			let abortRacePromise: Promise<typeof ABORTED> | undefined;
-			let detachAbortListener: (() => void) | undefined;
-			if (requestSignal) {
-				if (requestSignal.aborted) {
-					return await finishAbortedStream();
-				}
-				const { promise, resolve } = Promise.withResolvers<typeof ABORTED>();
-				const onAbort = () => resolve(ABORTED);
-				requestSignal.addEventListener("abort", onAbort, { once: true });
-				abortRacePromise = promise;
-				detachAbortListener = () => requestSignal.removeEventListener("abort", onAbort);
-			}
-
-			try {
-				while (true) {
-					let next: IteratorResult<AssistantMessageEvent>;
-					if (abortRacePromise) {
-						const result = await Promise.race([responseIterator.next(), abortRacePromise]);
-						if (result === ABORTED) {
-							return await finishAbortedStream();
-						}
-						next = result;
-					} else {
-						next = await responseIterator.next();
-					}
-					if (next.done) {
-						providerStreamSettled = true;
-						break;
-					}
-
-					const event = next.value;
-					if (event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") {
-						throughput?.addOutput(event.delta);
-					}
-					if (event.type === "done" || event.type === "error") {
-						const result = await response.result();
-						const streamedContent = turnSnapshot?.content;
-						// The shared watchdog can finish with an empty error after the UI
-						// received output. Preserve the last snapshot so recovery sees it.
-						const timedOutAfterOutput =
-							result.stopReason === "error" &&
-							result.content.length === 0 &&
-							AIError.is(result.errorId, AIError.Flag.Timeout) &&
-							streamedContent !== undefined &&
-							streamedContent.length > 0;
-						let finalMessage = timedOutAfterOutput
-							? retainCompletedToolCalls({ ...result, content: streamedContent }, completedToolCallIds)
-							: recoverTransientErrorToolTurn(
-									retainCompletedToolCalls(result, completedToolCallIds),
-									context.tools ?? [],
-								);
-						if (harmonyMitigationEnabled) {
-							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
-							if (detection) {
-								const recovered = recoverHarmonyToolCall(finalMessage, detection);
-								const removed = recovered?.removed ?? extractHarmonyRemoved(finalMessage, detection);
-								if (addedPartial && !deferAssistantEvents) {
-									emitDiscardedHarmonyPartial(
-										partialMessage,
-										stream,
-										`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
-									);
-									context.messages.pop();
-									addedPartial = false;
+				if (agentPauseGate.paused) await waitForProcessPause(config, signal);
+				const cancelledMessages = config.beforeModelDispatch?.(context, pendingMessages);
+				if (cancelledMessages?.length) throw new ModelInputCancelledError(cancelledMessages);
+				providerCall.liveSteering = openLiveSteering(config, signal, providerCall);
+				onProviderStart?.();
+				modelCallDispatched = true;
+				config.onModelCallDispatch?.(llmContext, context, providerCall.sourceMessageIndexes);
+				const { tokenThroughputTokenizer, ...providerConfig } = config;
+				const onPayload = config.onPayload
+					? async (payload: unknown, payloadModel?: Model, payloadSignal?: AbortSignal) => {
+							let before: string | undefined;
+							try {
+								before = JSON.stringify(payload);
+							} catch {}
+							let replacement: unknown | undefined;
+							try {
+								replacement = await config.onPayload!(payload, payloadModel, payloadSignal);
+							} catch (error) {
+								let after: string | undefined;
+								try {
+									after = JSON.stringify(payload);
+								} catch {}
+								if (before === undefined || after === undefined || before !== after) {
+									providerCall.sourceCoverageValid = false;
 								}
-								throw new HarmonyLeakInterruption(detection, removed, recovered);
+								throw error;
 							}
-						}
-						finalMessage = snapshotAssistantMessage(finalMessage);
-						// Expand inline macros (and any other registered rewrite) on the
-						// finalized message before it reaches the context, the UI, or tool
-						// dispatch — so a single mutation is the source of truth for all three.
-						if (config.transformAssistantMessage) {
-							await config.transformAssistantMessage(finalMessage, requestSignal, {
-								model,
-								dialect: promptToolWireTools ? ownedDialect : undefined,
-							});
-						}
-						restoreReply(
-							finalMessage,
-							model,
-							promptToolWireTools ? ownedDialect : undefined,
-							promptToolWireTools ?? llmContext.tools,
-						);
-						// A pre-dispatch hook may request approval or change external state, so
-						// do not run it until the outer loop has established this tool turn can
-						// actually dispatch. The same gate keeps stream sessions from reaching
-						// dispatch for truncated, expired, or soft-tool-rejected turns.
-						const finalToolCallsCanDispatch =
-							!requestSignal?.aborted &&
-							(canDispatchFinalToolCalls?.(finalMessage) ??
-								(finalMessage.stopReason !== "error" &&
-									finalMessage.stopReason !== "aborted" &&
-									finalMessage.stopReason !== "length"));
-						const preparedDispatch = finalToolCallsCanDispatch
-							? await prepareToolCallDispatch(finalMessage, context, config, requestSignal)
-							: undefined;
-						if (preparedDispatch?.size) {
-							preparedDispatchByMessage.set(finalMessage, preparedDispatch);
-						}
-						if (speculationCoordinator) {
-							if (!finalToolCallsCanDispatch || !preparedDispatch) {
-								await speculationCoordinator.close("final message cannot reach tool dispatch");
-							} else {
-								await speculationCoordinator.reconcileFinalCalls(
-									speculativeFinalCalls(finalMessage, preparedDispatch, config.transformToolCallArguments),
-								);
-								speculationCoordinator.attach(finalMessage);
+							let after: string | undefined;
+							try {
+								after = JSON.stringify(replacement === undefined ? payload : replacement);
+							} catch {}
+							if (before === undefined || after === undefined || before !== after) {
+								providerCall.sourceCoverageValid = false;
 							}
+							return replacement;
 						}
-						if (addedPartial) {
-							context.messages[context.messages.length - 1] = finalMessage;
-						} else {
-							context.messages.push(finalMessage);
-						}
-						await appendCursorToolResults();
-						const hasPendingToolCalls = hasPendingToolCallBlocks(finalMessage);
-						const holdForFinalReview =
-							deferAssistantEvents &&
-							!hasPendingToolCalls &&
-							finalMessage.stopReason !== "error" &&
-							finalMessage.stopReason !== "aborted";
-						if (!holdForFinalReview) {
-							if (deferAssistantEvents) {
-								flushDeferredAssistantEvents(snapshotAssistantMessage(finalMessage));
-							} else if (!addedPartial) {
-								stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
-								onAssistantStartPublished?.();
-							}
-							stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
-						}
-						await finishChat(finalMessage);
-						throughput.finish(finalMessage);
-						speculationSettled = true;
-						providerStreamSettled = true;
-						return finalMessage;
+					: undefined;
+				let response = await streamFunction(model, llmContext, {
+					...providerConfig,
+					onPayload,
+					apiKey,
+					metadata: resolvedMetadata,
+					toolChoice: effectiveToolChoice,
+					reasoning: effectiveReasoning,
+					disableReasoning: effectiveDisableReasoning,
+					temperature: effectiveTemperature,
+					serviceTier: effectiveServiceTier,
+					cwd: effectiveCwd,
+					signal: finalRequestSignal,
+					onResponse: captureOnResponse,
+					cursorOnToolResult: collectCursorToolResult,
+					liveSteering: providerCall.liveSteering,
+				});
+				if (promptToolWireTools && ownedDialect) {
+					// Re-materialize in-band tool-call text as native toolCall content blocks
+					// so the rest of the loop executes them unchanged. When the model starts
+					// fabricating tool results, the abort callback cancels the provider — unless
+					// `abortOnFabricatedToolResult` is false, in which case the stream drains and
+					// the fabricated continuation is discarded without aborting.
+					response = wrapInbandToolStream(
+						response,
+						promptToolWireTools,
+						ownedDialect,
+						() => promptToolAbortController?.abort(),
+						config.abortOnFabricatedToolResult ?? true,
+						model,
+					);
+				}
+				let partialMessage: AssistantMessage | null = null;
+				let addedPartial = false;
+				let deferAssistantEvents = finalReview !== undefined;
+				let deferredStart: AssistantMessage | undefined;
+				let deferredUpdate:
+					| { type: "message_update"; message: AssistantMessage; assistantMessageEvent: AssistantMessageEvent }
+					| undefined;
+				let publishedAssistantMessage: AssistantMessage | undefined;
+				let deferredIntercept: { message: AssistantMessage; event: AssistantMessageEvent } | undefined;
+				const emitAssistantStart = (message: AssistantMessage): void => {
+					if (deferAssistantEvents) {
+						deferredStart ??= message;
+						return;
 					}
-					if (requestSignal?.aborted) {
+					stream.push({ type: "message_start", message });
+					onAssistantStartPublished?.();
+				};
+				const emitAssistantUpdate = (
+					message: AssistantMessage,
+					assistantMessageEvent: AssistantMessageEvent,
+				): void => {
+					const update = { type: "message_update" as const, message, assistantMessageEvent };
+					if (deferAssistantEvents) {
+						deferredUpdate = update;
+						return;
+					}
+					stream.push(update);
+					if (publishedAssistantMessage) publishedAssistantMessage = message;
+				};
+				const flushDeferredAssistantEvents = (
+					fallback?: AssistantMessage,
+					preferBufferedSnapshot = false,
+				): void => {
+					if (!deferAssistantEvents) return;
+					if (deferredIntercept) {
+						config.onAssistantMessageEvent?.(deferredIntercept.message, deferredIntercept.event);
+						deferredIntercept = undefined;
+					}
+					const start = preferBufferedSnapshot
+						? (deferredUpdate?.message ?? fallback ?? deferredStart)
+						: (fallback ?? deferredUpdate?.message ?? deferredStart);
+					if (start) {
+						if (publishedAssistantMessage) {
+							publishedAssistantMessage = emitCoalescedAssistantContinuation(
+								stream,
+								start,
+								publishedAssistantMessage,
+							);
+						} else {
+							publishedAssistantMessage = emitCoalescedAssistantStart(stream, start);
+							onAssistantStartPublished?.();
+						}
+					}
+					const updateType = deferredUpdate?.assistantMessageEvent.type;
+					if (
+						deferredUpdate &&
+						updateType &&
+						!updateType.startsWith("text_") &&
+						!updateType.startsWith("thinking_") &&
+						updateType !== "image_end"
+					) {
+						stream.push(deferredUpdate);
+					}
+					deferredStart = undefined;
+					deferredUpdate = undefined;
+					deferAssistantEvents = false;
+				};
+				// Previous `message_update` snapshot for the incremental rebuild below;
+				// null until the turn's `start` event seeds it.
+				let turnSnapshot: AssistantMessage | null = null;
+				// Content indices of blocks that started streaming but have not ended
+				// yet — re-cloned on every delta because live blocks may be patched
+				// without a paired event (Cursor's silent edit-block merge).
+				const openBlocks = new Set<number>();
+				const completedToolCallIds = new Set<string>();
+				const argStreams = new Map<number, { id: string; stream: AgentToolArgStream }>();
+				const cancelArgStreams = (): void => {
+					for (const { id, stream: argStream } of argStreams.values()) {
+						try {
+							argStream.cancel();
+						} catch (error) {
+							logger.debug("Tool argument stream cancel failed", { toolCallId: id, error });
+						}
+					}
+					argStreams.clear();
+				};
+				const speculationConfig =
+					config.speculativeToolExecution?.enabled === true ? config.speculativeToolExecution : undefined;
+				const speculationCoordinator = speculationConfig
+					? new SpeculativeOperationCoordinator(speculationConfig)
+					: undefined;
+				const speculationPlansFromStream =
+					!config.transformAssistantMessage || config.transformAssistantMessagePreservesToolCalls === true;
+
+				let providerStreamSettled = false;
+				let speculationSettled = false;
+				const responseIterator = response[Symbol.asyncIterator]();
+				const throughput = createTokenThroughputRecorder(
+					model,
+					context.messages,
+					context.systemPrompt,
+					tokenThroughputTokenizer,
+				);
+				const finishAbortedStream = async (): Promise<AssistantMessage> => {
+					try {
+						const cleanup = responseIterator.return?.();
+						if (cleanup) void cleanup.catch(() => {});
+					} catch {
+						// Provider cancellation failures cannot change the committed aborted message.
+					}
+					await speculationCoordinator?.close("run aborted");
+					speculationSettled = true;
+					flushDeferredAssistantEvents(partialMessage ?? undefined);
+					const aborted = emitAbortedAssistantMessage(
+						partialMessage,
+						addedPartial,
+						completedToolCallIds,
+						context,
+						config,
+						stream,
+						requestSignal,
+					);
+					await finishChat(aborted);
+					throughput.finish(aborted);
+					return aborted;
+				};
+
+				// Set up a single abort race: register the abort listener once for the whole
+				// stream and reuse the same race promise for every iterator.next() instead of
+				// allocating Promise.withResolvers and add/removeEventListener per event.
+				let abortRacePromise: Promise<typeof ABORTED> | undefined;
+				let detachAbortListener: (() => void) | undefined;
+				if (requestSignal) {
+					if (requestSignal.aborted) {
 						return await finishAbortedStream();
 					}
+					const { promise, resolve } = Promise.withResolvers<typeof ABORTED>();
+					const onAbort = () => resolve(ABORTED);
+					requestSignal.addEventListener("abort", onAbort, { once: true });
+					abortRacePromise = promise;
+					detachAbortListener = () => requestSignal.removeEventListener("abort", onAbort);
+				}
 
-					if (
-						deferAssistantEvents &&
-						(event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end")
-					) {
-						flushDeferredAssistantEvents(
-							snapshotAssistantMessage(event.partial),
-							publishedAssistantMessage !== undefined,
-						);
-					}
-					if (event.type === "toolcall_start") {
-						const block = event.partial.content[event.contentIndex];
-						if (block?.type === "toolCall") {
-							const tool = resolveToolForCall(context.tools, block, config.resolveFallbackTool);
-							if (tool?.openArgStream) {
-								try {
-									const argStream = tool.openArgStream({
-										toolCallId: block.id,
-										toolName: block.name,
-										customWireName: block.customWireName,
-										emit: update =>
-											stream.push({
-												type: "tool_stream_update",
-												toolCallId: block.id,
-												toolName: block.name,
-												update,
-											}),
-									});
-									if (argStream) argStreams.set(event.contentIndex, { id: block.id, stream: argStream });
-								} catch (error) {
-									logger.debug("Tool argument stream open failed", { toolCallId: block.id, error });
+				try {
+					while (true) {
+						let next: IteratorResult<AssistantMessageEvent>;
+						if (abortRacePromise) {
+							const result = await Promise.race([responseIterator.next(), abortRacePromise]);
+							if (result === ABORTED) {
+								return await finishAbortedStream();
+							}
+							next = result;
+						} else {
+							next = await responseIterator.next();
+						}
+						if (next.done) {
+							providerStreamSettled = true;
+							break;
+						}
+
+						const event = next.value;
+						if (
+							event.type === "text_delta" ||
+							event.type === "thinking_delta" ||
+							event.type === "toolcall_delta"
+						) {
+							throughput?.addOutput(event.delta);
+						}
+						if (event.type === "done" || event.type === "error") {
+							const result = await response.result();
+							const streamedContent = turnSnapshot?.content;
+							// The shared watchdog can finish with an empty error after the UI
+							// received output. Preserve the last snapshot so recovery sees it.
+							const timedOutAfterOutput =
+								result.stopReason === "error" &&
+								result.content.length === 0 &&
+								AIError.is(result.errorId, AIError.Flag.Timeout) &&
+								streamedContent !== undefined &&
+								streamedContent.length > 0;
+							let finalMessage = timedOutAfterOutput
+								? retainCompletedToolCalls({ ...result, content: streamedContent }, completedToolCallIds)
+								: recoverTransientErrorToolTurn(
+										retainCompletedToolCalls(result, completedToolCallIds),
+										context.tools ?? [],
+									);
+							if (harmonyMitigationEnabled) {
+								const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
+								if (detection) {
+									const recovered = recoverHarmonyToolCall(finalMessage, detection);
+									const removed = recovered?.removed ?? extractHarmonyRemoved(finalMessage, detection);
+									if (addedPartial && !deferAssistantEvents) {
+										emitDiscardedHarmonyPartial(
+											partialMessage,
+											stream,
+											`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
+										);
+										context.messages.pop();
+										addedPartial = false;
+									}
+									throw new HarmonyLeakInterruption(detection, removed, recovered);
 								}
 							}
-						}
-					} else if (event.type === "toolcall_delta") {
-						const entry = argStreams.get(event.contentIndex);
-						if (entry) {
-							try {
-								entry.stream.push(event.delta);
-							} catch (error) {
-								logger.debug("Tool argument stream push failed", { toolCallId: entry.id, error });
+							finalMessage = snapshotAssistantMessage(finalMessage);
+							// Expand inline macros (and any other registered rewrite) on the
+							// finalized message before it reaches the context, the UI, or tool
+							// dispatch — so a single mutation is the source of truth for all three.
+							if (config.transformAssistantMessage) {
+								await config.transformAssistantMessage(finalMessage, requestSignal, {
+									model,
+									dialect: promptToolWireTools ? ownedDialect : undefined,
+								});
 							}
-						}
-					} else if (event.type === "toolcall_end") {
-						const entry = argStreams.get(event.contentIndex);
-						if (entry) {
-							try {
-								entry.stream.end(event.toolCall.arguments);
-							} catch (error) {
-								logger.debug("Tool argument stream end failed", { toolCallId: entry.id, error });
-							} finally {
-								argStreams.delete(event.contentIndex);
+							restoreReply(
+								finalMessage,
+								model,
+								promptToolWireTools ? ownedDialect : undefined,
+								promptToolWireTools ?? llmContext.tools,
+							);
+							// A pre-dispatch hook may request approval or change external state, so
+							// do not run it until the outer loop has established this tool turn can
+							// actually dispatch. The same gate keeps stream sessions from reaching
+							// dispatch for truncated, expired, or soft-tool-rejected turns.
+							const finalToolCallsCanDispatch =
+								!requestSignal?.aborted &&
+								(canDispatchFinalToolCalls?.(finalMessage) ??
+									(finalMessage.stopReason !== "error" &&
+										finalMessage.stopReason !== "aborted" &&
+										finalMessage.stopReason !== "length"));
+							const preparedDispatch = finalToolCallsCanDispatch
+								? await prepareToolCallDispatch(finalMessage, context, config, requestSignal)
+								: undefined;
+							if (preparedDispatch?.size) {
+								preparedDispatchByMessage.set(finalMessage, preparedDispatch);
 							}
-						}
-					}
-
-					switch (event.type) {
-						case "start":
-							partialMessage = event.partial;
+							if (speculationCoordinator) {
+								if (!finalToolCallsCanDispatch || !preparedDispatch) {
+									await speculationCoordinator.close("final message cannot reach tool dispatch");
+								} else {
+									await speculationCoordinator.reconcileFinalCalls(
+										speculativeFinalCalls(finalMessage, preparedDispatch, config.transformToolCallArguments),
+									);
+									speculationCoordinator.attach(finalMessage);
+								}
+							}
 							if (addedPartial) {
-								context.messages[context.messages.length - 1] = partialMessage;
-								completedToolCallIds.clear();
-								// `message` and `assistantMessageEvent.partial` intentionally share one
-								// immutable snapshot of the streaming partial: every message_update
-								// consumer treats both as read-only, so cloning the identical partial
-								// twice per delta was pure waste.
-								const messageSnapshot = snapshotAssistantMessage(partialMessage);
-								turnSnapshot = messageSnapshot;
-								openBlocks.clear();
-								emitAssistantUpdate(messageSnapshot, snapshotAssistantMessageEvent(event, messageSnapshot));
+								context.messages[context.messages.length - 1] = finalMessage;
 							} else {
-								context.messages.push(partialMessage);
-								addedPartial = true;
-								turnSnapshot = snapshotAssistantMessage(partialMessage);
-								emitAssistantStart(turnSnapshot);
+								context.messages.push(finalMessage);
 							}
-							break;
+							await appendCursorToolResults();
+							const hasPendingToolCalls = hasPendingToolCallBlocks(finalMessage);
+							const holdForFinalReview =
+								deferAssistantEvents &&
+								!hasPendingToolCalls &&
+								finalMessage.stopReason !== "error" &&
+								finalMessage.stopReason !== "aborted";
+							if (!holdForFinalReview) {
+								if (deferAssistantEvents) {
+									flushDeferredAssistantEvents(snapshotAssistantMessage(finalMessage));
+								} else if (!addedPartial) {
+									stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
+									onAssistantStartPublished?.();
+								}
+								stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
+							}
+							await finishChat(finalMessage);
+							throughput.finish(finalMessage);
+							speculationSettled = true;
+							providerStreamSettled = true;
+							return finalMessage;
+						}
+						if (requestSignal?.aborted) {
+							return await finishAbortedStream();
+						}
 
-						case "text_start":
-						case "text_delta":
-						case "text_end":
-						case "image_end":
-						case "thinking_start":
-						case "thinking_delta":
-						case "thinking_end":
-						case "toolcall_start":
-						case "toolcall_delta":
-						case "toolcall_end":
-							if (partialMessage) {
-								if (event.type === "toolcall_start" && speculationCoordinator && speculationPlansFromStream) {
-									// Stream sessions plan from pre-transform arguments: with a
-									// transformer that may rewrite calls, the authoritative call may
-									// differ, so any speculative work started from the original would
-									// be phantom I/O.
-									const toolCall = event.partial.content[event.contentIndex];
-									if (toolCall?.type === "toolCall") {
-										const tool = context.tools?.find(candidate => candidate.name === toolCall.name);
-										try {
-											const session = await tool?.speculation?.stream?.open({
-												coordinator: speculationCoordinator,
-												parentToolCallId: toolCall.id,
-											});
-											if (session) {
-												if (!speculationCoordinator.registerStreamSession(toolCall.id, session)) {
-													await session.discard("stream speculation coordinator rejected session");
-												}
-											}
-										} catch {
-											await speculationCoordinator.discardStreamSession(
-												toolCall.id,
-												"stream speculation policy failed to open",
-											);
-										}
+						if (
+							deferAssistantEvents &&
+							(event.type === "toolcall_start" ||
+								event.type === "toolcall_delta" ||
+								event.type === "toolcall_end")
+						) {
+							flushDeferredAssistantEvents(
+								snapshotAssistantMessage(event.partial),
+								publishedAssistantMessage !== undefined,
+							);
+						}
+						if (event.type === "toolcall_start") {
+							const block = event.partial.content[event.contentIndex];
+							if (block?.type === "toolCall") {
+								const tool = resolveToolForCall(context.tools, block, config.resolveFallbackTool);
+								if (tool?.openArgStream) {
+									try {
+										const argStream = tool.openArgStream({
+											toolCallId: block.id,
+											toolName: block.name,
+											customWireName: block.customWireName,
+											emit: update =>
+												stream.push({
+													type: "tool_stream_update",
+													toolCallId: block.id,
+													toolName: block.name,
+													update,
+												}),
+										});
+										if (argStream) argStreams.set(event.contentIndex, { id: block.id, stream: argStream });
+									} catch (error) {
+										logger.debug("Tool argument stream open failed", { toolCallId: block.id, error });
 									}
 								}
-								if (event.type === "toolcall_delta") {
-									const toolCall = event.partial.content[event.contentIndex];
-									if (toolCall?.type === "toolCall") {
+							}
+						} else if (event.type === "toolcall_delta") {
+							const entry = argStreams.get(event.contentIndex);
+							if (entry) {
+								try {
+									entry.stream.push(event.delta);
+								} catch (error) {
+									logger.debug("Tool argument stream push failed", { toolCallId: entry.id, error });
+								}
+							}
+						} else if (event.type === "toolcall_end") {
+							const entry = argStreams.get(event.contentIndex);
+							if (entry) {
+								try {
+									entry.stream.end(event.toolCall.arguments);
+								} catch (error) {
+									logger.debug("Tool argument stream end failed", { toolCallId: entry.id, error });
+								} finally {
+									argStreams.delete(event.contentIndex);
+								}
+							}
+						}
+
+						switch (event.type) {
+							case "start":
+								partialMessage = event.partial;
+								if (addedPartial) {
+									context.messages[context.messages.length - 1] = partialMessage;
+									completedToolCallIds.clear();
+									// `message` and `assistantMessageEvent.partial` intentionally share one
+									// immutable snapshot of the streaming partial: every message_update
+									// consumer treats both as read-only, so cloning the identical partial
+									// twice per delta was pure waste.
+									const messageSnapshot = snapshotAssistantMessage(partialMessage);
+									turnSnapshot = messageSnapshot;
+									openBlocks.clear();
+									emitAssistantUpdate(messageSnapshot, snapshotAssistantMessageEvent(event, messageSnapshot));
+								} else {
+									context.messages.push(partialMessage);
+									addedPartial = true;
+									turnSnapshot = snapshotAssistantMessage(partialMessage);
+									emitAssistantStart(turnSnapshot);
+								}
+								break;
+
+							case "text_start":
+							case "text_delta":
+							case "text_end":
+							case "image_end":
+							case "thinking_start":
+							case "thinking_delta":
+							case "thinking_end":
+							case "toolcall_start":
+							case "toolcall_delta":
+							case "toolcall_end":
+								if (partialMessage) {
+									if (
+										event.type === "toolcall_start" &&
+										speculationCoordinator &&
+										speculationPlansFromStream
+									) {
+										// Stream sessions plan from pre-transform arguments: with a
+										// transformer that may rewrite calls, the authoritative call may
+										// differ, so any speculative work started from the original would
+										// be phantom I/O.
+										const toolCall = event.partial.content[event.contentIndex];
+										if (toolCall?.type === "toolCall") {
+											const tool = context.tools?.find(candidate => candidate.name === toolCall.name);
+											try {
+												const session = await tool?.speculation?.stream?.open({
+													coordinator: speculationCoordinator,
+													parentToolCallId: toolCall.id,
+												});
+												if (session) {
+													if (!speculationCoordinator.registerStreamSession(toolCall.id, session)) {
+														await session.discard("stream speculation coordinator rejected session");
+													}
+												}
+											} catch {
+												await speculationCoordinator.discardStreamSession(
+													toolCall.id,
+													"stream speculation policy failed to open",
+												);
+											}
+										}
+									}
+									if (event.type === "toolcall_delta") {
+										const toolCall = event.partial.content[event.contentIndex];
+										if (toolCall?.type === "toolCall") {
+											try {
+												await speculationCoordinator
+													?.streamSession(toolCall.id)
+													?.update(toolCall, getStreamingPartialJson(toolCall));
+											} catch {
+												await speculationCoordinator?.discardStreamSession(
+													toolCall.id,
+													"stream speculation update failed",
+												);
+											}
+										}
+									}
+									if (event.type === "toolcall_end") {
+										completedToolCallIds.add(event.toolCall.id);
+										const session = speculationCoordinator?.streamSession(event.toolCall.id);
 										try {
-											await speculationCoordinator
-												?.streamSession(toolCall.id)
-												?.update(toolCall, getStreamingPartialJson(toolCall));
+											await session?.finalize({
+												toolCall: event.toolCall,
+												args:
+													event.toolCall.arguments && typeof event.toolCall.arguments === "object"
+														? (event.toolCall.arguments as Record<string, unknown>)
+														: {},
+											});
 										} catch {
 											await speculationCoordinator?.discardStreamSession(
-												toolCall.id,
-												"stream speculation update failed",
+												event.toolCall.id,
+												"stream speculation finalize failed",
 											);
 										}
 									}
-								}
-								if (event.type === "toolcall_end") {
-									completedToolCallIds.add(event.toolCall.id);
-									const session = speculationCoordinator?.streamSession(event.toolCall.id);
-									try {
-										await session?.finalize({
-											toolCall: event.toolCall,
-											args:
-												event.toolCall.arguments && typeof event.toolCall.arguments === "object"
-													? (event.toolCall.arguments as Record<string, unknown>)
-													: {},
-										});
-									} catch {
-										await speculationCoordinator?.discardStreamSession(
-											event.toolCall.id,
-											"stream speculation finalize failed",
-										);
+									partialMessage = event.partial;
+									context.messages[context.messages.length - 1] = partialMessage;
+									if (deferAssistantEvents) deferredIntercept = { message: partialMessage, event };
+									else config.onAssistantMessageEvent?.(partialMessage, event);
+									// Track which blocks are still streaming: open blocks are
+									// re-cloned on every delta, finalized blocks are shared.
+									const contentIndex = (event as { contentIndex?: number }).contentIndex;
+									if (contentIndex !== undefined) {
+										if (event.type.endsWith("_start")) openBlocks.add(contentIndex);
+										else if (event.type.endsWith("_end")) openBlocks.delete(contentIndex);
+									}
+									// READ-ONLY-CONSUMER INVARIANT: `message` and
+									// `assistantMessageEvent.partial` intentionally share one snapshot,
+									// and the snapshot is rebuilt incrementally — only the delta's
+									// block, open blocks, and newly appended blocks are deep-cloned;
+									// finalized blocks are carried over from the previous snapshot by
+									// reference (see `snapshotAssistantMessageIncremental`), so they are
+									// shared across ALL message_update snapshots of the turn.
+									// Consumers MUST treat both fields — and every content block inside
+									// them — as read-only: mutating a snapshot would corrupt every
+									// earlier and later snapshot of the turn, not just this one. In
+									// exchange, per-delta work is proportional to the live stream
+									// instead of the whole turn (issue #10605).
+									const messageSnapshot: AssistantMessage = turnSnapshot
+										? snapshotAssistantMessageIncremental(
+												partialMessage,
+												turnSnapshot,
+												contentIndex ?? -1,
+												openBlocks,
+											)
+										: snapshotAssistantMessage(partialMessage);
+									turnSnapshot = messageSnapshot;
+									emitAssistantUpdate(messageSnapshot, snapshotAssistantMessageEvent(event, messageSnapshot));
+									if (
+										event.type === "toolcall_end" &&
+										finalReview !== undefined &&
+										event.partial.content[event.contentIndex]?.type === "toolCall" &&
+										(event.partial.content[event.contentIndex] as CursorExecResolvedCarrier)[
+											kCursorExecResolved
+										] === true
+									) {
+										deferAssistantEvents = true;
 									}
 								}
-								partialMessage = event.partial;
-								context.messages[context.messages.length - 1] = partialMessage;
-								if (deferAssistantEvents) deferredIntercept = { message: partialMessage, event };
-								else config.onAssistantMessageEvent?.(partialMessage, event);
-								// Track which blocks are still streaming: open blocks are
-								// re-cloned on every delta, finalized blocks are shared.
-								const contentIndex = (event as { contentIndex?: number }).contentIndex;
-								if (contentIndex !== undefined) {
-									if (event.type.endsWith("_start")) openBlocks.add(contentIndex);
-									else if (event.type.endsWith("_end")) openBlocks.delete(contentIndex);
-								}
-								// READ-ONLY-CONSUMER INVARIANT: `message` and
-								// `assistantMessageEvent.partial` intentionally share one snapshot,
-								// and the snapshot is rebuilt incrementally — only the delta's
-								// block, open blocks, and newly appended blocks are deep-cloned;
-								// finalized blocks are carried over from the previous snapshot by
-								// reference (see `snapshotAssistantMessageIncremental`), so they are
-								// shared across ALL message_update snapshots of the turn.
-								// Consumers MUST treat both fields — and every content block inside
-								// them — as read-only: mutating a snapshot would corrupt every
-								// earlier and later snapshot of the turn, not just this one. In
-								// exchange, per-delta work is proportional to the live stream
-								// instead of the whole turn (issue #10605).
-								const messageSnapshot: AssistantMessage = turnSnapshot
-									? snapshotAssistantMessageIncremental(
-											partialMessage,
-											turnSnapshot,
-											contentIndex ?? -1,
-											openBlocks,
-										)
-									: snapshotAssistantMessage(partialMessage);
-								turnSnapshot = messageSnapshot;
-								emitAssistantUpdate(messageSnapshot, snapshotAssistantMessageEvent(event, messageSnapshot));
-								if (
-									event.type === "toolcall_end" &&
-									finalReview !== undefined &&
-									event.partial.content[event.contentIndex]?.type === "toolCall" &&
-									(event.partial.content[event.contentIndex] as CursorExecResolvedCarrier)[
-										kCursorExecResolved
-									] === true
-								) {
-									deferAssistantEvents = true;
-								}
-							}
-							break;
-					}
-				}
-			} finally {
-				detachAbortListener?.();
-				cancelArgStreams();
-				if (!providerStreamSettled) {
-					await speculationCoordinator?.close("provider stream failed");
-					speculationSettled = true;
-					throughput.finish();
-				}
-			}
-
-			try {
-				let trailing = recoverTransientErrorToolTurn(
-					retainCompletedToolCalls(await response.result(), completedToolCallIds),
-					context.tools ?? [],
-				);
-				if (harmonyMitigationEnabled) {
-					const detection = detectHarmonyLeakInAssistantMessage(trailing);
-					if (detection) {
-						const recovered = recoverHarmonyToolCall(trailing, detection);
-						const removed = recovered?.removed ?? extractHarmonyRemoved(trailing, detection);
-						if (addedPartial && !deferAssistantEvents) {
-							emitDiscardedHarmonyPartial(
-								partialMessage,
-								stream,
-								`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
-							);
-							context.messages.pop();
-							addedPartial = false;
+								break;
 						}
-						throw new HarmonyLeakInterruption(detection, removed, recovered);
+					}
+				} finally {
+					detachAbortListener?.();
+					cancelArgStreams();
+					if (!providerStreamSettled) {
+						await speculationCoordinator?.close("provider stream failed");
+						speculationSettled = true;
+						throughput.finish();
 					}
 				}
-				if (config.transformAssistantMessage) {
-					await config.transformAssistantMessage(trailing, requestSignal, {
+
+				try {
+					let trailing = recoverTransientErrorToolTurn(
+						retainCompletedToolCalls(await response.result(), completedToolCallIds),
+						context.tools ?? [],
+					);
+					if (harmonyMitigationEnabled) {
+						const detection = detectHarmonyLeakInAssistantMessage(trailing);
+						if (detection) {
+							const recovered = recoverHarmonyToolCall(trailing, detection);
+							const removed = recovered?.removed ?? extractHarmonyRemoved(trailing, detection);
+							if (addedPartial && !deferAssistantEvents) {
+								emitDiscardedHarmonyPartial(
+									partialMessage,
+									stream,
+									`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
+								);
+								context.messages.pop();
+								addedPartial = false;
+							}
+							throw new HarmonyLeakInterruption(detection, removed, recovered);
+						}
+					}
+					if (config.transformAssistantMessage) {
+						await config.transformAssistantMessage(trailing, requestSignal, {
+							model,
+							dialect: promptToolWireTools ? ownedDialect : undefined,
+						});
+					}
+					restoreReply(
+						trailing,
 						model,
-						dialect: promptToolWireTools ? ownedDialect : undefined,
-					});
-				}
-				restoreReply(
-					trailing,
-					model,
-					promptToolWireTools ? ownedDialect : undefined,
-					promptToolWireTools ?? llmContext.tools,
-				);
-				trailing = snapshotAssistantMessage(trailing);
-				const finalToolCallsCanDispatch =
-					!requestSignal?.aborted &&
-					(canDispatchFinalToolCalls?.(trailing) ??
-						(trailing.stopReason !== "error" &&
-							trailing.stopReason !== "aborted" &&
-							trailing.stopReason !== "length"));
-				const preparedDispatch = finalToolCallsCanDispatch
-					? await prepareToolCallDispatch(trailing, context, config, requestSignal)
-					: undefined;
-				if (preparedDispatch?.size) {
-					preparedDispatchByMessage.set(trailing, preparedDispatch);
-				}
-				if (speculationCoordinator) {
-					if (!finalToolCallsCanDispatch || !preparedDispatch) {
-						await speculationCoordinator.close("final message cannot reach tool dispatch");
+						promptToolWireTools ? ownedDialect : undefined,
+						promptToolWireTools ?? llmContext.tools,
+					);
+					trailing = snapshotAssistantMessage(trailing);
+					const finalToolCallsCanDispatch =
+						!requestSignal?.aborted &&
+						(canDispatchFinalToolCalls?.(trailing) ??
+							(trailing.stopReason !== "error" &&
+								trailing.stopReason !== "aborted" &&
+								trailing.stopReason !== "length"));
+					const preparedDispatch = finalToolCallsCanDispatch
+						? await prepareToolCallDispatch(trailing, context, config, requestSignal)
+						: undefined;
+					if (preparedDispatch?.size) {
+						preparedDispatchByMessage.set(trailing, preparedDispatch);
+					}
+					if (speculationCoordinator) {
+						if (!finalToolCallsCanDispatch || !preparedDispatch) {
+							await speculationCoordinator.close("final message cannot reach tool dispatch");
+						} else {
+							await speculationCoordinator.reconcileFinalCalls(
+								speculativeFinalCalls(trailing, preparedDispatch, config.transformToolCallArguments),
+							);
+							speculationCoordinator.attach(trailing);
+						}
+					}
+					if (addedPartial) {
+						context.messages[context.messages.length - 1] = trailing;
 					} else {
-						await speculationCoordinator.reconcileFinalCalls(
-							speculativeFinalCalls(trailing, preparedDispatch, config.transformToolCallArguments),
-						);
-						speculationCoordinator.attach(trailing);
+						context.messages.push(trailing);
 					}
-				}
-				if (addedPartial) {
-					context.messages[context.messages.length - 1] = trailing;
-				} else {
-					context.messages.push(trailing);
-				}
-				await appendCursorToolResults();
-				const hasPendingToolCalls = hasPendingToolCallBlocks(trailing);
-				const holdForFinalReview =
-					deferAssistantEvents &&
-					!hasPendingToolCalls &&
-					trailing.stopReason !== "error" &&
-					trailing.stopReason !== "aborted";
-				if (!holdForFinalReview) {
-					if (deferAssistantEvents) {
-						flushDeferredAssistantEvents(snapshotAssistantMessage(trailing));
-					} else if (!addedPartial) {
-						stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
-						onAssistantStartPublished?.();
+					await appendCursorToolResults();
+					const hasPendingToolCalls = hasPendingToolCallBlocks(trailing);
+					const holdForFinalReview =
+						deferAssistantEvents &&
+						!hasPendingToolCalls &&
+						trailing.stopReason !== "error" &&
+						trailing.stopReason !== "aborted";
+					if (!holdForFinalReview) {
+						if (deferAssistantEvents) {
+							flushDeferredAssistantEvents(snapshotAssistantMessage(trailing));
+						} else if (!addedPartial) {
+							stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
+							onAssistantStartPublished?.();
+						}
+						stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
 					}
-					stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
+					await finishChat(trailing);
+					throughput.finish(trailing);
+					speculationSettled = true;
+					providerStreamSettled = true;
+					return trailing;
+				} catch (error) {
+					throughput.finish();
+					if (!speculationSettled) {
+						await speculationCoordinator?.close("provider stream finalization failed");
+					}
+					throw error;
 				}
-				await finishChat(trailing);
-				throughput.finish(trailing);
-				speculationSettled = true;
-				providerStreamSettled = true;
-				return trailing;
-			} catch (error) {
-				throughput.finish();
-				if (!speculationSettled) {
-					await speculationCoordinator?.close("provider stream finalization failed");
-				}
-				throw error;
-			}
-		});
+			});
+		const response = providerCall.sourceContextTracked
+			? await withTransformMessagesProjection(model, onProviderProjection, runProviderRequest)
+			: await runProviderRequest();
+		completedResponse = response;
+		return response;
 	} catch (err) {
 		failChatSpan(telemetry, chatSpan, {
 			errorObject: err,
@@ -3552,7 +3712,11 @@ async function streamAssistantResponse(
 	} finally {
 		if (modelCallDispatched) {
 			try {
-				config.onModelCallComplete?.();
+				config.onModelCallComplete?.(
+					context,
+					completedResponse,
+					providerCall.sourceCoverageValid ? providerCall.sourceMessageIndexes : [],
+				);
 			} catch (error) {
 				logger.warn("Model-call completion callback failed", {
 					errorName: error instanceof Error ? error.name : typeof error,

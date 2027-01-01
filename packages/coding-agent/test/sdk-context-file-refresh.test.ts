@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
@@ -98,5 +99,61 @@ describe("context-file prompt refresh", () => {
 		await session.refreshSkills();
 		expect(prompt(session)).toContain("new-repo");
 		expect(prompt(session)).not.toContain("old-repo");
+	});
+
+	it("keeps provider requests live with a disabled Claude self-loop and still notices AGENTS edits", async () => {
+		const cwd = kit.dir.join("loop-project");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.symlinkSync(".claude", path.join(cwd, ".claude"));
+		await Bun.write(path.join(cwd, "AGENTS.md"), INITIAL_CONTEXT);
+		const settings = Settings.isolated({});
+		cfgDisabledExtensionList.set(settings, ["claude"]);
+		const session = await start(settings, SessionManager.inMemory(cwd));
+		const requests: string[] = [];
+		session.agent.streamFn = createMockModel({
+			handler: context => {
+				requests.push(JSON.stringify(context));
+				return { content: ["ok"] };
+			},
+		}).stream;
+
+		await session.prompt("first");
+		await session.waitForIdle();
+		await Bun.write(path.join(cwd, "AGENTS.md"), UPDATED_CONTEXT);
+		await session.prompt("second");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(2);
+		expect(requests[1]).toContain(UPDATED_CONTEXT);
+	});
+
+	it("keeps the last loaded context when an enabled AGENTS source becomes an ELOOP", async () => {
+		const cwd = kit.dir.join("unreadable-project");
+		const agents = path.join(cwd, ".omp", "AGENTS.md");
+		await Bun.write(agents, INITIAL_CONTEXT);
+		const session = await start(Settings.isolated({}), SessionManager.inMemory(cwd));
+		const requests: string[] = [];
+		session.agent.streamFn = createMockModel({
+			handler: context => {
+				requests.push(JSON.stringify({ systemPrompt: context.systemPrompt, messages: context.messages }));
+				return { content: ["ok"] };
+			},
+		}).stream;
+
+		await session.prompt("initial instructions");
+		await session.waitForIdle();
+		fs.rmSync(agents);
+		fs.symlinkSync("AGENTS.md", agents);
+		await session.prompt("unreadable instructions");
+		await session.waitForIdle();
+		fs.rmSync(agents);
+		await Bun.write(agents, UPDATED_CONTEXT);
+		await session.prompt("recovered instructions");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(3);
+		expect(requests[1]).toContain(INITIAL_CONTEXT);
+		expect(requests[1]).not.toContain("source was removed");
+		expect(requests[2]).toContain(UPDATED_CONTEXT);
 	});
 });

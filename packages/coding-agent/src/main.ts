@@ -2164,6 +2164,10 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 			);
 			options.modelPreset = requestedModelPreset;
 			options.promptPresetConfig = activePromptPresetConfig;
+			options.promptPresetConfigFromDisk = shouldReadPresetConfig;
+			options.promptPresetModelLinkFollowsConfig =
+				parsedArgs.preset === undefined &&
+				(parsedArgs.promptPreset !== undefined || recordedModelPreset === undefined);
 			return Object.assign(options, {
 				authStorage,
 				modelRegistry,

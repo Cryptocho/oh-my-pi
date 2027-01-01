@@ -22,10 +22,14 @@ import type {
 } from "../types";
 import {
 	type DemotedThinkingCarrier,
+	copyContextHistoryIndexes,
+	copyProviderProjectionRequest,
+	getContextHistoryIndexes,
 	isDemotedThinking,
 	kCarriedReasoning,
 	kDemotedThinking,
 	kSyntheticUser,
+	setContextHistoryIndexes,
 	type SyntheticUserCarrier,
 } from "../utils/block-symbols";
 import { dropReasoningDetailsEnvelopes } from "../utils/reasoning-source";
@@ -878,6 +882,27 @@ let credentialRedactionEnabled = false;
 
 /** Per-request override of {@link credentialRedactionEnabled}; see {@link withCredentialRedaction}. */
 const credentialRedactionScope = new AsyncLocalStorage<boolean>();
+
+interface TransformMessagesProjectionObserver {
+	model: Model;
+	onProjection(messages: readonly Message[]): void;
+}
+
+/** The exact shared history projection built by the provider for the current request. */
+const transformMessagesProjectionScope = new AsyncLocalStorage<TransformMessagesProjectionObserver>();
+
+/**
+ * Observe the actual shared provider history transform for one request.
+ * Agent-loop source gating uses this instead of running a second transform.
+ * @internal
+ */
+export function withTransformMessagesProjection<T>(
+	model: Model,
+	onProjection: (messages: readonly Message[]) => void,
+	fn: () => T,
+): T {
+	return transformMessagesProjectionScope.run({ model, onProjection }, fn);
+}
 
 /** Redaction policy for the request being built: its scope's, else the process-wide switch. */
 function isCredentialRedactionActive(): boolean {
@@ -1817,6 +1842,8 @@ export function transformMessages<TApi extends Api>(
 						content: `<stale-tool-result tool="${msg.toolName}" id="${msg.toolCallId}"${errorAttr}>\n${textParts.join("\n")}\n</stale-tool-result>`,
 						timestamp: messageTimestamp,
 					} as UserMessage;
+					if (msg.content.every(part => part.type === "text")) copyContextHistoryIndexes(msg, note);
+					copyProviderProjectionRequest(msg, note);
 					// Synthesized, not sent by the user: prompt-cache decimation counts
 					// conversational turns and must skip this note.
 					note[kSyntheticUser] = true;
@@ -1847,7 +1874,18 @@ export function transformMessages<TApi extends Api>(
 	const replay = splitsToolCalls ? splitAssistantToolCalls(result) : result;
 	const foldsUserText =
 		targetCompat !== undefined && "foldUserAfterToolResult" in targetCompat && targetCompat.foldUserAfterToolResult;
-	return foldsUserText ? foldUserMessagesIntoToolResults(replay) : replay;
+	const projected = foldsUserText ? foldUserMessagesIntoToolResults(replay) : replay;
+	const observer = transformMessagesProjectionScope.getStore();
+	if (
+		observer &&
+		observer.model.api === model.api &&
+		observer.model.provider === model.provider &&
+		observer.model.id === model.id &&
+		observer.model.baseUrl === model.baseUrl
+	) {
+		observer.onProjection(projected);
+	}
+	return projected;
 }
 
 /**
@@ -1910,7 +1948,10 @@ function foldUserMessagesIntoToolResults(messages: Message[]): Message[] {
 					? []
 					: [{ type: "text", text: msg.content }]
 				: msg.content;
-		folded[folded.length - 1] = { ...previous, content: [...previous.content, ...content] };
+		const merged = { ...previous, content: [...previous.content, ...content] };
+		setContextHistoryIndexes(merged, [...getContextHistoryIndexes(previous), ...getContextHistoryIndexes(msg)]);
+		copyProviderProjectionRequest(previous, merged);
+		folded[folded.length - 1] = merged;
 	}
 	return folded;
 }

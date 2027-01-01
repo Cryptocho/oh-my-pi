@@ -1170,10 +1170,15 @@ describe("agentLoop with AgentMessage", () => {
 			});
 
 		try {
+			const responseCoverage: Array<readonly number[]> = [];
 			const { events, messages } = await runLoop({
 				mock,
 				model: harmonyMitigationModel,
 				tools: [tool({ name: "edit", parameters: type({ input: "string" }) })],
+				shouldTrackSourceContext: () => true,
+				onPrimaryResponseDecision: (_context, _response, _continues, _accepted, _deferred, indexes) => {
+					responseCoverage.push(indexes ?? []);
+				},
 			});
 
 			const [result] = toolResults(messages);
@@ -1186,6 +1191,7 @@ describe("agentLoop with AgentMessage", () => {
 			);
 			expect(snapshotIds.length).toBeGreaterThan(0);
 			expect(snapshotIds.filter(id => id !== result.toolCallId)).toEqual([]);
+			expect(responseCoverage[0]).toContain(0);
 		} finally {
 			detectSpy.mockRestore();
 		}
@@ -2162,6 +2168,261 @@ it("refreshes tools and system prompt between same-turn model calls", async () =
 		[["prompt-one"], ["alpha"]],
 		[["prompt-two"], ["alpha", "beta"]],
 	]);
+});
+
+it("re-prepares a second sync-context mutation and emits its input after the operator message", async () => {
+	let syncCalls = 0;
+	let preparedSyncCalls = 0;
+	const updateB = createUserMessage("CONTEXT_UPDATE_B");
+	const updateC = createUserMessage("CONTEXT_UPDATE_C");
+	const { events, mock } = await runLoop({
+		prompt: "ORIGINAL_USER",
+		responses: [DONE],
+		syncContextBeforeModelCall: (current, _signal, preparedModel) => {
+			syncCalls++;
+			if (preparedModel === undefined) return false;
+			const preparedCall = ++preparedSyncCalls;
+			if (preparedCall === 1) {
+				current.messages.push(updateB);
+				return true;
+			}
+			if (preparedCall === 2) {
+				const index = current.messages.indexOf(updateB);
+				if (index >= 0) current.messages.splice(index, 1);
+				current.messages.push(updateC);
+				return true;
+			}
+			return false;
+		},
+	});
+
+	expect(syncCalls).toBe(5);
+	expect(preparedSyncCalls).toBe(4);
+	expect(mock.calls).toHaveLength(1);
+	expect(mock.calls[0]!.context.messages.map(message => textOf(message as unknown as AgentMessage))).toEqual([
+		"ORIGINAL_USER",
+		"CONTEXT_UPDATE_C",
+	]);
+	expect(
+		eventsOf(events, "message_end")
+			.filter(event => event.message.role === "user")
+			.map(event => textOf(event.message)),
+	).toEqual(["ORIGINAL_USER", "CONTEXT_UPDATE_C"]);
+});
+
+it("does not claim a response covered source messages after a payload hook rewrites the request", async () => {
+	const mock = createMockModel({ responses: [DONE] });
+	const coveredIndexes: Array<readonly number[]> = [];
+	const streamFn: StreamFn = async (model, context, options) => {
+		await options?.onPayload?.({ messages: context.messages }, model, options?.signal);
+		return mock.stream(model, context, options ? { ...options, onPayload: undefined } : undefined);
+	};
+	await runLoop({
+		mock,
+		streamFn,
+		prompt: "PAYLOAD_REWRITE_INPUT",
+		shouldTrackSourceContext: () => true,
+		onPayload: payload => {
+			(payload as Record<string, unknown>).messages = [];
+			return undefined;
+		},
+		onPrimaryResponseDecision: (_context, _response, _continues, _accepted, _deferred, indexes) => {
+			coveredIndexes.push(indexes ?? []);
+		},
+	});
+
+	expect(coveredIndexes).toHaveLength(1);
+	expect(coveredIndexes[0]).toEqual([]);
+});
+
+it("ignores same-model secondary projections that do not carry this request identity", async () => {
+	const mock = createMockModel({ responses: [DONE] });
+	const coveredIndexes: Array<readonly number[]> = [];
+	const streamFn: StreamFn = (model, context, options) => {
+		const projected = transformMessages(context.messages, model);
+		transformMessages([createUserMessage("LIVE_STEER_SIDE_INPUT")], model);
+		return mock.stream(model, { ...context, messages: projected }, options);
+	};
+	await runLoop({
+		mock,
+		streamFn,
+		prompt: "MAIN_REQUEST_INPUT",
+		shouldTrackSourceContext: () => true,
+		onPrimaryResponseDecision: (_context, _response, _continues, _accepted, _deferred, indexes) => {
+			coveredIndexes.push(indexes ?? []);
+		},
+	});
+
+	expect(coveredIndexes).toHaveLength(1);
+	expect(coveredIndexes[0]).toContain(0);
+});
+
+it("uses the provider tool-result projection to omit only a dropped orphan result", async () => {
+	const executed: string[] = [];
+	const mock = createMockModel({
+		responses: [
+			{
+				content: [call("echo", { value: "first" }, "call-first"), call("echo", { value: "second" }, "call-second")],
+			},
+			DONE,
+		],
+	});
+	const decisions: Array<{ source: AgentMessage[]; indexes: readonly number[] }> = [];
+	let transformCount = 0;
+	const streamFn: StreamFn = (model, context, options) =>
+		mock.stream(model, { ...context, messages: transformMessages(context.messages, model) }, options);
+	await runLoop({
+		mock,
+		streamFn,
+		tools: [echoTool(executed)],
+		shouldTrackSourceContext: () => true,
+		transformContext: async messages => {
+			if (++transformCount !== 2) return messages;
+			let removedFirstCall = false;
+			return messages.map(message => {
+				if (message.role !== "assistant") return message;
+				return {
+					...message,
+					content: message.content.filter(block => {
+						if (block.type !== "toolCall" || removedFirstCall) return true;
+						removedFirstCall = true;
+						return false;
+					}),
+				};
+			});
+		},
+		onPrimaryResponseDecision: (source, _response, _continues, _accepted, _deferred, indexes) =>
+			decisions.push({ source: source.messages, indexes: indexes ?? [] }),
+	});
+
+	expect(executed.sort()).toEqual(["first", "second"]);
+	expect(decisions).toHaveLength(2);
+	const second = decisions[1]!;
+	const resultIndexes = second.source.flatMap((message, index) => (message.role === "toolResult" ? [index] : []));
+	expect(resultIndexes).toHaveLength(2);
+	expect(second.indexes).not.toContain(resultIndexes[0]!);
+	expect(second.indexes).toContain(resultIndexes[1]!);
+});
+
+it("keeps Cursor orphan-result coverage when sibling calls remain open", async () => {
+	const executed: string[] = [];
+	const mock = createMockModel({
+		responses: [
+			{
+				content: [call("echo", { value: "first" }, "call-first"), call("echo", { value: "second" }, "call-second")],
+			},
+			DONE,
+		],
+	});
+	const cursorModel = { ...mock.model, api: "cursor-agent", provider: "cursor" } as AgentLoopConfig["model"];
+	const decisions: Array<{ source: AgentMessage[]; indexes: readonly number[] }> = [];
+	let transformCount = 0;
+	await runLoop({
+		mock,
+		model: cursorModel,
+		tools: [echoTool(executed)],
+		shouldTrackSourceContext: () => true,
+		transformContext: async messages => {
+			if (++transformCount !== 2) return messages;
+			let removedFirstCall = false;
+			return messages.map(message => {
+				if (message.role !== "assistant") return message;
+				return {
+					...message,
+					content: message.content.filter(block => {
+						if (block.type !== "toolCall" || removedFirstCall) return true;
+						removedFirstCall = true;
+						return false;
+					}),
+				};
+			});
+		},
+		onPrimaryResponseDecision: (source, _response, _continues, _accepted, _deferred, indexes) =>
+			decisions.push({ source: source.messages, indexes: indexes ?? [] }),
+	});
+
+	expect(executed.sort()).toEqual(["first", "second"]);
+	expect(decisions).toHaveLength(2);
+	const second = decisions[1]!;
+	const resultIndexes = second.source.flatMap((message, index) => (message.role === "toolResult" ? [index] : []));
+	expect(resultIndexes).toHaveLength(2);
+	expect(second.indexes).toContain(resultIndexes[0]!);
+	expect(second.indexes).toContain(resultIndexes[1]!);
+});
+
+it("retains source lineage when the provider projects a stale text result into a user note", async () => {
+	const executed: string[] = [];
+	const mock = createMockModel({
+		responses: [{ content: [call("echo", { value: "stale" }, "call-stale")] }, DONE],
+	});
+	const decisions: Array<{ source: AgentMessage[]; indexes: readonly number[] }> = [];
+	let transformCount = 0;
+	const streamFn: StreamFn = (model, context, options) =>
+		mock.stream(model, { ...context, messages: transformMessages(context.messages, model) }, options);
+	await runLoop({
+		mock,
+		streamFn,
+		tools: [echoTool(executed)],
+		shouldTrackSourceContext: () => true,
+		transformContext: async messages => {
+			if (++transformCount !== 2) return messages;
+			return messages.map(message =>
+				message.role === "assistant"
+					? { ...message, content: message.content.filter(block => block.type !== "toolCall") }
+					: message,
+			);
+		},
+		onPrimaryResponseDecision: (source, _response, _continues, _accepted, _deferred, indexes) =>
+			decisions.push({ source: source.messages, indexes: indexes ?? [] }),
+	});
+
+	expect(executed).toEqual(["stale"]);
+	expect(decisions).toHaveLength(2);
+	const second = decisions[1]!;
+	const resultIndex = second.source.findIndex(message => message.role === "toolResult");
+	expect(resultIndex).toBeGreaterThanOrEqual(0);
+	expect(second.indexes).toContain(resultIndex);
+});
+
+it("does not claim an image-only orphan result that the provider emits no note for", async () => {
+	const imageTool: AgentTool = {
+		name: "image-result",
+		label: "Image result",
+		description: "Returns an image",
+		parameters: type({}),
+		async execute() {
+			return { content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }] };
+		},
+	};
+	const mock = createMockModel({
+		responses: [{ content: [call("image-result", {}, "call-image")] }, DONE],
+	});
+	const decisions: Array<{ source: AgentMessage[]; indexes: readonly number[] }> = [];
+	let transformCount = 0;
+	const streamFn: StreamFn = (model, context, options) =>
+		mock.stream(model, { ...context, messages: transformMessages(context.messages, model) }, options);
+	await runLoop({
+		mock,
+		streamFn,
+		tools: [imageTool],
+		shouldTrackSourceContext: () => true,
+		transformContext: async messages => {
+			if (++transformCount !== 2) return messages;
+			return messages.map(message =>
+				message.role === "assistant"
+					? { ...message, content: message.content.filter(block => block.type !== "toolCall") }
+					: message,
+			);
+		},
+		onPrimaryResponseDecision: (source, _response, _continues, _accepted, _deferred, indexes) =>
+			decisions.push({ source: source.messages, indexes: indexes ?? [] }),
+	});
+
+	expect(decisions).toHaveLength(2);
+	const second = decisions[1]!;
+	const resultIndex = second.source.findIndex(message => message.role === "toolResult");
+	expect(resultIndex).toBeGreaterThanOrEqual(0);
+	expect(second.indexes).not.toContain(resultIndex);
 });
 
 it("recovers from provider whitespace loop recovery without duplicating assistant messages", async () => {

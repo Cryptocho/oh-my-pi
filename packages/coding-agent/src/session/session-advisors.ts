@@ -1,6 +1,7 @@
 import { scheduler } from "node:timers/promises";
 import {
 	Agent,
+	type AgentOptions,
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
@@ -88,6 +89,8 @@ import { AdvisorLoopGuard } from "../advisor/loop-guard";
 import { advisorTranscriptFilename } from "../advisor/transcript-names";
 import type * as Recorder from "../advisor/transcript-recorder";
 import { evictStaleToolResults } from "../advisor/tool-result-eviction";
+import { CONTEXT_UPDATE_CUSTOM_TYPE, latestContextUpdateEntries, type ContextUpdateDetails } from "./session-context";
+import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -118,6 +121,7 @@ import {
 import type { AgentSessionEvent } from "./agent-session-events";
 import { AgentTraceRecorder } from "./agent-trace-recorder";
 import { formatAdvisorWorkingNote } from "./advisor-working-note";
+import { primaryEvidenceFallbackKey, primaryEvidenceKey } from "./turn-persistence";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
 import { type CustomMessage, isUserAuthoredMessage, isUserTurnInitiator, replaceLiveMessages } from "./messages";
 import { journalCompletion } from "./model-usage-journal";
@@ -267,6 +271,7 @@ export function planAdvisorUsageLimitWait(args: AdvisorUsageLimitWaitArgs): numb
  */
 const ADVISOR_BOUNDARY_GUIDANCE = advisorBoundaryGuidance.trim();
 const ADVISOR_BOUNDARY_GUIDANCE_TURNS = 50;
+const MAX_REMEMBERED_ANSWERED_PRIMARY_INPUTS = 128;
 
 /**
  * Last genuine user-turn initiator in the transcript. Agent-attributed
@@ -368,6 +373,8 @@ interface ActiveAdvisor {
 	/** Per-advisor catch-up policy override; `undefined` inherits the global
 	 *  `advisor.syncBacklog` setting dynamically at each boundary. */
 	syncBacklog: AdvisorSyncBacklog | undefined;
+	/** Scoped durable context updates waiting for this advisor's next model call. */
+	pendingContextUpdates: AgentMessage[];
 	/** Eligible updates since the last reset; a review is scheduled at each multiple of the interval. */
 	eligibleUpdates: number;
 	/** An advisor continuation cancelled this advisor's review of the work it
@@ -626,7 +633,12 @@ export interface SessionAdvisorsHost {
 	restrictOAuthAccounts(providerSessionId: string): void;
 	/** Whether the owning session is the top-level main session or a spawned subagent (`"main"` when omitted). */
 	agentKind?(): "main" | "sub";
-	reviewContext?(batch: readonly AgentMessage[], previousRoster?: string): { text: string; roster: string };
+	reviewContext?(
+		batch: readonly AgentMessage[],
+		answeredMessages?: readonly AgentMessage[],
+		previousRoster?: string,
+		withheldMessageKeys?: ReadonlySet<string>,
+	): { text: string; roster: string };
 }
 
 /**
@@ -665,6 +677,8 @@ export class SessionAdvisors {
 	#advisorContextFiles: ReadonlyArray<AdvisorContextFile> | undefined;
 	#advisorContextPromptResolved = true;
 	#advisorMemoryPrompt: string | undefined;
+	#contextRefresher: AgentOptions["syncContextBeforeModelCall"];
+	#onRuntimeBuilt: (() => void) | undefined;
 	#advisorStreamFn: StreamFn | undefined;
 	#createTransformProviderContext:
 		| (() => (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>)
@@ -672,6 +686,14 @@ export class SessionAdvisors {
 	#advisors: ActiveAdvisor[] = [];
 	#advisorConfigs: AdvisorConfig[] | undefined;
 	#advisorConfigWarnings: string[];
+	#pendingAdvisorConfigReload:
+		| {
+				advisors: AdvisorConfig[];
+				sharedInstructions: string | undefined;
+				sharedMaxNotesPerUpdate: number | undefined;
+				warnings: string[];
+		  }
+		| undefined;
 	readonly #advisorConfigDir: string | undefined;
 	#advisorStatuses = new Map<string, { name: string; status: AdvisorRuntimeStatus; unavailableModel?: string }>();
 	#advisorProviderSessionIds = new Map<string, string>();
@@ -696,6 +718,22 @@ export class SessionAdvisors {
 	#reviewedCandidate: FinalReview | undefined;
 	readonly #observedIrcIds = new Set<string>();
 	#pendingIrcUnits = 0;
+	/**
+	 * Key-only quarantine for primary evidence that has not reached a dispatched
+	 * request. Preserve it across in-session compaction/re-prime (which may keep
+	 * the content in a summary but not its original object); session/reset
+	 * boundaries clear it.
+	 */
+	#pendingPrimaryInputs = new Set<string>();
+	#pendingPrimaryInputTimes = new Map<string, number>();
+	#pendingPrimaryIrc = new Set<string>();
+	#pendingDerivedEvidenceKeys = new Map<string, Set<string>>();
+	#answeredDerivedEvidenceKeys = new Set<string>();
+	/** Exact source evidence identities retained by the most recently dispatched request. */
+	#primaryDispatchedSourceKeys = new Map<number, string>();
+	#answeredPrimaryInputs = new Set<string>();
+	#queuedPrimaryInputs = new Set<string>();
+	#earlyCapturedPrimaryResponses = new Map<number, number>();
 	/**
 	 * Set when an advisor delivery itself starts a continuation of a finished
 	 * run (a steer while idle or unwinding past a terminal boundary), stamped with
@@ -854,6 +892,7 @@ export class SessionAdvisors {
 		message?: AgentMessage,
 	): Promise<void> {
 		if (!this.#advisors.length) return;
+		await this.#applyPendingAdvisorConfigReload();
 		const reviewed = this.#reviewedCandidate;
 		if (reviewed && reviewed.message === (message ?? messages.at(-1))) {
 			this.#endFinalReview("published");
@@ -865,7 +904,67 @@ export class SessionAdvisors {
 			return;
 		}
 		this.#endFinalReview("cancelled");
-		await this.#reviewBoundary(messages, willContinue, signal, false);
+		const primaryMessage = message ?? messages.at(-1);
+		const earlyCaptured =
+			primaryMessage?.role === "assistant" && this.#consumeEarlyPrimaryResponse(primaryMessage.timestamp);
+		await this.#reviewBoundary(messages, willContinue, signal, false, earlyCaptured);
+	}
+
+	#consumeEarlyPrimaryResponse(timestamp: number): boolean {
+		const count = this.#earlyCapturedPrimaryResponses.get(timestamp) ?? 0;
+		if (count === 0) return false;
+		if (count === 1) this.#earlyCapturedPrimaryResponses.delete(timestamp);
+		else this.#earlyCapturedPrimaryResponses.set(timestamp, count - 1);
+		return true;
+	}
+
+	/** Queue an advisor-visible context update without starting or interrupting a review. */
+	queueContextUpdate(message: AgentMessage, advisorName?: string): void {
+		for (const advisor of this.#advisors) {
+			if (!advisorName || advisor.name === advisorName) advisor.pendingContextUpdates.push(message);
+		}
+	}
+
+	/** Install the owning session's side-effect-free source refresh at each Advisor model boundary. */
+	setContextRefresher(refresher: AgentOptions["syncContextBeforeModelCall"]): void {
+		this.#contextRefresher = refresher;
+	}
+
+	/** Notify the owning session when Advisor prompt inputs have become a new runtime baseline. */
+	setRuntimeBuiltCallback(callback: (() => void) | undefined): void {
+		this.#onRuntimeBuilt = callback;
+	}
+
+	/** Store refreshed context files for future advisor builds without rebuilding a live runtime. */
+	storeContextFiles(contextFiles: ReadonlyArray<AdvisorContextFile>): void {
+		this.setContextFiles(contextFiles, false);
+	}
+
+	/** Store refreshed WATCHDOG.md instructions for future advisor builds without resetting live context. */
+	storeWatchdogPrompt(watchdogPrompt: string | undefined): void {
+		this.#advisorWatchdogPrompt = watchdogPrompt;
+	}
+
+	/** Queue a WATCHDOG.yml roster refresh until no advisor request is in flight. */
+	queueAdvisorConfigReload(
+		advisors: AdvisorConfig[],
+		sharedInstructions: string | undefined,
+		sharedMaxNotesPerUpdate: number | undefined,
+		warnings: string[],
+	): void {
+		this.#pendingAdvisorConfigReload = { advisors, sharedInstructions, sharedMaxNotesPerUpdate, warnings };
+		void this.#applyPendingAdvisorConfigReload().catch(error => {
+			logger.warn("Queued Advisor config reload failed", { error: String(error) });
+		});
+	}
+
+	async #applyPendingAdvisorConfigReload(): Promise<boolean> {
+		const pending = this.#pendingAdvisorConfigReload;
+		if (!pending || this.#advisors.some(advisor => advisor.agent.state.isStreaming)) return false;
+		this.#pendingAdvisorConfigReload = undefined;
+		this.#advisorConfigWarnings = pending.warnings;
+		this.applyAdvisorConfigs(pending.advisors, pending.sharedInstructions, pending.sharedMaxNotesPerUpdate);
+		return true;
 	}
 
 	async #reviewBoundary(
@@ -873,12 +972,13 @@ export class SessionAdvisors {
 		willContinue: boolean | undefined,
 		signal: AbortSignal | undefined,
 		final: boolean,
+		alreadyCaptured = false,
 	): Promise<void> {
-		this.#flushIrc();
+		this.#flushIrc(final);
 		const terminalBoundary = willContinue !== true;
 		if (terminalBoundary) this.#terminalUnwindActive = true;
 		// Delivery state follows primary boundaries even when review cadence skips a callback.
-		this.#advisorPrimaryTurnsCompleted++;
+		if (!alreadyCaptured) this.#advisorPrimaryTurnsCompleted++;
 		this.#advisorTerminalBoundaryOpen = terminalBoundary;
 		try {
 			this.#retuneAutoThinkingAdvisors();
@@ -899,7 +999,7 @@ export class SessionAdvisors {
 				messages,
 				final ? "final" : "turn",
 				willContinue === true,
-				1,
+				alreadyCaptured ? 0 : 1,
 				advisorContinuation,
 			);
 			await this.#waitForReview(scheduled, signal, final ? "final" : "turn");
@@ -920,11 +1020,38 @@ export class SessionAdvisors {
 		willContinue: boolean,
 		units: number,
 		continuation = false,
+		deferDispatch = false,
 	): ScheduledReview[] {
+		const capturedMessages = messages;
+		const withheldMessageKeys = this.#withheldPrimaryEvidenceKeys();
+		if (this.#pendingPrimaryInputTimes.size > 0) {
+			const earliestPending = Math.min(...this.#pendingPrimaryInputTimes.values());
+			for (const message of capturedMessages) {
+				if (message.role !== "compactionSummary" && message.role !== "branchSummary") continue;
+				const timestamp =
+					typeof message.timestamp === "number"
+						? message.timestamp
+						: typeof message.timestamp === "string"
+							? Date.parse(message.timestamp)
+							: Number.NaN;
+				if (!Number.isFinite(timestamp) || timestamp < earliestPending) continue;
+				const key = primaryEvidenceKey(message);
+				if (key === undefined || this.#answeredDerivedEvidenceKeys.has(key)) continue;
+				const dependencies = [...this.#pendingPrimaryInputTimes]
+					.filter(([, pendingTimestamp]) => pendingTimestamp <= timestamp)
+					.map(([pendingKey]) => pendingKey);
+				if (dependencies.length === 0) continue;
+				const pending = this.#pendingDerivedEvidenceKeys.get(key) ?? new Set<string>();
+				for (const pendingKey of dependencies) pending.add(pendingKey);
+				this.#pendingDerivedEvidenceKeys.set(key, pending);
+				withheldMessageKeys.add(key);
+			}
+		}
 		const scheduled: ScheduledReview[] = [];
 		const defaultMode = cfgAdvisorReviewMode.get(this.#host.settings);
 		const interval = cfgAdvisorReviewInterval.get(this.#host.settings);
 		const defaultInterval = Number.isFinite(interval) && interval >= 1 ? Math.trunc(interval) : 1;
+		const dispatchDeferred = deferDispatch;
 		for (const advisor of this.#advisors) {
 			const traceId = Bun.randomUUIDv7();
 			if (source === "final") this.#reviewedCandidate?.decisions.set(advisor.slug, { traceId, reviewed: false });
@@ -935,16 +1062,17 @@ export class SessionAdvisors {
 			if (eligible) advisor.eligibleUpdates += units;
 			const every = advisor.reviewInterval ?? defaultInterval;
 			const crossed = Math.floor(advisor.eligibleUpdates / every) > Math.floor(before / every);
-			const dispatch =
+			const shouldDispatch =
 				!unavailable &&
 				(crossed || source === "final" || source === "precompact" || (!willContinue && advisor.reviewOwed));
+			const dispatch = shouldDispatch && !dispatchDeferred;
 			if (!willContinue) advisor.reviewOwed = false;
-			if (dispatch) advisor.pendingCoveredTurn = this.#advisorPrimaryTurnsCompleted;
+			if (shouldDispatch) advisor.pendingCoveredTurn = this.#advisorPrimaryTurnsCompleted;
 			this.#trace?.record({
 				agent: "advisor",
 				agentId: advisor.slug,
 				traceId,
-				event: dispatch ? "decision.scheduled" : "decision.skipped",
+				event: shouldDispatch ? "decision.scheduled" : "decision.skipped",
 				details: {
 					source,
 					turn: this.#advisorPrimaryTurnsCompleted,
@@ -955,20 +1083,24 @@ export class SessionAdvisors {
 						? "unavailable"
 						: dispatch
 							? source
-							: continuation
-								? "continuation"
-								: eligible
-									? "interval"
-									: "agent-end",
+							: deferDispatch && shouldDispatch
+								? "final-gate"
+								: continuation
+									? "continuation"
+									: eligible
+										? "interval"
+										: "agent-end",
 				},
 			});
 			if (unavailable) continue;
 			try {
-				runtime.onTurnEnd(messages, {
+				runtime.onTurnEnd(capturedMessages, {
 					willContinue,
 					dispatch,
 					traceId,
 					source,
+					includesPrecompact: source === "precompact",
+					withheldMessageKeys,
 				});
 				// IRC starts asynchronously, but its unfinished review still counts
 				// towards syncBacklog at the next primary decision.
@@ -1070,6 +1202,187 @@ export class SessionAdvisors {
 		await this.#waitForReview(scheduled, signal ? AbortSignal.any([signal, wait.signal]) : wait.signal, "precompact");
 	}
 
+	/** Track queued user input before it can be folded into a live provider stream. */
+	observePrimaryQueueChange(queued: readonly AgentMessage[], live: readonly AgentMessage[]): void {
+		if (!this.#isMainPrimary() || !this.#advisors.length) return;
+		const queuedKeys = new Set<string>();
+		for (const message of queued) {
+			if (!isUserAuthoredQueuedMessage(message)) continue;
+			this.#notePrimaryInput(message);
+			const key = primaryEvidenceKey(message);
+			if (key !== undefined) {
+				this.#queuedPrimaryInputs.add(key);
+				queuedKeys.add(key);
+			}
+		}
+		for (const message of live) {
+			const key = primaryEvidenceKey(message);
+			if (key !== undefined) queuedKeys.add(key);
+		}
+		for (const key of this.#queuedPrimaryInputs) {
+			if (queuedKeys.has(key)) continue;
+			this.#queuedPrimaryInputs.delete(key);
+			this.#pendingPrimaryInputs.delete(key);
+			this.#pendingPrimaryInputTimes.delete(key);
+		}
+	}
+
+	/** Snapshot only source messages retained by the transformed provider request. */
+	observePrimaryModelCallDispatch(messages: readonly AgentMessage[], sourceMessageIndexes: readonly number[]): void {
+		if (!this.#isMainPrimary() || !this.#advisors.length) return;
+		const sourceKeys = new Map<number, string>();
+		for (const index of sourceMessageIndexes) {
+			const message = messages[index];
+			const key = message && primaryEvidenceKey(message);
+			if (key !== undefined) sourceKeys.set(index, key);
+		}
+		this.#primaryDispatchedSourceKeys = sourceKeys;
+	}
+
+	/** Record primary transcript inputs; assistant completion is paired separately by dispatch. */
+	observePrimaryMessage(message: AgentMessage): void {
+		if (!this.#isMainPrimary() || !this.#advisors.length) return;
+		if (message.role !== "assistant") {
+			this.#notePrimaryInput(message);
+			const key = primaryEvidenceKey(message);
+			if (key !== undefined) this.#queuedPrimaryInputs.delete(key);
+		}
+	}
+
+	/** Replace a pre-persistence fallback key with the stable SessionEntry ID. */
+	observePrimaryMessagePersisted(message: AgentMessage): void {
+		if (!this.#isMainPrimary() || !this.#advisors.length) return;
+		const previous = primaryEvidenceFallbackKey(message);
+		const current = primaryEvidenceKey(message);
+		if (previous === undefined || current === undefined || previous === current) return;
+		const timestamp = this.#pendingPrimaryInputTimes.get(previous);
+		const replace = (set: Set<string>) => {
+			if (!set.delete(previous)) return;
+			set.add(current);
+		};
+		replace(this.#pendingPrimaryInputs);
+		replace(this.#pendingPrimaryIrc);
+		replace(this.#queuedPrimaryInputs);
+		replace(this.#answeredPrimaryInputs);
+		replace(this.#answeredDerivedEvidenceKeys);
+		for (const [index, key] of this.#primaryDispatchedSourceKeys) {
+			if (key === previous) this.#primaryDispatchedSourceKeys.set(index, current);
+		}
+		const previousDerived = this.#pendingDerivedEvidenceKeys.get(previous);
+		if (previousDerived) {
+			this.#pendingDerivedEvidenceKeys.delete(previous);
+			const currentDerived = this.#pendingDerivedEvidenceKeys.get(current) ?? new Set<string>();
+			for (const key of previousDerived) currentDerived.add(key);
+			this.#pendingDerivedEvidenceKeys.set(current, currentDerived);
+		}
+		for (const dependencies of this.#pendingDerivedEvidenceKeys.values()) {
+			if (dependencies.delete(previous)) dependencies.add(current);
+		}
+		if (timestamp !== undefined && this.#pendingPrimaryInputTimes.delete(previous))
+			this.#pendingPrimaryInputTimes.set(current, timestamp);
+		for (const advisor of this.#advisors) advisor.runtime.rekeyWithheldMessageKey(previous, current);
+	}
+
+	/** Capture a primary model decision and release only proven sources actually answered. */
+	observePrimaryResponseDecision(
+		messages: readonly AgentMessage[],
+		response: AssistantMessage,
+		willContinue: boolean,
+		liveAccepted: readonly AgentMessage[],
+		liveDeferred: readonly AgentMessage[],
+		sourceMessageIndexes: readonly number[] = [],
+	): void {
+		if (
+			!this.#isMainPrimary() ||
+			!this.#advisors.length ||
+			response.stopReason === "aborted" ||
+			response.stopReason === "error"
+		)
+			return;
+		const sourceKeys = new Set(
+			sourceMessageIndexes
+				.map(index => this.#primaryDispatchedSourceKeys.get(index))
+				.filter((key): key is string => key !== undefined),
+		);
+		this.#primaryDispatchedSourceKeys = new Map();
+		for (const index of sourceMessageIndexes) {
+			const message = messages[index];
+			if (!message || (message.role !== "compactionSummary" && message.role !== "branchSummary")) continue;
+			const key = primaryEvidenceKey(message);
+			if (key === undefined) continue;
+			sourceKeys.add(key);
+			this.#answeredDerivedEvidenceKeys.add(key);
+			this.#pendingDerivedEvidenceKeys.delete(key);
+			for (const advisor of this.#advisors) advisor.runtime.releaseWithheldMessageKey(key);
+		}
+		for (const message of liveDeferred) this.#notePrimaryInput(message);
+		for (const message of liveAccepted) this.#notePrimaryInput(message);
+		for (const key of sourceKeys) this.#rememberAnsweredPrimaryInput(key);
+		for (const key of this.#pendingPrimaryInputs) {
+			if (!sourceKeys.has(key)) continue;
+			this.#pendingPrimaryInputs.delete(key);
+			this.#queuedPrimaryInputs.delete(key);
+			this.#pendingPrimaryInputTimes.delete(key);
+			for (const advisor of this.#advisors) advisor.runtime.releaseWithheldMessageKey(key);
+			if (this.#pendingPrimaryIrc.delete(key)) this.#pendingIrcUnits++;
+		}
+		for (const [derivedKey, dependencies] of this.#pendingDerivedEvidenceKeys) {
+			if (sourceKeys.has(derivedKey)) {
+				this.#answeredDerivedEvidenceKeys.add(derivedKey);
+				for (const advisor of this.#advisors) advisor.runtime.releaseWithheldMessageKey(derivedKey);
+				this.#pendingDerivedEvidenceKeys.delete(derivedKey);
+				continue;
+			}
+			for (const key of sourceKeys) dependencies.delete(key);
+			if (dependencies.size > 0) continue;
+			this.#answeredDerivedEvidenceKeys.add(derivedKey);
+			for (const advisor of this.#advisors) advisor.runtime.releaseWithheldMessageKey(derivedKey);
+			this.#pendingDerivedEvidenceKeys.delete(derivedKey);
+		}
+		if (!willContinue) return;
+		const reviewMessages = [...messages];
+		const continuation = this.#advisorContinuation;
+		const advisorContinuation =
+			continuation !== undefined && lastPrimaryUserMessage(reviewMessages) === continuation.userMessage;
+		if (!advisorContinuation) this.#advisorContinuation = undefined;
+		this.#earlyCapturedPrimaryResponses.set(
+			response.timestamp,
+			(this.#earlyCapturedPrimaryResponses.get(response.timestamp) ?? 0) + 1,
+		);
+		this.#advisorPrimaryTurnsCompleted++;
+		const ircUnits = this.#pendingIrcUnits;
+		this.#pendingIrcUnits = 0;
+		if (advisorContinuation && ircUnits > 0) {
+			this.#capture(reviewMessages, "turn", true, ircUnits);
+		} else {
+			this.#capture(reviewMessages, "turn", true, 1 + ircUnits, advisorContinuation);
+		}
+	}
+
+	#isMainPrimary(): boolean {
+		return (this.#host.agentKind?.() ?? "main") === "main";
+	}
+
+	#notePrimaryInput(message: AgentMessage): void {
+		const key = primaryEvidenceKey(message);
+		if (key === undefined || this.#pendingPrimaryInputs.has(key) || this.#answeredPrimaryInputs.has(key)) return;
+		this.#pendingPrimaryInputs.add(key);
+		if (typeof message.timestamp === "number") this.#pendingPrimaryInputTimes.set(key, message.timestamp);
+	}
+
+	#withheldPrimaryEvidenceKeys(): Set<string> {
+		return new Set([...this.#pendingPrimaryInputs, ...this.#pendingDerivedEvidenceKeys.keys()]);
+	}
+
+	#rememberAnsweredPrimaryInput(key: string): void {
+		this.#answeredPrimaryInputs.add(key);
+		while (this.#answeredPrimaryInputs.size > MAX_REMEMBERED_ANSWERED_PRIMARY_INPUTS) {
+			const oldest = this.#answeredPrimaryInputs.values().next().value;
+			if (oldest === undefined) break;
+			this.#answeredPrimaryInputs.delete(oldest);
+		}
+	}
+
 	cancelCompactionWait(): void {
 		this.#precompactWait?.abort();
 		this.#precompactWait = undefined;
@@ -1081,19 +1394,21 @@ export class SessionAdvisors {
 		const id = isRecord(record.details) ? record.details.id : undefined;
 		if (typeof id !== "string" || !id || this.#observedIrcIds.has(id)) return;
 		this.#observedIrcIds.add(id);
+		if (record.customType !== "irc:outgoing") {
+			this.#notePrimaryInput(record);
+			const key = primaryEvidenceKey(record);
+			if (key !== undefined) this.#pendingPrimaryIrc.add(key);
+			return;
+		}
 		for (const advisor of this.#advisors) advisor.runtime.observeMessage(record);
 		if (++this.#pendingIrcUnits === 1) queueMicrotask(() => this.#flushIrc());
 	}
 
-	#flushIrc(): void {
+	#flushIrc(deferDispatch = false): void {
 		const units = this.#pendingIrcUnits;
 		if (!units) return;
 		this.#pendingIrcUnits = 0;
-		// A user steer may be waiting behind the very tool that sent this IRC.
-		// Observe it without dequeuing it; future follow-ups are a different task.
-		const { agent } = this.#host;
-		const steers = agent.peekSteeringQueue().filter(isUserAuthoredQueuedMessage);
-		this.#capture(steers.length ? [...agent.state.messages, ...steers] : agent.state.messages, "irc", true, units);
+		this.#capture(this.#host.agent.state.messages, "irc", true, units, false, deferDispatch);
 	}
 
 	/** Rebuilds live advisors when role assignments alter their resolved runtime inputs. */
@@ -1426,6 +1741,15 @@ export class SessionAdvisors {
 		this.#consecutiveFinalCorrections = 0;
 		this.#pendingIrcUnits = 0;
 		this.#observedIrcIds.clear();
+		this.#pendingPrimaryInputs.clear();
+		this.#pendingPrimaryInputTimes.clear();
+		this.#pendingPrimaryIrc.clear();
+		this.#pendingDerivedEvidenceKeys.clear();
+		this.#answeredDerivedEvidenceKeys.clear();
+		this.#primaryDispatchedSourceKeys.clear();
+		this.#answeredPrimaryInputs.clear();
+		this.#queuedPrimaryInputs.clear();
+		this.#earlyCapturedPrimaryResponses.clear();
 		this.#terminalUnwindActive = false;
 		this.#advisorTerminalBoundaryOpen = false;
 		this.#preserveAdvisorAdvice = false;
@@ -1843,6 +2167,7 @@ export class SessionAdvisors {
 				}
 				return baseAdvisorStreamFn(requestModel, context, options);
 			};
+			const pendingContextUpdates: AgentMessage[] = [];
 			const advisorAgent = new Agent({
 				initialState: {
 					systemPrompt,
@@ -1862,6 +2187,42 @@ export class SessionAdvisors {
 				// Maintenance installs compactionSummary messages; the core Agent's
 				// default converter drops custom roles and would discard their replay.
 				convertToLlm: (messages, reader) => this.#host.convertToLlmForSideRequest(messages, reader),
+				syncContextBeforeModelCall: async (context, signal, preparedModel) => {
+					const refreshed = await this.#contextRefresher?.(context, signal, preparedModel);
+					for (const entry of latestContextUpdateEntries(
+						this.#host.sessionManager.getBranch(),
+						"advisor",
+					).values()) {
+						const durableMessage = customMessageEntryMessage(entry);
+						if (!durableMessage) continue;
+						const details = entry.details as Partial<ContextUpdateDetails> | undefined;
+						if (!details?.key || details.baselineOnly) continue;
+						if (details.advisorName && details.advisorName !== config.name) continue;
+						const alreadyRetained = [
+							...advisorAgent.state.messages,
+							...pendingContextUpdates,
+							...context.messages,
+						].some(message => {
+							if (message.role !== "custom" || message.customType !== CONTEXT_UPDATE_CUSTOM_TYPE) {
+								return false;
+							}
+							const candidate = message.details as Partial<ContextUpdateDetails> | undefined;
+							return (
+								candidate?.key === details.key &&
+								candidate?.content === details.content &&
+								candidate?.advisorName === details.advisorName &&
+								(candidate?.audience ?? "both") === (details.audience ?? "both") &&
+								message.content === durableMessage.content
+							);
+						});
+						if (!alreadyRetained) pendingContextUpdates.push(durableMessage);
+					}
+					if (pendingContextUpdates.length === 0) return refreshed;
+					for (const message of pendingContextUpdates.splice(0)) {
+						context.messages.push(message);
+					}
+					return preparedModel !== undefined || refreshed === true;
+				},
 				onPayload: this.#host.onPayload,
 				onResponse: this.#host.onResponse,
 				onSseEvent: this.#host.onSseEvent,
@@ -2050,10 +2411,17 @@ export class SessionAdvisors {
 						traceId,
 						details,
 					}),
-				reviewContext: batch => {
+				reviewContext: (batch, answeredMessages) => {
+					const withheldMessageKeys = this.#withheldPrimaryEvidenceKeys();
+					const answered = answeredMessages?.filter(message => {
+						const key = primaryEvidenceKey(message);
+						return key === undefined || !withheldMessageKeys.has(key);
+					});
 					const context = this.#host.reviewContext?.(
 						batch,
+						answered,
 						evidenceHead === advisorAgent.state.messages[0] ? deliveredRoster : undefined,
+						withheldMessageKeys,
 					);
 					pendingRoster = context?.roster;
 					return [context?.text, formatAdvisorWorkingNote(this.#host.sessionManager.getBranchView(), slug)]
@@ -2144,6 +2512,11 @@ export class SessionAdvisors {
 				},
 				watchQuotaRecovery: resume => this.#watchAdvisorQuotaRecovery(advisorRef, resume),
 				notifyIdle: () => {
+					queueMicrotask(() => {
+						void this.#applyPendingAdvisorConfigReload().catch(error => {
+							logger.warn("Queued Advisor config reload failed after review", { error: String(error) });
+						});
+					});
 					// Repaint on every idle transition, streaming or not: the status
 					// line masks `yielded` back to open while the primary streams, so
 					// mid-turn drain completions stay open, while post-yield
@@ -2174,6 +2547,7 @@ export class SessionAdvisors {
 				reviewMode: descriptor.reviewMode,
 				reviewInterval: descriptor.reviewInterval,
 				syncBacklog: descriptor.syncBacklog,
+				pendingContextUpdates,
 				eligibleUpdates: inherited?.eligibleUpdates ?? 0,
 				reviewOwed: inherited?.reviewOwed ?? false,
 				pendingCoveredTurn: 0,
@@ -2185,13 +2559,19 @@ export class SessionAdvisors {
 			};
 			this.#refreshAdvisorProviderIdentity(advisorRef);
 			this.#attachAdvisorRecorderFeed(advisorRef);
-			if (inherited?.held) runtime.adoptHeld(inherited.held);
-			else if (seedToCurrent) runtime.seedTo(this.#host.agent.state.messages.length);
+			if (inherited?.held) runtime.adoptHeld(inherited.held, this.#withheldPrimaryEvidenceKeys());
+			else if (seedToCurrent)
+				runtime.seedTo(this.#host.agent.state.messages.length, this.#withheldPrimaryEvidenceKeys());
 			runtime.adoptObservations(inherited?.observations);
 			this.#advisorStatuses.set(slug, { name: advisorName, status: "running" });
 			this.#advisors.push(advisorRef);
 		}
 
+		try {
+			this.#onRuntimeBuilt?.();
+		} catch (error) {
+			logger.warn("Could not rebase Advisor hot context after runtime rebuild", { error: String(error) });
+		}
 		return this.#advisors.length > 0;
 	}
 
@@ -3537,7 +3917,7 @@ export class SessionAdvisors {
 	 * Replace the raw project context snapshot. The rendered advisor-only copy
 	 * is built only for live advisors and dropped while disabled.
 	 */
-	setContextFiles(contextFiles: ReadonlyArray<AdvisorContextFile>): void {
+	setContextFiles(contextFiles: ReadonlyArray<AdvisorContextFile>, rebuild = true): void {
 		const previousPrompt = this.#advisorContextPromptResolved ? this.#advisorContextPrompt : undefined;
 		this.#advisorContextFiles = snapshotAdvisorContextFiles(contextFiles);
 		this.#advisorContextPrompt = undefined;
@@ -3545,7 +3925,7 @@ export class SessionAdvisors {
 		if (!this.#advisorEnabled || this.#advisors.length === 0) return;
 		const nextPrompt = this.#getAdvisorContextPrompt();
 		if (nextPrompt === previousPrompt) this.#advisorContextPrompt = previousPrompt;
-		else this.#rebuildAdvisorRuntime();
+		else if (rebuild) this.#rebuildAdvisorRuntime();
 	}
 
 	#getAdvisorContextPrompt(): string | undefined {

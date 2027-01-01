@@ -665,6 +665,7 @@ function executionLine(
 export const PRIMARY_CONTEXT_CUSTOM_TYPES: ReadonlySet<string> = new Set([
 	LEGACY_PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	"plan-mode-reference",
+	"context-update",
 ]);
 
 /**
@@ -696,6 +697,13 @@ function customOneLiner(
 	const shown = (key: string): string => transform?.(str(key)) ?? str(key);
 	const identity = (): string => (str("id") ? ` id=${shown("id")}` : "");
 	switch (msg.customType) {
+		case "context-update":
+			return advisorBody(
+				`[context update] ${str("source") || str("key") || "standing instructions"}`,
+				contentToText(msg.content),
+				transform,
+				expandFullDetails,
+			);
 		case "irc:incoming": {
 			if (audience === "advisor") {
 				const replyTo = str("replyTo");
@@ -815,6 +823,7 @@ export function formatHistoryEventLine(
 		case "custom":
 		case "hookMessage": {
 			const custom = msg as CustomMessage | HookMessage;
+			if (custom.customType === "context-update") return undefined;
 			const advisorCoordinationMessage =
 				audience === "advisor" &&
 				(custom.customType === "irc:incoming" ||

@@ -190,9 +190,13 @@ function filterAdvisorTools(tools: string[] | undefined, sourcePath: string): st
  * into the shared baseline. A malformed file is logged and skipped — never
  * thrown — so a bad project config can't kill the session.
  */
-export async function discoverAdvisorConfigs(cwd: string, agentDir?: string): Promise<DiscoveredAdvisors> {
+export async function discoverAdvisorConfigs(
+	cwd: string,
+	agentDir?: string,
+	onPath?: (filePath: string) => void,
+): Promise<DiscoveredAdvisors> {
 	const items = await collectConfigCandidates(cwd, agentDir, ["WATCHDOG.yml", "WATCHDOG.yaml"]);
-	const imports = { readFile: createFileReader() };
+	const imports = { readFile: createFileReader(), onPath };
 	const advisors = new Map<string, AdvisorConfig>();
 	const sharedParts: string[] = [];
 	let sharedMaxNotesPerUpdate: number | undefined;

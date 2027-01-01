@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentLoopConfig, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Context, Message, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -106,6 +107,71 @@ describe("agentLoop with owned in-band tool calls", () => {
 		const internalResult = messages.find((m): m is ToolResultMessage => m.role === "toolResult");
 		expect(internalResult?.toolName).toBe("echo");
 		expect(internalResult && wireText(internalResult)).toBe("echoed:hello world");
+	});
+
+	it("keeps tool-result lineage when in-band history folds it into user text", async () => {
+		const dispatches: Array<{ context: Context; source: AgentMessage[]; indexes: readonly number[] }> = [];
+		await runEcho(
+			["on it\n<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hello world</arg_value>\n</tool_call>"],
+			{
+				dialect: "glm",
+				shouldTrackSourceContext: () => true,
+				onModelCallDispatch: (context, sourceContext, sourceMessageIndexes) => {
+					dispatches.push({ context, source: sourceContext.messages, indexes: sourceMessageIndexes });
+				},
+			},
+		);
+
+		expect(dispatches).toHaveLength(2);
+		const second = dispatches[1]!;
+		const toolResultIndex = second.source.findIndex(message => message.role === "toolResult");
+		expect(toolResultIndex).toBeGreaterThanOrEqual(0);
+		expect(second.indexes).toContain(toolResultIndex);
+		expect(second.context.messages.map(wireText).join("\n")).toContain("echoed:hello world");
+	});
+
+	it("keeps sibling tool-result lineage when in-band history folds filtered calls to text", async () => {
+		const dispatches: Array<{ context: Context; source: AgentMessage[]; indexes: readonly number[] }> = [];
+		let transformCount = 0;
+		await runEcho(
+			[
+				"<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>first</arg_value>\n</tool_call>\n" +
+					"<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>second</arg_value>\n</tool_call>",
+			],
+			{
+				dialect: "glm",
+				shouldTrackSourceContext: () => true,
+				transformContext: async messages => {
+					if (++transformCount === 1) return messages;
+					let removedFirstCall = false;
+					return messages.map(message => {
+						if (message.role !== "assistant") return message;
+						return {
+							...message,
+							content: message.content.filter(block => {
+								if (block.type !== "toolCall" || removedFirstCall) return true;
+								removedFirstCall = true;
+								return false;
+							}),
+						};
+					});
+				},
+				onModelCallDispatch: (context, sourceContext, sourceMessageIndexes) => {
+					dispatches.push({ context, source: sourceContext.messages, indexes: sourceMessageIndexes });
+				},
+			},
+		);
+
+		expect(dispatches).toHaveLength(2);
+		const second = dispatches[1]!;
+		const toolResultIndexes = second.source.flatMap((message, index) =>
+			message.role === "toolResult" ? [{ index, toolCallId: message.toolCallId }] : [],
+		);
+		expect(toolResultIndexes).toHaveLength(2);
+		expect(second.indexes).toContain(toolResultIndexes[0]!.index);
+		expect(second.indexes).toContain(toolResultIndexes[1]!.index);
+		expect(second.context.messages.map(wireText).join("\n")).toContain("echoed:first");
+		expect(second.context.messages.map(wireText).join("\n")).toContain("echoed:second");
 	});
 
 	it("prunes native tool descriptions from the wire when pruneToolDescriptions is set", async () => {

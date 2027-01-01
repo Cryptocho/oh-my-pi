@@ -24,6 +24,7 @@ import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
 	type Agent,
+	type AgentOptions,
 	AgentBusyError,
 	type AgentEvent,
 	type AgentContinueOptions,
@@ -113,6 +114,7 @@ import {
 	kCursorExecResolved,
 	markPerCallContextMessage,
 	markSideRequestStart,
+	setSessionEntryId,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -658,7 +660,12 @@ import {
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
-import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
+import {
+	planTurnPersistence,
+	sameMessageContent,
+	sessionMessagePersistenceKey,
+	sessionEntryEvidenceKey,
+} from "./turn-persistence";
 import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
@@ -1272,6 +1279,15 @@ export interface SessionUiTeardown {
 	rollback(): void;
 }
 
+function advisorEntryEvidenceKey(entry: SessionEntry): string | undefined {
+	return entry.type === "message" ||
+		entry.type === "custom_message" ||
+		entry.type === "compaction" ||
+		entry.type === "branch_summary"
+		? sessionEntryEvidenceKey(entry.id)
+		: undefined;
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1602,6 +1618,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#forcedHeadSeq = 0;
 	/** The latest fold not yet written to the branch; written when a primary model call sends it. */
 	#unpersistedHead: HeadFold | undefined;
+	#mainHeadFoldCallback: ((systemPrompt: readonly string[], alreadyPersisted: boolean) => void) | undefined;
+	#mainHeadDispatchedCallback: ((systemPrompt: readonly string[]) => void) | undefined;
 	/** The unwritten fold the model call in flight captured; written once that call goes out. */
 	#inFlightFold: HeadFold | undefined;
 	/**
@@ -3391,14 +3409,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
 		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
-		this.agent.setOnModelCallDispatch(() => {
+		this.agent.setOnModelCallDispatch((_providerContext, sourceContext, sourceMessageIndexes) => {
 			this.#modelCallInFlight = true;
 			this.#persistFoldedHead();
 			this.#tools.markHeadSent();
+			this.#advisors.observePrimaryModelCallDispatch(sourceContext.messages, sourceMessageIndexes);
 		});
 		this.agent.setOnModelCallComplete(() => {
 			this.#modelCallInFlight = false;
 		});
+		this.agent.setOnPrimaryResponseDecision(
+			(sourceContext, response, willContinue, liveAccepted, liveDeferred, sourceMessageIndexes) => {
+				this.#advisors.observePrimaryResponseDecision(
+					sourceContext.messages,
+					response,
+					willContinue,
+					liveAccepted,
+					liveDeferred,
+					sourceMessageIndexes,
+				);
+			},
+		);
 		this.#secrets =
 			config.secrets ??
 			new SessionSecrets(
@@ -3624,7 +3655,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
-			reviewContext: (visibleRequests, previousRoster) => {
+			reviewContext: (
+				visibleRequests,
+				answeredMessages = visibleRequests,
+				previousRoster,
+				withheldMessageKeys = new Set(),
+			) => {
+				const branch = this.sessionManager.getBranchView();
+				const resetStartIndex = this.sessionManager.getResetStartIndex();
+				let safeBranch = branch;
+				let safeResetStartIndex = resetStartIndex;
+				if (withheldMessageKeys.size > 0) {
+					const filteredBranch: SessionEntry[] = [];
+					safeResetStartIndex = 0;
+					for (let index = 0; index < branch.length; index++) {
+						const entry = branch[index]!;
+						const entryKey = advisorEntryEvidenceKey(entry);
+						if (entryKey !== undefined && withheldMessageKeys.has(entryKey)) continue;
+						if (index < resetStartIndex) safeResetStartIndex++;
+						filteredBranch.push(entry);
+					}
+					safeBranch = filteredBranch;
+				}
 				const task = this.getEnabledToolNames().includes("task") ? this.getToolByName("task") : undefined;
 				const available = task && "availableAgentRoles" in task ? task.availableAgentRoles : undefined;
 				const roles = Array.isArray(available)
@@ -3635,18 +3687,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						)
 					: [];
 				const roster = JSON.stringify(roles);
-				const text = buildAdvisorEvidence(
-					this.sessionManager.getBranchView(),
-					this.sessionManager.getResetStartIndex(),
-					this.#activeOperatorRequestStartedAt(),
-					{
-						imagineModeEnabled: this.imagineModeEnabled,
-						roles: roster === previousRoster ? undefined : roles,
-						messages: this.agent.state.messages,
-						visibleRequests,
-						includeActiveRequests: previousRoster === undefined,
-					},
-				);
+				const text = buildAdvisorEvidence(safeBranch, safeResetStartIndex, undefined, {
+					imagineModeEnabled: this.imagineModeEnabled,
+					roles: roster === previousRoster ? undefined : roles,
+					messages: answeredMessages,
+					visibleRequests,
+					includeActiveRequests: previousRoster === undefined,
+				});
 				return { text, roster };
 			},
 		};
@@ -3671,6 +3718,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				config.createAdvisorTransformProviderContext ??
 				(sharedTransformProviderContext ? () => sharedTransformProviderContext : undefined),
 		});
+		this.agent.setShouldTrackSourceContext(() => this.#agentKind === "main" && this.#advisors.isAdvisorActive());
 		if (this.#agentKind === "main") {
 			this.agent.setFinalReview({
 				enabled: () => this.#advisors.isAdvisorActive(),
@@ -5549,6 +5597,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the recovery wait always sees the in-flight handler and blocks until it — and
 	 * everything it schedules — settles. */
 	#dispatchAgentEvent = async (event: AgentEvent): Promise<void> => {
+		if (event.type === "message_end") this.#advisors.observePrimaryMessage(event.message);
 		// Revoke before the first await: delayed end-of-turn maintenance must
 		// never revoke a foreground-control grant acquired by a later prompt.
 		const computerControlRevocation =
@@ -5732,6 +5781,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const cache = this.#persistedMessageKeys;
 		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
 		const entryId = this.sessionManager.appendMessage(message);
+		setSessionEntryId(message, entryId);
+		this.#advisors.observePrimaryMessagePersisted(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
 		}
@@ -5848,7 +5899,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (message.role === "hookMessage" || message.role === "custom") {
 			if (message.customType !== SNAPCOMPACT_RECOVERY_NOTICE) {
-				this.sessionManager.appendCustomMessageEntry(
+				const entryId = this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,
 					message.display,
@@ -5861,6 +5912,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.role === "custom" ? message.excludeFromContext : undefined,
 					this.#promptPreludes.get(message),
 				);
+				setSessionEntryId(message, entryId);
+				this.#advisors.observePrimaryMessagePersisted(message);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
@@ -8007,9 +8060,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persisted.promptHash === fold.promptHash &&
 			persisted.toolsHash === fold.toolsHash
 		) {
+			try {
+				this.#mainHeadFoldCallback?.(fold.systemPrompt, true);
+			} catch (error) {
+				logger.warn("Could not rebase hot Main context after a head fold", { error: String(error) });
+			}
 			return;
 		}
 		this.#unpersistedHead = fold;
+		try {
+			this.#mainHeadFoldCallback?.(fold.systemPrompt, false);
+		} catch (error) {
+			logger.warn("Could not rebase hot Main context after a head fold", { error: String(error) });
+		}
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
 		if (fold.cause !== "tool-change") {
@@ -8150,6 +8213,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			parameterHashes: fold.parameterHashes,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
+		try {
+			this.#mainHeadDispatchedCallback?.(fold.systemPrompt);
+		} catch (error) {
+			logger.warn("Could not persist hot Main context baseline after dispatch", { error: String(error) });
+		}
 	}
 
 	/** Count of forced head-fold events so far (mode changes, compaction, explicit reloads, extension rewrites). */
@@ -13438,7 +13506,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Append a custom message to the agent context and persist it as a session entry. */
 	#appendCustomMessage<T>(message: CustomMessage<T>): void {
 		this.agent.appendMessage(message);
-		this.sessionManager.appendCustomMessageEntry(
+		const entryId = this.sessionManager.appendCustomMessageEntry(
 			message.customType,
 			message.content,
 			message.display,
@@ -13449,6 +13517,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.timestamp,
 			message.excludeFromContext,
 		);
+		setSessionEntryId(message, entryId);
+		this.#advisors.observePrimaryMessagePersisted(message);
 	}
 
 	async #sendCustomMessage<T = unknown>(
@@ -13806,6 +13876,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastEmittedQueueSnapshot: QueueSnapshot | undefined;
 
 	#handleAgentQueueChange(): void {
+		if (this.#advisors.isAdvisorActive()) {
+			this.#advisors.observePrimaryQueueChange(this.agent.peekSteeringQueue(), [
+				...this.agent.peekLiveSteeredMessages(),
+				...this.agent.peekDeliveringMessages("steering"),
+			]);
+		}
 		this.#wakeQueueDrainWaiters();
 		this.#emitQueueUpdateIfChanged();
 	}
@@ -20112,6 +20188,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.setContextFiles(contextFiles);
 	}
 
+	/** Store current Advisor context files without rebuilding or interrupting a live review. */
+	storeAdvisorContextFiles(contextFiles: ReadonlyArray<{ path: string; content: string }>): void {
+		this.#advisors.storeContextFiles(contextFiles);
+	}
+
+	/** Refresh shared context sources at every Advisor's own pre-model boundary. */
+	setAdvisorContextRefresher(refresher: AgentOptions["syncContextBeforeModelCall"]): void {
+		this.#advisors.setContextRefresher(refresher);
+	}
+
+	/** Rebase Advisor hot-context snapshots whenever a runtime is rebuilt from new prompt inputs. */
+	setAdvisorRuntimeBuiltCallback(callback: (() => void) | undefined): void {
+		this.#advisors.setRuntimeBuiltCallback(callback);
+	}
+
+	/** Observe a Main system head only after SessionTools has rendered and committed it. */
+	setMainHeadFoldCallback(
+		callback: ((systemPrompt: readonly string[], alreadyPersisted: boolean) => void) | undefined,
+	): void {
+		this.#mainHeadFoldCallback = callback;
+	}
+
+	/** Observe a Main head only after its provider request has been dispatched. */
+	setMainHeadDispatchedCallback(callback: ((systemPrompt: readonly string[]) => void) | undefined): void {
+		this.#mainHeadDispatchedCallback = callback;
+	}
+
+	/** Store current Advisor WATCHDOG.md guidance without rebuilding or interrupting a live review. */
+	storeAdvisorWatchdogPrompt(watchdogPrompt: string | undefined): void {
+		this.#advisors.storeWatchdogPrompt(watchdogPrompt);
+	}
+
+	/** Queue context for live advisors to consume at their next model step, without starting a review. */
+	queueAdvisorContextUpdate(message: AgentMessage, advisorName?: string): void {
+		this.#advisors.queueContextUpdate(message, advisorName);
+	}
+
+	/** Defer a WATCHDOG.yml roster replacement until all in-flight Advisor requests have settled. */
+	queueAdvisorConfigReload(
+		advisors: AdvisorConfig[],
+		sharedInstructions: string | undefined,
+		sharedMaxNotesPerUpdate: number | undefined,
+		warnings: string[],
+	): void {
+		this.#advisors.queueAdvisorConfigReload(advisors, sharedInstructions, sharedMaxNotesPerUpdate, warnings);
+	}
+
 	/**
 	 * Refresh the memory backend instructions advisor sessions run against.
 	 * Store-only: live advisors pick the new value up at their next runtime
@@ -20119,6 +20242,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	setAdvisorMemoryPrompt(memoryPrompt: string | undefined): void {
 		this.#advisors.setMemoryPrompt(memoryPrompt);
+	}
+
+	/** Change the selected prompt preset's memory scope without rebuilding a live system prompt. */
+	setPromptPresetMemory(memory: string | undefined): void {
+		if (memory === this.#promptPresetMemory) return;
+		this.#promptPresetMemory = memory;
+		this.#recordPromptPreset();
 	}
 
 	/**

@@ -584,11 +584,31 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/**
 	 * Called once per provider request, immediately before the stream function is invoked: after
 	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is
-	 * actually dispatched. `context` is the provider context the request is built from.
+	 * actually dispatched. `context` is the provider context; `sourceContext` is the primary
+	 * message context before provider projection.
 	 */
-	onModelCallDispatch?: (context: Context) => void;
-	/** Called once the dispatched stream request and its response processing have settled, errored, or aborted. */
-	onModelCallComplete?: () => void;
+	onModelCallDispatch?: (
+		context: Context,
+		sourceContext: AgentContext,
+		sourceMessageIndexes: readonly number[],
+	) => void;
+	/** Called once the dispatched stream settles, with its source context and completed assistant reply when available. */
+	onModelCallComplete?: (
+		sourceContext: AgentContext,
+		response?: AssistantMessage,
+		sourceMessageIndexes?: readonly number[],
+	) => void;
+	/** Called once the loop knows whether the assistant reply continues, with live steering accepted by that reply. */
+	onPrimaryResponseDecision?: (
+		sourceContext: AgentContext,
+		response: AssistantMessage,
+		willContinue: boolean,
+		liveAccepted: readonly AgentMessage[],
+		liveDeferred: readonly AgentMessage[],
+		sourceMessageIndexes?: readonly number[],
+	) => void;
+	/** Opt in to source-message lineage only when a host needs primary evidence gating. */
+	shouldTrackSourceContext?(): boolean;
 
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model

@@ -8,10 +8,12 @@ import type {
 	TextContent,
 	ToolCall,
 	ToolResultMessage,
+	UserMessage,
 } from "../types";
 import { breakRenderedEncoderTokens, defuseInbandMessages } from "../utils/tool-markup-defuse";
 import { getDialectDefinition } from "./factory";
 import type { Dialect, DialectDefinition, DialectToolResult, InbandTool } from "./types";
+import { getContextHistoryIndexes, setContextHistoryIndexes } from "../utils/block-symbols";
 
 export function encodeInbandToolHistory(
 	messages: Context["messages"],
@@ -85,5 +87,10 @@ function encodeToolResults(results: readonly ToolResultMessage[], definition: Di
 		{ type: "text", text: definition.renderToolResults(dialectResults) },
 		...images,
 	];
-	return { role: "user", content, timestamp: results[0]?.timestamp ?? Date.now() };
+	const encoded: UserMessage = { role: "user", content, timestamp: results[0]?.timestamp ?? Date.now() };
+	const indexes = results
+		.filter(result => result.content.every(block => block.type === "text" || block.type === "image"))
+		.flatMap(getContextHistoryIndexes);
+	setContextHistoryIndexes(encoded, indexes);
+	return encoded;
 }

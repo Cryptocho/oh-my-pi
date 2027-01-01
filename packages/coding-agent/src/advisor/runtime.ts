@@ -16,6 +16,7 @@ import { SecretValueSet } from "../secrets/placeholder";
 import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import type { AgentTraceValue } from "../session/agent-trace-recorder";
 import { operatorTitleText } from "../session/messages";
+import { primaryEvidenceKey } from "../session/turn-persistence";
 import {
 	collectRenderedAdvisorIrcToolCallIds,
 	formatExecutionSourcePreview,
@@ -66,7 +67,7 @@ export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
 	/** Rendered, private evidence/notes for this exact raw review batch. */
-	reviewContext?(batch: readonly AgentMessage[]): string;
+	reviewContext?(batch: readonly AgentMessage[], answeredMessages?: readonly AgentMessage[]): string;
 	/** Fit the exact rendered batch to the active advisor's available context. */
 	fitReview?(input: string | AgentMessage[], traceId?: string): string | AgentMessage[] | undefined;
 	/** Sidecar trace bridge. Payloads are already rendered and redacted. */
@@ -444,6 +445,8 @@ export class AdvisorRuntime {
 	 *  immediately: the primary agent NEVER parks on a failing advisor. */
 	#failing = false;
 	#latestMessages?: AgentMessage[];
+	#latestWithheldMessageKeys = new Set<string>();
+	#withheldDeliveredMessages = new Map<string, AgentMessage>();
 	/** Observer-only messages waiting for the next ordinary advisor update. */
 	#observedMessages: AgentMessage[] = [];
 	/** Observer IDs suppress the later primary-transcript echo without moving its cursor. */
@@ -545,10 +548,12 @@ export class AdvisorRuntime {
 			traceId?: string;
 			traceIds?: readonly string[];
 			includesPrecompact?: boolean;
+			withheldMessageKeys?: ReadonlySet<string>;
 		},
 	): void {
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
 		const source = opts?.source ?? "turn";
+		this.#latestWithheldMessageKeys = new Set(opts?.withheldMessageKeys);
 		const traceId = opts?.traceId;
 		const wip =
 			source === "final"
@@ -560,7 +565,13 @@ export class AdvisorRuntime {
 			const observed = this.#observedMessages;
 			this.#observedMessages = [];
 			const all = messages ?? this.host.snapshotMessages();
+			const observedRefs = new Set(observed);
 			const userEvidence = all.slice(Math.min(this.#lastCount, all.length)).filter(message => {
+				if (opts?.withheldMessageKeys?.size) {
+					const evidenceKey = primaryEvidenceKey(message);
+					if (evidenceKey !== undefined && opts.withheldMessageKeys.has(evidenceKey)) return false;
+				}
+				if (observedRefs.has(message)) return false;
 				const key = observedUserKey(message);
 				if (!key || this.#observedUserKeys.has(key)) return false;
 				this.#observedUserKeys.add(key);
@@ -623,7 +634,7 @@ export class AdvisorRuntime {
 		const prefixLengthBefore = prefixBefore.length;
 		const seenBefore = this.#seenContext;
 		try {
-			rendered = this.#renderDelta(all, wip, observedMessages);
+			rendered = this.#renderDelta(all, wip, observedMessages, opts?.withheldMessageKeys);
 			if (observedMessages.length > 0 && !rendered) {
 				this.#observedMessages = [...observedMessages, ...this.#observedMessages];
 			}
@@ -835,9 +846,37 @@ export class AdvisorRuntime {
 	observeMessage(message: AgentMessage): void {
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
 		const id = observedIrcId(message);
-		if (!id || this.#observedIrcIds.has(id)) return;
-		this.#observedIrcIds.add(id);
+		const userKey = observedUserKey(message);
+		if (id) {
+			if (this.#observedIrcIds.has(id)) return;
+			this.#observedIrcIds.add(id);
+		} else if (userKey) {
+			if (this.#observedUserKeys.has(userKey)) return;
+			this.#observedUserKeys.add(userKey);
+		} else if (this.#observedMessages.includes(message)) {
+			return;
+		}
 		this.#observedMessages.push(message);
+	}
+
+	/** Queue a delayed release only when its transcript slot already crossed the cursor while withheld. */
+	releaseWithheldMessageKey(key: string): boolean {
+		const delivered = this.#withheldDeliveredMessages.get(key);
+		if (!delivered) return false;
+		this.#withheldDeliveredMessages.delete(key);
+		this.observeMessage(delivered);
+		return true;
+	}
+
+	/** Move an in-flight quarantine when persistence assigns the message's stable entry ID. */
+	rekeyWithheldMessageKey(previous: string, current: string): void {
+		if (previous === current) return;
+		if (this.#latestWithheldMessageKeys.delete(previous)) this.#latestWithheldMessageKeys.add(current);
+		const delivered = this.#withheldDeliveredMessages.get(previous);
+		if (delivered) {
+			this.#withheldDeliveredMessages.delete(previous);
+			this.#withheldDeliveredMessages.set(current, delivered);
+		}
 	}
 
 	/** Detach all observer and cross-batch dedup state for a replacement runtime. */
@@ -977,8 +1016,11 @@ export class AdvisorRuntime {
 	 * Resume at a replaced runtime's cursor with its held updates queued ahead
 	 * of this runtime's next dispatch, instead of seeding past them.
 	 */
-	adoptHeld(held: AdvisorHeldUpdates): void {
-		this.seedTo(held.cursor);
+	adoptHeld(
+		held: AdvisorHeldUpdates,
+		withheldMessageKeys: ReadonlySet<string> = this.#latestWithheldMessageKeys,
+	): void {
+		this.seedTo(held.cursor, withheldMessageKeys);
 		this.#held = [...held.deltas];
 	}
 
@@ -1166,6 +1208,7 @@ export class AdvisorRuntime {
 		}
 		this.#lastCount = 0;
 		this.#deliveredPrefix = [];
+		this.#withheldDeliveredMessages.clear();
 		this.#pending = [];
 		this.#held = [];
 		this.#observedMessages = [];
@@ -1283,13 +1326,20 @@ export class AdvisorRuntime {
 	 * mid-session. Prevents the next turn from replaying the entire history to the
 	 * advisor (which would be expensive and likely stale).
 	 */
-	seedTo(count: number): void {
+	seedTo(count: number, withheldMessageKeys: ReadonlySet<string> = new Set()): void {
 		const messages = this.host.snapshotMessages().slice(0, count);
+		this.#latestWithheldMessageKeys = new Set(withheldMessageKeys);
+		this.#withheldDeliveredMessages.clear();
 		this.#lastCount = messages.length;
 		this.#deliveredPrefix = messages.map(message => ({
 			message,
 			fingerprint: fingerprintMessage(message),
 		}));
+		for (const message of messages) {
+			const key = primaryEvidenceKey(message);
+			if (key !== undefined && this.#latestWithheldMessageKeys.has(key))
+				this.#withheldDeliveredMessages.set(key, message);
+		}
 		this.#pending = [];
 		this.#held = [];
 		this.#backlog = 0;
@@ -1321,6 +1371,7 @@ export class AdvisorRuntime {
 		if (this.disposed) return;
 		const all = this.host.snapshotMessages();
 		const rebased: DeliveredMessage[] = [];
+		const withheldDelivered = new Map<string, AgentMessage>();
 		for (const delivered of this.#deliveredPrefix) {
 			const message = delivered.message;
 			if (isEvalStateContext(message)) continue;
@@ -1334,8 +1385,11 @@ export class AdvisorRuntime {
 				message.toolCallId === current.toolCallId;
 			if (fingerprint === undefined || (fingerprint !== delivered.fingerprint && !prunedInPlace)) return;
 			rebased.push({ message: current, fingerprint });
+			const key = primaryEvidenceKey(current);
+			if (key !== undefined && this.#latestWithheldMessageKeys.has(key)) withheldDelivered.set(key, current);
 		}
 		this.#deliveredPrefix = rebased;
+		this.#withheldDeliveredMessages = withheldDelivered;
 		this.#lastCount = rebased.length;
 		// A quarantine re-prime replays `#latestMessages`; keep it on the rewritten
 		// transcript so the replay does not resurrect pre-prune tool output.
@@ -1496,7 +1550,8 @@ export class AdvisorRuntime {
 		if (msg.role !== "custom") return msg;
 		if (!PRIMARY_CONTEXT_CUSTOM_TYPES.has(msg.customType)) return msg;
 		if (typeof msg.content !== "string") return msg;
-		if (this.#seenContext.get(msg.customType) === msg.content) {
+		const key = this.#contextMessageKey(msg);
+		if (this.#seenContext.get(key) === msg.content) {
 			return { ...msg, content: "(unchanged — still in effect)" };
 		}
 		return msg;
@@ -1551,6 +1606,7 @@ export class AdvisorRuntime {
 		messages?: AgentMessage[],
 		wip = false,
 		observedMessages: readonly AgentMessage[] = [],
+		withheldMessageKeys?: ReadonlySet<string>,
 	): Omit<PendingDelta, "turns" | "overflowRecovery"> | null {
 		const all = messages ?? this.#latestMessages ?? this.host.snapshotMessages();
 		let prefixChanged = all.length < this.#lastCount;
@@ -1596,7 +1652,14 @@ export class AdvisorRuntime {
 			}
 		}
 		const primaryDelta = all.slice(this.#lastCount);
+		const activeWithheldKeys = withheldMessageKeys?.size ? withheldMessageKeys : undefined;
+		const observedRefs = new Set(observedMessages);
 		const renderedPrimary = primaryDelta.filter(message => {
+			if (activeWithheldKeys) {
+				const evidenceKey = primaryEvidenceKey(message);
+				if (evidenceKey !== undefined && activeWithheldKeys.has(evidenceKey)) return false;
+			}
+			if (observedRefs.has(message)) return false;
 			const id = observedIrcId(message);
 			if (id && this.#observedIrcIds.has(id)) {
 				this.#observedIrcIds.delete(id);
@@ -1610,11 +1673,23 @@ export class AdvisorRuntime {
 			return true;
 		});
 		const appendedObserverIds = new Set<string>();
+		const appendedObserverUserKeys = new Set<string>();
+		const appendedObserverMessages = new Set<AgentMessage>();
 		const uniqueObserved = observedMessages.filter(message => {
+			if (appendedObserverMessages.has(message)) return false;
+			appendedObserverMessages.add(message);
 			const id = observedIrcId(message);
-			if (!id) return true;
-			if (appendedObserverIds.has(id)) return false;
-			appendedObserverIds.add(id);
+			if (id) {
+				if (appendedObserverIds.has(id)) return false;
+				appendedObserverIds.add(id);
+				this.#observedIrcIds.delete(id);
+			}
+			const userKey = observedUserKey(message);
+			if (userKey) {
+				if (appendedObserverUserKeys.has(userKey)) return false;
+				appendedObserverUserKeys.add(userKey);
+				this.#observedUserKeys.delete(userKey);
+			}
 			return true;
 		});
 		const rawMessages = [...renderedPrimary, ...uniqueObserved];
@@ -1622,6 +1697,11 @@ export class AdvisorRuntime {
 			const message = all[i];
 			if (message === undefined) continue;
 			this.#deliveredPrefix.push({ message, fingerprint: fingerprintMessage(message) });
+			if (activeWithheldKeys) {
+				const evidenceKey = primaryEvidenceKey(message);
+				if (evidenceKey !== undefined && activeWithheldKeys.has(evidenceKey))
+					this.#withheldDeliveredMessages.set(evidenceKey, message);
+			}
 		}
 		this.#lastCount = all.length;
 		// Preview render: do NOT advance #seenContext — the batch's real dedup
@@ -1645,11 +1725,21 @@ export class AdvisorRuntime {
 		// Narrowed to CustomMessage: customType and content are properly typed.
 		if (!PRIMARY_CONTEXT_CUSTOM_TYPES.has(msg.customType)) return msg;
 		if (typeof msg.content !== "string") return msg;
-		if (this.#seenContext.get(msg.customType) === msg.content) {
+		const key = this.#contextMessageKey(msg);
+		if (this.#seenContext.get(key) === msg.content) {
 			return { ...msg, content: "(unchanged — still in effect)" };
 		}
-		this.#seenContext.set(msg.customType, msg.content);
+		this.#seenContext.set(key, msg.content);
 		return msg;
+	}
+
+	#contextMessageKey(msg: Extract<AgentMessage, { role: "custom" }>): string {
+		if (msg.customType !== "context-update") return msg.customType;
+		const details = msg.details;
+		if (typeof details === "object" && details !== null && "key" in details && typeof details.key === "string") {
+			return `${msg.customType}:${details.key}`;
+		}
+		return msg.customType;
 	}
 
 	#trace(event: string, traceId: string | undefined, details: { readonly [key: string]: AgentTraceValue }): void {
@@ -1792,7 +1882,10 @@ export class AdvisorRuntime {
 	#renderReviewContext(rawMessages: readonly AgentMessage[]): string {
 		let context: string | undefined;
 		try {
-			context = this.host.reviewContext?.(rawMessages);
+			context = this.host.reviewContext?.(rawMessages, [
+				...this.#deliveredPrefix.map(entry => entry.message),
+				...rawMessages,
+			]);
 		} catch (err) {
 			logger.warn("advisor review context projection failed", { err: String(err) });
 			return "";
@@ -2082,10 +2175,11 @@ export class AdvisorRuntime {
 
 	/**
 	 * Single dedup pass shared by every batch finalization path (normal and
-	 * context-reset). Filters advisor custom messages and collapses re-injected
-	 * primary-context to "(unchanged…)" via #dedupContextMessage. The
-	 * multi-message split and the (lazily rendered) single-block batch text both
-	 * consume this SAME prepared list, so the two views can never diverge.
+	 * context-reset). Filters advisor and context-update custom messages, then
+	 * collapses re-injected primary-context to "(unchanged…)" via
+	 * #dedupContextMessage. The multi-message split and the (lazily rendered)
+	 * single-block batch text both consume this SAME prepared list, so the two
+	 * views can never diverge.
 	 */
 	#prepareBatch(rawMessages: AgentMessage[]): AgentMessage[] {
 		// Dedup against the LIVE #seenContext (populated by previous turns via
@@ -2098,7 +2192,14 @@ export class AdvisorRuntime {
 		// snapshot across coalescing re-prepares within one in-flight batch.
 		this.#seenContextInFlight ??= [...this.#seenContext];
 		return rawMessages
-			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
+			.filter(
+				message =>
+					!(
+						(message.role === "custom" &&
+							(message.customType === "advisor" || message.customType === "context-update")) ||
+						(message.role === "hookMessage" && message.customType === "context-update")
+					),
+			)
 			.map(message => this.#dedupContextMessage(message))
 			.map(message => this.host.withImageDescriptions?.(message) ?? message);
 	}
@@ -2650,6 +2751,7 @@ export class AdvisorRuntime {
 								traceId: rePrimeTraceId,
 								traceIds: rePrimeTraceIds,
 								includesPrecompact: rePrimeIncludesPrecompact,
+								withheldMessageKeys: this.#latestWithheldMessageKeys,
 							});
 						} else if (rePrime) {
 							this.onTurnEnd(rePrime, {
@@ -2657,6 +2759,7 @@ export class AdvisorRuntime {
 								traceId: rePrimeTraceId,
 								traceIds: rePrimeTraceIds,
 								includesPrecompact: rePrimeIncludesPrecompact,
+								withheldMessageKeys: this.#latestWithheldMessageKeys,
 							});
 						} else {
 							this.#notifyTurnAbandoned(traceId, source, "output-quarantined");
