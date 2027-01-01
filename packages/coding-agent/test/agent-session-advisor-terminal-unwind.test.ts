@@ -1,24 +1,102 @@
 import { afterEach, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTestRegistry, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
+
+const SILENT: MockResponse = { content: [], stopReason: "stop" };
+
+function controlledPrimaryStream() {
+	const started = Promise.withResolvers<AbortSignal | undefined>();
+	const release = Promise.withResolvers<void>();
+	const requests: Array<{ context: Context; signal?: AbortSignal }> = [];
+	const streamFn: StreamFn = (model, context, options) => {
+		const index = requests.length;
+		requests.push({ context, signal: options?.signal });
+		const stream = new AssistantMessageEventStream();
+		const partial: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		const finish = (text: string) => {
+			const message: AssistantMessage = {
+				...partial,
+				content: [{ type: "text", text }],
+			};
+			stream.push({ type: "done", reason: "stop", message });
+		};
+		queueMicrotask(async () => {
+			stream.push({ type: "start", partial });
+			if (index === 0) {
+				started.resolve(options?.signal);
+				if (options?.signal) {
+					await Promise.race([
+						release.promise,
+						new Promise<void>(resolve =>
+							options.signal!.addEventListener("abort", () => resolve(), { once: true }),
+						),
+					]);
+				} else {
+					await release.promise;
+				}
+				if (options?.signal?.aborted) {
+					stream.push({
+						type: "error",
+						reason: "aborted",
+						error: { ...partial, stopReason: "aborted", errorMessage: "controlled request aborted" },
+					});
+					return;
+				}
+				finish("initial answer");
+				return;
+			}
+			finish("corrected answer");
+		});
+		return stream;
+	};
+	onDispose(() => release.resolve());
+	return { streamFn, started: started.promise, release: () => release.resolve(), requests };
+}
 
 /** A provider call that parks until `release()`, then answers `response`; `reached` resolves once it parks. */
 function hold(response: MockResponse) {
 	const reached = Promise.withResolvers<void>();
 	const gate = Promise.withResolvers<void>();
 	onDispose(() => gate.resolve());
-	const respond = async () => {
+	const respond = async (_context: unknown, options?: { signal?: AbortSignal }) => {
 		reached.resolve();
-		await gate.promise;
+		if (options?.signal?.aborted) return { content: [], stopReason: "aborted" as const };
+		if (options?.signal) {
+			await Promise.race([
+				gate.promise,
+				new Promise<void>(resolve => options.signal!.addEventListener("abort", () => resolve(), { once: true })),
+			]);
+		} else {
+			await gate.promise;
+		}
+		if (options?.signal?.aborted) return { content: [], stopReason: "aborted" as const };
 		return response;
 	};
 	return { reached: reached.promise, release: () => gate.resolve(), respond };
@@ -27,7 +105,8 @@ function hold(response: MockResponse) {
 interface AdvisorSessionOptions {
 	primary: MockModelOptions;
 	advisor: MockModelOptions;
-	settings: Record<string, unknown>;
+	settings?: Record<string, unknown>;
+	primaryStreamFn?: StreamFn;
 	/** Runs once, after the session's own hook, at the first primary turn end that will not continue. */
 	onTerminalTurnEnd: () => Promise<unknown>;
 }
@@ -50,7 +129,7 @@ function advisorSession(options: AdvisorSessionOptions) {
 			tools: [step],
 		},
 		convertToLlm,
-		streamFn: primaryMock.stream,
+		streamFn: options.primaryStreamFn ?? primaryMock.stream,
 	});
 	// Wrap before the session installs its hook in the constructor.
 	let terminalSeen = false;
@@ -77,7 +156,7 @@ function advisorSession(options: AdvisorSessionOptions) {
 	onDispose(() => session.dispose());
 	expect(session.setAdvisorEnabled(true)).toBe(true);
 	const advise = session.getAdvisorAgent()!.state.tools.find(tool => tool.name === "advise")!;
-	// Resolves with whether the primary loop was still streaming when the first advice was accepted.
+	// Capture loop state at the actual AdviseTool call, not at test setup.
 	const adviceAccepted = Promise.withResolvers<boolean>();
 	onDispose(() => adviceAccepted.resolve(false));
 	const execute = advise.execute.bind(advise);
@@ -87,44 +166,27 @@ function advisorSession(options: AdvisorSessionOptions) {
 		return result;
 	};
 	const contexts = () => primaryMock.calls.map(call => JSON.stringify(call.context.messages));
-	return { session, agent, advise, contexts, advisorMock, adviceAccepted: adviceAccepted.promise };
+	return { session, agent, advise, contexts, primaryMock, advisorMock, adviceAccepted: adviceAccepted.promise };
 }
 
 type Severity = "nit" | "concern" | "blocker";
-/** [late terminal severity, settings, live severity during the same-run continuation (none: no continuation), stop it] */
-type Case = [Severity, Record<string, unknown>, Severity | undefined, boolean];
-const cases: Case[] = [
-	["concern", { "advisor.continueSeverity": "blocker" }, undefined, false],
-	["nit", {}, undefined, false],
-	["concern", {}, "nit", false],
-	...[{}, { "advisor.immuneTurns": 0 }].flatMap(settings =>
-		(["concern", "nit", "blocker"] as const).map((live): Case => ["blocker", settings, live, false]),
-	),
-	["blocker", {}, "concern", true],
-];
+const severities: Severity[] = ["nit", "concern", "blocker"];
 
-it.each(cases)("subagent: late %s advice (%j), live %p, stop %p", async (severity, settings, live, stop) => {
-	const terminalCalls = live === undefined ? 2 : stop ? 3 : 4;
-	const marker = `LIVE_${live}_MARKER`;
+it.each(severities)("subagent: terminal %s advice steers without aborting a finished request", async severity => {
 	const review = hold({
 		content: [{ type: "toolCall", id: "late-1", name: "advise", arguments: { note: "LATE", severity } }],
 	});
-	const continuationCall = hold({ content: ["continuation answer"] });
-	const nextCall = hold({ content: ["next answer"] });
-	const { session, agent, advise, contexts, adviceAccepted } = advisorSession({
-		settings,
+	const { session, agent, primaryMock, contexts, adviceAccepted } = advisorSession({
 		primary: {
 			responses: [
 				{ content: [{ type: "toolCall", id: "step-1", name: "step", arguments: {} }] },
 				{ content: ["terminal answer"] },
-				...(live ? [continuationCall.respond] : []),
-				...(live && !stop ? [{ content: ["continuation answer"] }] : []),
-				nextCall.respond,
+				{ content: ["corrected answer"] },
 			],
-			handler: { content: ["next answer"] },
+			handler: SILENT,
 		},
 		advisor: { responses: [review.respond], handler: { content: ["advisor quiet"] } },
-		// The late advice lands after the terminal turn's boundary, while the loop still streams.
+		// The review completes after the terminal model response, while the loop is unwinding.
 		onTerminalTurnEnd: async () => {
 			review.release();
 			await adviceAccepted;
@@ -137,60 +199,39 @@ it.each(cases)("subagent: late %s advice (%j), live %p, stop %p", async (severit
 
 	const run = session.prompt("run a step then finish");
 	expect(await adviceAccepted).toBe(true);
-	if (live) {
-		await continuationCall.reached;
-		// The continuation is the run's third provider request, not a new run.
-		expect([agent.state.isStreaming, agentStarts, contexts().length]).toEqual([true, 1, 3]);
-		if (stop) {
-			const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
-			continuationCall.release();
-			await aborted;
-		}
-		await advise.execute("live-continuation", { note: marker, severity: live });
-		continuationCall.release();
-	}
 	await run;
 	await session.waitForIdle();
 	expect(agentStarts).toBe(1);
 	const advisorMessages = session.getAdvisorAgent()!.state.messages;
 	expect(advisorMessages.map(m => m.role === "toolResult" && m.toolCallId)).toContain("late-1");
-	// Live continuation advice rides in exactly the request after the one it arrived during.
-	const markerCounts = contexts().map(context => context.split(marker).length - 1);
-	expect(markerCounts).toEqual(live && !stop ? [0, 0, 0, 1] : Array(terminalCalls).fill(0));
-	if (!live) {
-		const cards = agent.state.messages.filter(m => m.role === "custom" && m.customType === "advisor");
-		expect(cards.map(card => JSON.stringify(card))).toEqual([expect.stringContaining("LATE")]);
-	}
-
-	// A new user run also consumes live advice at its next provider request.
-	const nextRun = session.prompt("NEXT_USER_CONTEXT_MARKER");
-	await nextCall.reached;
-	await advise.execute("live-next", { note: "live next-turn concern", severity: "concern" });
-	nextCall.release();
-	await nextRun;
-	await session.waitForIdle();
-	const [nextContext, adviceContext, ...extra] = contexts().slice(terminalCalls);
-	expect(extra).toHaveLength(0);
-	expect(adviceContext.split("live next-turn concern")).toHaveLength(2);
-	if (stop) expect(nextContext.split(marker)).toHaveLength(2);
+	expect(primaryMock.calls).toHaveLength(3);
+	expect(contexts()[2]).toContain("LATE");
+	expect(agent.state.messages.filter(m => m.role === "custom" && m.customType === "advisor")).toHaveLength(1);
+	if (severity === "blocker") expect(primaryMock.calls[1]?.options?.signal?.aborted).toBe(false);
 });
 
-// Regression: a qualifying `nit` that lands after the boundary window closed, while the loop still
-// streams, must take the latched continuation, not an aside the advisor would then review again.
-it("continues once on a late nit at advisor.continueSeverity=nit without re-reviewing the continuation", async () => {
-	const { session, advise, contexts, advisorMock, adviceAccepted } = advisorSession({
-		settings: { "advisor.continueSeverity": "nit" },
-		primary: { responses: [{ content: ["terminal answer"] }, { content: ["continuation answer"] }] },
-		advisor: { handler: { content: ["advisor quiet"] } },
-		onTerminalTurnEnd: () => advise.execute("late-nit", { note: "LATE_NIT_MARKER", severity: "nit" }),
+it.each(severities)("active %s advice uses the real request steer path", async severity => {
+	const primary = controlledPrimaryStream();
+	const note = `ACTIVE_${severity}_MARKER`;
+	const { session, adviceAccepted } = advisorSession({
+		primary: { responses: [], handler: SILENT },
+		primaryStreamFn: primary.streamFn,
+		advisor: {
+			responses: [{ content: [{ type: "toolCall", name: "advise", arguments: { note, severity } }] }],
+			handler: SILENT,
+		},
+		onTerminalTurnEnd: async () => {},
 	});
-
-	await session.prompt("answer in one line");
-	await session.waitForIdle();
-	expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
-
+	const run = session.prompt("start the active request").catch(() => {});
+	const activeSignal = await primary.started;
+	const advisorRun = session.getAdvisorAgent()!.prompt("review the live request");
+	await advisorRun;
 	expect(await adviceAccepted).toBe(true);
-	expect(contexts()).toEqual([expect.any(String), expect.stringContaining("LATE_NIT_MARKER")]);
-	// Only the user-started turn is reviewed; the advisor-started continuation is not.
-	expect(advisorMock.calls.filter(call => call.context.messages.at(-1)?.role === "user")).toHaveLength(1);
+	expect(activeSignal?.aborted).toBe(severity === "blocker");
+	if (severity !== "blocker") primary.release();
+	await run;
+	await session.waitForIdle();
+
+	expect(primary.requests).toHaveLength(2);
+	expect(JSON.stringify(primary.requests[1]?.context.messages)).toContain(note);
 });

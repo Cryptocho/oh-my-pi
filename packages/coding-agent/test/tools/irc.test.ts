@@ -770,7 +770,6 @@ describe("IRC", () => {
 			await session.deliverIrcMessage(inbound("msg-p", "halfway", { progress: true }));
 			expect(promptSpy).not.toHaveBeenCalled();
 			expect(await session.agent.hasIrcInterrupts?.()).toBe(false);
-			expect(await session.agent.hasQueuedAsides?.()).toBe(false);
 			expect(session.hasQueuedIrcFrom("0-Peer")).toBe(true);
 		});
 

@@ -1181,7 +1181,7 @@ export class SessionMaintenance {
 
 	/**
 	 * The notebook prompt is deliberately single-shot per rollover window. It is
-	 * injected by the owner at the next normal aside boundary, never by rewriting
+	 * injected by the owner at the next normal step boundary, never by rewriting
 	 * a completed provider turn.
 	 */
 	#maybeQueueExperimentalNotesReminder(contextTokens: number, contextWindow: number): void {

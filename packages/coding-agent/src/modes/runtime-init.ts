@@ -80,7 +80,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			sendMessage: (message, sendOptions) => {
 				const sendTask = session.sendCustomMessage(message, sendOptions);
 				trackExtensionSend?.(sendTask);
-				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
+				if (sendOptions?.triggerTurn) {
 					// sendCustomMessage resolves `false` for outcomes that provably start no turn
 					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
 					// result should mark this send as agent-invoking, so downstream trackers (RPC's

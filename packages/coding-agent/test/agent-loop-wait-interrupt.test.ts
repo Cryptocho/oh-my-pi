@@ -128,7 +128,7 @@ async function run(source: Source, stage: Stage, options: Case[2] = {}) {
 			parentPending = false;
 			return [userMessage(payload)];
 		},
-		getAsideMessages: async () => {
+		getBoundaryMessages: async () => {
 			const messages = inbox.splice(0).map(message => userMessage(message.body));
 			if (completionPending) {
 				completionPending = false;

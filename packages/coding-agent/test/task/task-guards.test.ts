@@ -28,7 +28,7 @@ import {
 
 interface SteerCall {
 	content: string;
-	options?: { deliverAs?: "steer" | "followUp" | "aside" };
+	options?: { deliverAs?: "steer" | "followUp" };
 }
 
 interface FakeSessionConfig {

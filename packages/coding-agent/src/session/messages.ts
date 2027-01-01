@@ -1433,6 +1433,19 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 		}
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
+			// Advisor cards remain custom transcript entries, but provider live
+			// steering only accepts user-role inputs. Preserve the agent attribution
+			// while projecting advice into that protocol slot.
+			if (m.customType === "advisor") {
+				return [
+					{
+						role: "user",
+						content: customMessageContentToLlmContent(m.content),
+						attribution: "agent",
+						timestamp: m.timestamp,
+					},
+				];
+			}
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];

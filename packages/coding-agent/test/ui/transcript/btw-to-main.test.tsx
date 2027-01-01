@@ -5,10 +5,9 @@ import { type MessageFaceEnv, messageFace } from "../../../src/modes/interactive
 import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { nodeText } from "../../helpers/btw-ui";
-import { showInAsideCard } from "../../../src/ui/transcript/btw-aside";
 
 describe("a /btw request in main's transcript", () => {
-	it("reads as `btw → main` behind the side answer's rail, not as a user bubble", () => {
+	it("reads as `btw → main`, not as a user bubble", () => {
 		const message: AgentMessage = {
 			role: "custom",
 			customType: BTW_INJECT_MESSAGE_TYPE,
@@ -24,22 +23,5 @@ describe("a /btw request in main's transcript", () => {
 		const rows = text.split("\n").filter(row => row.trim());
 		expect(text).toContain("Also add the new arrivals.");
 		for (const row of rows) expect(row.startsWith("▎")).toBe(true);
-	});
-
-	it("draws nothing while an aside card on screen shows it, and draws once that card is gone", () => {
-		const message: AgentMessage = {
-			role: "custom",
-			customType: BTW_INJECT_MESSAGE_TYPE,
-			content: "Also update the changelog.",
-			display: true,
-			attribution: "user",
-			timestamp: 1,
-		};
-		let onScreen = true;
-		showInAsideCard(message, () => onScreen);
-		expect(messageFace(message, {} as MessageFaceEnv)).toBeUndefined();
-		// A rebuild dropped the card: the request must still show in main's transcript.
-		onScreen = false;
-		expect(messageFace(message, {} as MessageFaceEnv)).toBeDefined();
 	});
 });

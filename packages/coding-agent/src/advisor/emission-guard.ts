@@ -116,18 +116,10 @@ export type AdvisorSuppressionReason = "empty" | "noise" | "duplicate" | "rate-l
  * suppression policy from its own state.
  */
 export interface AdvisorAdmission {
-	/** Whether the note may reach the primary (routed now or held for a deferred flush). */
+	/** Whether the note may be routed to the primary immediately. */
 	accepted: boolean;
 	/** Why a suppressed note was rejected. Set only when `accepted` is false. */
 	reason?: AdvisorSuppressionReason;
-	/**
-	 * Normalized key of a still-pending note from the SAME update that this
-	 * admission displaced (budget full, strictly higher severity). The caller
-	 * MUST drop it from its pending backlog. Only pending notes are ever
-	 * displaced — a note already routed to the primary keeps its budget slot,
-	 * because a delivery cannot be retracted.
-	 */
-	displacedKey?: string;
 }
 
 /**
@@ -147,14 +139,9 @@ export interface AdvisorAdmission {
  * interrupts. Equal or lower severity re-raises stay suppressed, so an
  * advisor cannot bypass dedupe by retagging the same text sideways.
  *
- * The budget is rank-aware within a single update: when it is full, a
- * strictly-higher-severity note displaces the lowest-rank STILL-PENDING slot
- * (a queued concern kicks out a queued nit) and the decision names the
- * displaced note via {@link AdvisorAdmission.displacedKey}. Routed notes
- * remain charged and cannot be displaced — delivery cannot be retracted to
- * free a slot. With a budget of 1 this collapses to one non-blocker per
- * update with concern-evicts-pending-nit; with the default budget 4, up to 4
- * non-blockers are admitted before displacement applies.
+ * The per-update budget applies to non-blocker notes. Since accepted notes
+ * route immediately, a full budget cannot retract an earlier delivery; a
+ * blocker is exempt and always remains eligible.
  *
  * Reset on advisor reset (compaction, session switch, `/new`) via
  * {@link reset}. Per-update budget is cleared at the start of every advisor
@@ -169,11 +156,8 @@ export class AdvisorEmissionGuard {
 	/** Insertion-order log to drive FIFO eviction without a second Map. Keys are
 	 *  pushed on first admission only; escalations update the rank in place. */
 	#seenOrder: string[] = [];
-	/** Budget slots charged this update, in admission order. Length ≤
-	 *  #budgetPerUpdate. `pending` marks notes withheld behind an in-progress
-	 *  primary turn: only those may be displaced by a strictly-higher-rank
-	 *  admission; routed notes stay charged. */
-	#slots: { key: string; rank: number; pending: boolean; token: number }[] = [];
+	/** Budget slots charged this update, in admission order. */
+	#slots: { key: string; rank: number; token: number }[] = [];
 	readonly #capacity: number;
 	readonly #budgetPerUpdate: number;
 	#nextAdmissionToken = 0;
@@ -189,9 +173,7 @@ export class AdvisorEmissionGuard {
 	}
 
 	/**
-	 * Drop all dedupe and per-update state. Called when the advisor runtime is
-	 * reset — same boundary as `yieldQueue.clear("advisor")`, so a re-primed
-	 * advisor can re-raise old issues (the primary transcript was rewritten).
+	 * Drop all dedupe and per-update state when the advisor transcript is reset.
 	 * Driven by `AdviseTool.resetDeliveredNotes()`.
 	 */
 	reset(): void {
@@ -204,40 +186,16 @@ export class AdvisorEmissionGuard {
 	/**
 	 * Clear the per-update budget. Called at the start of every advisor
 	 * `agent.prompt()` cycle (via `AdviseTool.beginUpdate`) so the next advisor
-	 * model cycle starts with a fresh budget. Notes still pending from earlier
-	 * updates keep their reservations — they hold no slot here and cannot be
-	 * displaced by the new update's admissions.
+	 * model cycle starts with a fresh budget.
 	 */
 	beginUpdate(): void {
 		this.#slots = [];
 	}
 
 	/**
-	 * Record that a still-pending note was re-raised at a strictly higher
-	 * severity and is being escalated in place — no new admission, no extra
-	 * budget. Keeps the dedupe rank and any current-update slot coherent, so a
-	 * later equal/lower repeat of the text stays suppressed and displacement
-	 * compares the note's real rank. No-op when `rank` does not exceed the
-	 * recorded rank.
-	 */
-	escalatePending(note: string, rank: number): void {
-		const key = normalizeAdvisorNote(note);
-		if (!key) return;
-		const seenRank = this.#seen.get(key) ?? 0;
-		if (rank <= seenRank) return;
-		// Shares admit's bounded recording: a key that aged out of the FIFO
-		// history and is re-tracked here MUST re-enter the eviction queue,
-		// otherwise it becomes a permanent, unevictable entry.
-		this.#recordRank(key, rank);
-		const slot = this.#slots.find(s => s.key === key);
-		if (slot && slot.rank < rank) slot.rank = rank;
-	}
-
-	/**
 	 * Record the highest admitted rank for a key, FIFO-bounding the history:
 	 * first-seen keys enter the eviction queue and the oldest entry is dropped
-	 * beyond {@link #capacity}. The single recording path shared by {@link
-	 * admit} and {@link escalatePending}.
+	 * beyond {@link #capacity}.
 	 */
 	#recordRank(key: string, rank: number): number {
 		const isNew = !this.#seen.has(key);
@@ -276,35 +234,19 @@ export class AdvisorEmissionGuard {
 	}
 
 	/**
-	 * Mark a previously admitted pending note as routed to the primary (a
-	 * deferred flush delivered it). Its budget slot — when still within the
-	 * originating update — becomes non-displaceable: a routed note cannot be
-	 * retracted to free budget. No-op once the update boundary has cleared the
-	 * slot.
-	 */
-	markRouted(note: string): void {
-		const key = normalizeAdvisorNote(note);
-		const slot = this.#slots.find(s => s.key === key);
-		if (slot) slot.pending = false;
-	}
-
-	/**
 	 * Decide whether the proposed note may reach the primary. The decision is
 	 * the single admission authority: on `accepted` the guard has recorded the
-	 * note (consumed budget where due, updated the dedupe rank) and names any
-	 * displaced pending note; on rejection the `reason` is the truthful
+	 * note (consumed budget where due and updated the dedupe rank); on rejection
+	 * the `reason` is the truthful
 	 * classification for the advisor-facing acknowledgment.
 	 *
-	 * `pending` declares the caller's routing intent: withheld behind an
-	 * in-progress primary turn (displaceable by a later strictly-higher-rank
-	 * admission this update) versus routed immediately (charged, never
-	 * displaceable). A note that fails the noise/empty/dedupe filter never
+	 * A note that fails the noise/empty/dedupe filter never
 	 * consumes the budget, so a suppressed phrase cannot burn the update's
 	 * slot ahead of a substantive concern. Empty / whitespace-only notes are
 	 * suppressed defensively even though the tool-args contract requires a
 	 * non-empty string.
 	 */
-	admit(note: string, opts: { rank: number; pending: boolean }): AdvisorAdmission {
+	admit(note: string, opts: { rank: number }): AdvisorAdmission {
 		const key = normalizeAdvisorNote(note);
 		if (!key) return { accepted: false, reason: "empty" };
 		if (SUPPRESSED_NORMALIZED_PHRASES[key]) return { accepted: false, reason: "noise" };
@@ -313,37 +255,17 @@ export class AdvisorEmissionGuard {
 		if (rank <= seenRank) return { accepted: false, reason: "duplicate" };
 		// Admitted: a fresh note, or a strictly-higher-rank re-raise of an
 		// already-admitted note (a real escalation).
-		let displacedKey: string | undefined;
 		const ownSlot = this.#slots.find(s => s.key === key);
 		if (rank >= 3) {
-			// Blockers: unlimited per update — never dropped to the budget. A
-			// blocker escalation of a still-pending note releases its slot: the
-			// note now routes live, so the reservation will never flush. A
-			// routed slot stays charged — delivery cannot be retracted.
-			if (ownSlot?.pending) this.#slots.splice(this.#slots.indexOf(ownSlot), 1);
+			// A blocker escalation is admitted regardless of budget, but does not
+			// retract the already-routed non-blocker that reserved its slot.
 		} else if (ownSlot) {
-			// Same-update severity escalation of an already-admitted note (e.g. a
-			// routed nit re-raised as a concern): upgrade the slot's rank instead
-			// of charging a second slot for the same text.
+			// Same-update severity escalation upgrades the existing slot.
 			ownSlot.rank = rank;
 		} else if (this.#slots.length < this.#budgetPerUpdate) {
-			this.#slots.push({ key, rank, pending: opts.pending, token: -1 });
+			this.#slots.push({ key, rank, token: -1 });
 		} else {
-			// Budget full: a strictly-higher-rank note displaces the lowest-rank
-			// still-pending slot (concern kicks out a queued nit). Same or lower
-			// rank — or a budget spent entirely on routed notes — is rate-limited.
-			let minIndex = -1;
-			for (let i = 0; i < this.#slots.length; i++) {
-				const slot = this.#slots[i]!;
-				if (!slot.pending) continue;
-				if (minIndex === -1 || slot.rank < this.#slots[minIndex]!.rank) minIndex = i;
-			}
-			if (minIndex !== -1 && rank > this.#slots[minIndex]!.rank) {
-				displacedKey = this.#slots[minIndex]!.key;
-				this.#slots[minIndex] = { key, rank, pending: opts.pending, token: -1 };
-			} else {
-				return { accepted: false, reason: "rate-limit" };
-			}
+			return { accepted: false, reason: "rate-limit" };
 		}
 		const token = this.#recordRank(key, rank);
 		const admittedSlot = this.#slots.find(slot => slot.key === key);
@@ -351,6 +273,6 @@ export class AdvisorEmissionGuard {
 			admittedSlot.rank = rank;
 			admittedSlot.token = token;
 		}
-		return displacedKey === undefined ? { accepted: true } : { accepted: true, displacedKey };
+		return { accepted: true };
 	}
 }

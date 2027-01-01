@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * A side-question note in the transcript, drawn like a mid-turn aside (`btw-aside.tsx`): the topic head (question,
- * tools), one column per turn and how the latest turn ended behind an accent rail; folded, a one-line topic. The
+ * An explicit side-question note in the transcript: a topic head (question, tools), one column per turn and how the
+ * latest turn ended behind an accent rail; folded, a one-line topic. Shared rows come from `btw-aside.tsx`. The
  * head alone carries the note's click and menu, so the answers select and copy like the agent's own output.
  * The host supplies the menu and inject states (read on render: bump `revision` after they change) and runs presses.
  */

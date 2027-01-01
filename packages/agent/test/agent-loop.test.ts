@@ -23,7 +23,7 @@ import type {
 	ToolChoiceDirective,
 	ToolSpeculationStreamSession,
 } from "@oh-my-pi/pi-agent-core/types";
-import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core/types";
+import { BOUNDARY_MESSAGE_COMMIT, BOUNDARY_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core/types";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -283,15 +283,15 @@ function macrotask(): Promise<void> {
 	return promise;
 }
 
-type AsideHook = "hasIrcInterrupts" | "hasBackgroundCompletions" | "hasQueuedAsides";
+type InterruptHook = "hasIrcInterrupts" | "hasBackgroundCompletions";
 
-/** Aside hooks that hand over `message` once through `getAsideMessages` while `ready()` holds. */
-function asideOnce(hook: AsideHook, ready: () => boolean, message = createUserMessage("interrupt")) {
+/** Interrupt hooks that hand over `message` once through the boundary provider while `ready()` holds. */
+function interruptOnce(hook: InterruptHook, ready: () => boolean, message = createUserMessage("interrupt")) {
 	let drained = false;
 	const peek = () => ready() && !drained;
 	return {
-		...({ [hook]: peek } as Partial<Record<AsideHook, () => boolean>>),
-		getAsideMessages: async () => {
+		...({ [hook]: peek } as Partial<Record<InterruptHook, () => boolean>>),
+		getBoundaryMessages: async () => {
 			if (!peek()) return [];
 			drained = true;
 			return [() => message];
@@ -308,6 +308,32 @@ describe("agentLoop with AgentMessage", () => {
 		for (const type of ["agent_start", "turn_start", "message_start", "message_end", "turn_end", "agent_end"]) {
 			expect(eventTypes.has(type as AgentEvent["type"])).toBe(true);
 		}
+	});
+
+	it("pairs Agent model-call dispatch and completion callbacks", async () => {
+		const mock = createMockModel({ responses: [{ content: ["complete"] }] });
+		const agent = new Agent({ streamFn: mock.stream });
+		const lifecycle: string[] = [];
+		agent.setOnModelCallDispatch(() => lifecycle.push("dispatch"));
+		agent.setOnModelCallComplete(() => lifecycle.push("complete"));
+
+		await agent.prompt("start");
+
+		expect(lifecycle).toEqual(["dispatch", "complete"]);
+	});
+
+	it("calls model-call completion after the provider throws", async () => {
+		const lifecycle: string[] = [];
+		const loop = startLoop({
+			streamFn: () => {
+				throw new Error("provider failed");
+			},
+			onModelCallDispatch: () => lifecycle.push("dispatch"),
+			onModelCallComplete: () => lifecycle.push("complete"),
+		});
+
+		await expect(loop.stream.result()).rejects.toThrow("provider failed");
+		expect(lifecycle).toEqual(["dispatch", "complete"]);
 	});
 
 	it("ends gracefully without a provider call after the deadline", async () => {
@@ -539,6 +565,7 @@ describe("agentLoop with AgentMessage", () => {
 	it("does not wait for provider iterator cleanup when aborting a stalled response", async () => {
 		const controller = new AbortController();
 		let returnCalled = false;
+		const lifecycle: string[] = [];
 		const pending = <T>() => Promise.withResolvers<T>().promise;
 		const streamFn = () =>
 			({
@@ -552,13 +579,19 @@ describe("agentLoop with AgentMessage", () => {
 				}),
 			}) as AssistantMessageEventStream;
 
-		const loop = startLoop({ signal: controller.signal, streamFn });
+		const loop = startLoop({
+			signal: controller.signal,
+			streamFn,
+			onModelCallDispatch: () => lifecycle.push("dispatch"),
+			onModelCallComplete: () => lifecycle.push("complete"),
+		});
 		queueMicrotask(() => controller.abort("stop now"));
 		const final = (await loop.stream.result()).at(-1) as AssistantMessage;
 
 		expect(returnCalled).toBe(true);
 		expect(final.stopReason).toBe("aborted");
 		expect(final.errorMessage).toBe("stop now");
+		expect(lifecycle).toEqual(["dispatch", "complete"]);
 	});
 
 	it("should apply transformContext before convertToLlm", async () => {
@@ -1440,18 +1473,13 @@ describe("agentLoop with AgentMessage", () => {
 			{ label: "queued steering", queue: ready => steerOnce(ready), wording: "Skipped due to queued user message" },
 			{
 				label: "queued IRC interrupts",
-				queue: ready => asideOnce("hasIrcInterrupts", ready),
+				queue: ready => interruptOnce("hasIrcInterrupts", ready),
 				wording: "Skipped due to pending peer interrupt",
 			},
 			{
 				label: "a queued background completion",
-				queue: ready => asideOnce("hasBackgroundCompletions", ready),
+				queue: ready => interruptOnce("hasBackgroundCompletions", ready),
 				wording: "Skipped due to a queued background completion",
-			},
-			{
-				label: "a queued aside",
-				queue: ready => asideOnce("hasQueuedAsides", ready),
-				wording: "Skipped due to a queued aside message",
 			},
 		])("aborts an in-flight interruptible wait for $label and names the cause", async ({ queue, wording }) => {
 			let waiting = false;
@@ -1480,7 +1508,6 @@ describe("agentLoop with AgentMessage", () => {
 			// Started-then-aborted differs from a never-executed skip (`executed: false`).
 			expect(end.result.details).toEqual({ __interrupted: true, source: "interrupt_skipped", execution: "started" });
 			expect(toolResultText(end.result)).toContain(wording);
-			if (wording.includes("aside")) expect(toolResultText(end.result)).not.toContain("background completion");
 			expect(messageSequence(events)).toContain("interrupt");
 		});
 
@@ -1531,7 +1558,7 @@ describe("agentLoop with AgentMessage", () => {
 		it("raises the cooperative signal for a peer IRC in wait mode so running work steps aside", async () => {
 			let running = false;
 			let steeringSignal: AbortSignal | undefined;
-			const irc = asideOnce("hasIrcInterrupts", () => running);
+			const irc = interruptOnce("hasIrcInterrupts", () => running);
 			const work = tool({
 				name: "work",
 				async execute() {
@@ -1624,45 +1651,42 @@ describe("agentLoop with AgentMessage", () => {
 
 		// A completion notice must not push ordinary foreground work (auto-backgrounding bash) into
 		// the background: the detached job's own completion would then detach the next command (#12869).
-		it.each<AsideHook>(["hasBackgroundCompletions", "hasQueuedAsides"])(
-			"leaves the cooperative steering signal down when %s reports a queued aside",
-			async hook => {
-				let steeringSignal: AbortSignal | undefined;
-				let softAborted: boolean | undefined;
-				const peeked = Promise.withResolvers<void>();
-				const queue = asideOnce(hook, () => {
-					peeked.resolve();
-					return true;
-				});
-				const run = tool({
-					name: "run",
-					async execute() {
-						// One macrotask after the batch watch peeked, any abort it raised has landed.
-						await peeked.promise;
-						await macrotask();
-						softAborted = steeringSignal?.aborted === true;
-						return { content: [{ type: "text", text: "ran inline" }] };
-					},
-				});
-				const { events } = await runLoop({
-					tools: [run],
-					responses: [{ content: [call("run", {}, "tool-1")] }, DONE],
-					interruptMode: "immediate",
-					...queue,
-					getToolContext: toolCall => {
-						steeringSignal = toolCall?.steeringSignal;
-						return { toolCall } as AgentToolContext;
-					},
-				});
+		it("leaves the cooperative steering signal down when a background completion is queued", async () => {
+			let steeringSignal: AbortSignal | undefined;
+			let softAborted: boolean | undefined;
+			const peeked = Promise.withResolvers<void>();
+			const queue = interruptOnce("hasBackgroundCompletions", () => {
+				peeked.resolve();
+				return true;
+			});
+			const run = tool({
+				name: "run",
+				async execute() {
+					// One macrotask after the batch watch peeked, any abort it raised has landed.
+					await peeked.promise;
+					await macrotask();
+					softAborted = steeringSignal?.aborted === true;
+					return { content: [{ type: "text", text: "ran inline" }] };
+				},
+			});
+			const { events } = await runLoop({
+				tools: [run],
+				responses: [{ content: [call("run", {}, "tool-1")] }, DONE],
+				interruptMode: "immediate",
+				...queue,
+				getToolContext: toolCall => {
+					steeringSignal = toolCall?.steeringSignal;
+					return { toolCall } as AgentToolContext;
+				},
+			});
 
-				expect(softAborted).toBe(false);
-				expect(toolResultText(eventsOf(events, "tool_execution_end")[0].result)).toBe("ran inline");
-				// Still delivered, at the batch boundary.
-				expect(messageSequence(events)).toContain("interrupt");
-			},
-		);
+			expect(softAborted).toBe(false);
+			expect(toolResultText(eventsOf(events, "tool_execution_end")[0].result)).toBe("ran inline");
+			// Still delivered, at the batch boundary.
+			expect(messageSequence(events)).toContain("interrupt");
+		});
 	});
-	describe("steering peeks and aside delivery", () => {
+	describe("steering peeks and boundary-message delivery", () => {
 		it("still raises the cooperative steering signal when a user steers after a background completion", async () => {
 			let steerQueued = false;
 			let steeringSignal: AbortSignal | undefined;
@@ -1670,7 +1694,7 @@ describe("agentLoop with AgentMessage", () => {
 			let softAbortedAfterSteer = false;
 			const steeringWatch = Promise.withResolvers<void>();
 			const peeked = Promise.withResolvers<void>();
-			const completion = asideOnce("hasBackgroundCompletions", () => {
+			const completion = interruptOnce("hasBackgroundCompletions", () => {
 				peeked.resolve();
 				return true;
 			});
@@ -1761,7 +1785,7 @@ describe("agentLoop with AgentMessage", () => {
 				],
 				interruptMode: "immediate",
 				getToolContext: withToolCall,
-				...asideOnce("hasIrcInterrupts", () => ircReady),
+				...interruptOnce("hasIrcInterrupts", () => ircReady),
 			});
 
 			expect(waitObservedAbort).toBe(true);
@@ -1871,35 +1895,39 @@ describe("agentLoop with AgentMessage", () => {
 			expect((messages.at(-1) as AssistantMessage).stopReason).toBe("stop");
 		});
 
-		/** Aside message carrying host commit/discard hooks. */
-		function hookedAside(text: string, hooks: { commit?: () => void; discard?: (error: Error) => void }) {
+		/** Boundary message carrying host commit/discard hooks. */
+		function hookedBoundaryMessage(text: string, hooks: { commit?: () => void; discard?: (error: Error) => void }) {
 			const message = createUserMessage(text);
-			if (hooks.commit) Object.defineProperty(message, ASIDE_MESSAGE_COMMIT, { value: hooks.commit });
-			if (hooks.discard) Object.defineProperty(message, ASIDE_MESSAGE_DISCARD, { value: hooks.discard });
+			if (hooks.commit) Object.defineProperty(message, BOUNDARY_MESSAGE_COMMIT, { value: hooks.commit });
+			if (hooks.discard) Object.defineProperty(message, BOUNDARY_MESSAGE_DISCARD, { value: hooks.discard });
 			return message;
 		}
 
-		/** One echo call, then `asides` delivered once after it executed. */
-		function asidesAfterFirstTool(asides: AgentMessage[], onDeliver?: () => void, setup: LoopSetup = {}) {
+		/** One echo call, then boundary messages are delivered once after it executes. */
+		function boundaryMessagesAfterFirstTool(
+			boundaryMessages: AgentMessage[],
+			onDeliver?: () => void,
+			setup: LoopSetup = {},
+		) {
 			const executed: string[] = [];
 			let delivered = false;
 			return startLoop({
 				tools: [echoTool(executed)],
 				responses: [{ content: [call("echo", { value: "first" }, "tool-1")] }, { content: ["unused"] }],
-				getAsideMessages: async () => {
+				getBoundaryMessages: async () => {
 					if (delivered || executed.length === 0) return [];
 					delivered = true;
 					onDeliver?.();
-					return asides;
+					return boundaryMessages;
 				},
 				...setup,
 			});
 		}
 
-		it("injects aside messages at the step boundary without interrupting tools", async () => {
+		it("injects boundary messages at the step boundary without interrupting tools", async () => {
 			const executed: string[] = [];
 			let committed = false;
-			const aside = hookedAside("bg-job-complete", { commit: () => (committed = true) });
+			const boundaryMessage = hookedBoundaryMessage("bg-job-complete", { commit: () => (committed = true) });
 			let delivered = false;
 			const { events, mock } = await runLoop({
 				tools: [echoTool(executed)],
@@ -1908,14 +1936,14 @@ describe("agentLoop with AgentMessage", () => {
 					DONE,
 				],
 				interruptMode: "immediate",
-				getAsideMessages: async () => {
+				getBoundaryMessages: async () => {
 					if (delivered || executed.length === 0) return [];
 					delivered = true;
-					return [aside];
+					return [boundaryMessage];
 				},
 			});
 
-			// Asides are non-interrupting: both tools run, and the aside lands after their results.
+			// Boundary messages arrive after the tool batch; both tool calls finish first.
 			expect(executed).toEqual(["first", "second"]);
 			const sequence = messageSequence(events);
 			expect(sequence.indexOf("tool:tool-2")).toBeLessThan(sequence.indexOf("bg-job-complete"));
@@ -1923,50 +1951,50 @@ describe("agentLoop with AgentMessage", () => {
 			expect(committed).toBe(true);
 		});
 
-		it("commits initial aside messages when they enter the live context", async () => {
+		it("commits initial boundary messages when they enter the live context", async () => {
 			let committed = false;
 			const loop = startLoop({
-				prompt: [hookedAside("idle completion", { commit: () => (committed = true) })],
+				prompt: [hookedBoundaryMessage("idle completion", { commit: () => (committed = true) })],
 				responses: [DONE],
 			});
 			expect(committed).toBe(true);
 			await loop.stream.result();
 		});
 
-		it("fails the stream instead of hanging when an initial aside commit hook throws (#12545)", async () => {
-			const aside = hookedAside("boom", {
+		it("fails the stream instead of hanging when an initial boundary-message commit hook throws (#12545)", async () => {
+			const boundaryMessage = hookedBoundaryMessage("boom", {
 				commit: () => {
 					throw new Error("commit hook boom");
 				},
 			});
-			await expect(startLoop({ prompt: [aside], responses: [DONE] }).stream.result()).rejects.toThrow(
+			await expect(startLoop({ prompt: [boundaryMessage], responses: [DONE] }).stream.result()).rejects.toThrow(
 				"commit hook boom",
 			);
 		});
 
-		it("discards a drained aside when the deadline expires before insertion", async () => {
+		it("discards a drained boundary message when the deadline expires before insertion", async () => {
 			let now = 100;
 			const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
 			try {
 				let committed = false;
 				let discarded: Error | undefined;
-				const aside = hookedAside("completion", {
+				const boundaryMessage = hookedBoundaryMessage("completion", {
 					commit: () => (committed = true),
 					discard: error => (discarded = error),
 				});
-				const loop = asidesAfterFirstTool([aside], () => (now = 200), { deadline: 200 });
+				const loop = boundaryMessagesAfterFirstTool([boundaryMessage], () => (now = 200), { deadline: 200 });
 				await loop.stream.result();
 
 				expect(committed).toBe(false);
 				expect(discarded?.message).toContain("not committed");
-				expect(loop.context.messages).not.toContain(aside);
+				expect(loop.context.messages).not.toContain(boundaryMessage);
 			} finally {
 				nowSpy.mockRestore();
 			}
 		});
 
 		it("surfaces the original error when a discard hook throws in the loop's finally (#12545)", async () => {
-			const aside = hookedAside("completion", {
+			const boundaryMessage = hookedBoundaryMessage("completion", {
 				commit: () => {
 					throw new Error("commit boom");
 				},
@@ -1974,43 +2002,43 @@ describe("agentLoop with AgentMessage", () => {
 					throw new Error("discard boom");
 				},
 			});
-			await expect(asidesAfterFirstTool([aside]).stream.result()).rejects.toThrow("commit boom");
+			await expect(boundaryMessagesAfterFirstTool([boundaryMessage]).stream.result()).rejects.toThrow("commit boom");
 		});
 
-		it("isolates discard hooks when a later aside thunk fails", async () => {
+		it("isolates discard hooks when a later boundary-message thunk fails", async () => {
 			let discarded: Error | undefined;
-			const throwingAside = hookedAside("throwing completion", {
+			const throwingBoundaryMessage = hookedBoundaryMessage("throwing completion", {
 				discard: () => {
 					throw new Error("discard failed");
 				},
 			});
-			const aside = hookedAside("completion", { discard: error => (discarded = error) });
+			const boundaryMessage = hookedBoundaryMessage("completion", { discard: error => (discarded = error) });
 			let delivered = false;
 			const thunks = [
-				() => throwingAside,
-				() => aside,
+				() => throwingBoundaryMessage,
+				() => boundaryMessage,
 				() => {
-					throw new Error("later aside failed");
+					throw new Error("later boundary-message failed");
 				},
 			];
 
 			await expect(
 				runLoop({
 					responses: [DONE],
-					getAsideMessages: async () => {
+					getBoundaryMessages: async () => {
 						if (delivered) return [];
 						delivered = true;
 						return thunks;
 					},
 				}),
-			).rejects.toThrow("later aside failed");
-			expect(discarded?.message).toBe("later aside failed");
+			).rejects.toThrow("later boundary-message failed");
+			expect(discarded?.message).toBe("later boundary-message failed");
 		});
 
-		it("discards stop-boundary asides when the follow-up drain throws", async () => {
+		it("discards stop-boundary messages when the follow-up drain throws", async () => {
 			let committed = false;
 			let discarded: Error | undefined;
-			const aside = hookedAside("completion", {
+			const boundaryMessage = hookedBoundaryMessage("completion", {
 				commit: () => (committed = true),
 				discard: error => (discarded = error),
 			});
@@ -2019,10 +2047,10 @@ describe("agentLoop with AgentMessage", () => {
 			await expect(
 				runLoop({
 					responses: [DONE],
-					getAsideMessages: async boundary => {
+					getBoundaryMessages: async boundary => {
 						if (delivered || boundary !== "stop") return [];
 						delivered = true;
-						return [() => aside];
+						return [() => boundaryMessage];
 					},
 					getFollowUpMessages: async () => {
 						throw new Error("follow-up preparation aborted");
@@ -2034,10 +2062,10 @@ describe("agentLoop with AgentMessage", () => {
 			expect(discarded).toBeInstanceOf(Error);
 		});
 
-		it("discards stop-boundary asides and rethrows the original value when the follow-up rejection cannot be stringified", async () => {
+		it("discards stop-boundary messages and rethrows the original value when the follow-up rejection cannot be stringified", async () => {
 			let committed = false;
 			let discarded: Error | undefined;
-			const aside = hookedAside("completion", {
+			const boundaryMessage = hookedBoundaryMessage("completion", {
 				commit: () => (committed = true),
 				discard: error => (discarded = error),
 			});
@@ -2051,10 +2079,10 @@ describe("agentLoop with AgentMessage", () => {
 			await expect(
 				runLoop({
 					responses: [DONE],
-					getAsideMessages: async boundary => {
+					getBoundaryMessages: async boundary => {
 						if (delivered || boundary !== "stop") return [];
 						delivered = true;
-						return [() => aside];
+						return [() => boundaryMessage];
 					},
 					getFollowUpMessages: async () => {
 						throw thrown;
@@ -2065,20 +2093,20 @@ describe("agentLoop with AgentMessage", () => {
 			expect(discarded).toBeInstanceOf(Error);
 		});
 
-		it("discards resolved asides and rethrows the original value when an aside thunk throws an unstringifiable value", async () => {
+		it("discards resolved boundary messages and rethrows the original value when a thunk throws an unstringifiable value", async () => {
 			let discarded: Error | undefined;
-			const aside = hookedAside("completion", { discard: error => (discarded = error) });
+			const boundaryMessage = hookedBoundaryMessage("completion", { discard: error => (discarded = error) });
 			const thrown: object = Object.create(null);
 			let delivered = false;
 
 			await expect(
 				runLoop({
 					responses: [DONE],
-					getAsideMessages: async () => {
+					getBoundaryMessages: async () => {
 						if (delivered) return [];
 						delivered = true;
 						return [
-							() => aside,
+							() => boundaryMessage,
 							() => {
 								throw thrown;
 							},
@@ -2089,12 +2117,12 @@ describe("agentLoop with AgentMessage", () => {
 			expect(discarded).toBeInstanceOf(Error);
 		});
 
-		it("evaluates aside thunks at injection and skips ones that return null", async () => {
+		it("evaluates boundary-message thunks at injection and skips ones that return null", async () => {
 			let polls = 0;
 			const { events, mock } = await runLoop({
 				responses: [DONE],
-				// A lazy aside that decides at injection time not to inject (e.g. superseded).
-				getAsideMessages: async () => {
+				// A lazy boundary message can decide at injection time not to inject (e.g. superseded).
+				getBoundaryMessages: async () => {
 					polls++;
 					return [() => null];
 				},

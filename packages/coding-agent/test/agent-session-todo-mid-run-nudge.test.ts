@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type AsideBoundary, type AsideMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type BoundaryMessage, type BoundaryPhase } from "@oh-my-pi/pi-agent-core";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -12,12 +12,12 @@ import { createTodoSession, disposeTestSessions, emitTextStop, emitToolRoundTrip
  * successful mutating tool results tick it; a `todo` state write re-arms it; `todo.midRunNudges`
  * shapes the budget (`off`, `capped` after two unanswered nudges, `backoff` doubling 12→192).
  *
- * Drives the aside provider directly: the agent loop polls it between tool-use turns, so polling it
+ * Drives the boundary provider directly: the agent loop polls it between tool-use turns, so polling it
  * after synthesized `message_end` events mirrors that injection point without a real model.
  */
-type AsideProvider = (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
-const kAside = Symbol("test.asideProvider");
-type TaggedAgent = Agent & { [kAside]?: AsideProvider };
+type BoundaryProvider = (phase: BoundaryPhase) => BoundaryMessage[] | Promise<BoundaryMessage[]>;
+const kBoundary = Symbol("test.boundaryProvider");
+type TaggedAgent = Agent & { [kBoundary]?: BoundaryProvider };
 
 const THRESHOLD = 12; // MID_RUN_NUDGE_MUTATION_THRESHOLD
 const CEILING = THRESHOLD * 2 ** 4; // after MID_RUN_NUDGE_BACKOFF_DOUBLINGS
@@ -27,17 +27,17 @@ describe("AgentSession mid-run todo reconciliation nudge", () => {
 	let session: AgentSession;
 	let settings: Settings;
 	let reminders: number[];
-	let asideProvider: AsideProvider | undefined;
+	let boundaryProvider: BoundaryProvider | undefined;
 
 	beforeEach(() => {
-		// Capture the aside provider AgentSession installs, tagged on this session's agent only.
-		const original = Agent.prototype.setAsideMessageProvider;
-		vi.spyOn(Agent.prototype, "setAsideMessageProvider").mockImplementation(function (this: TaggedAgent, fn) {
-			if (fn) this[kAside] ??= fn;
+		// Capture the boundary provider AgentSession installs, tagged on this session's agent only.
+		const original = Agent.prototype.setBoundaryMessageProvider;
+		vi.spyOn(Agent.prototype, "setBoundaryMessageProvider").mockImplementation(function (this: TaggedAgent, fn) {
+			if (fn) this[kBoundary] ??= fn;
 			original.call(this, fn);
 		});
 		({ session, settings, reminders } = createTodoSession(["Sweep call sites", "Update tests", "Polish docs"]));
-		asideProvider = (session.agent as TaggedAgent)[kAside];
+		boundaryProvider = (session.agent as TaggedAgent)[kBoundary];
 	});
 	afterEach(async () => {
 		vi.restoreAllMocks();
@@ -48,11 +48,11 @@ describe("AgentSession mid-run todo reconciliation nudge", () => {
 		for (let i = 0; i < count; i++) emitToolRoundTrip(session, toolName, result);
 	}
 
-	/** Polls the aside provider in the same task as the emits: the counter must update synchronously (PR #3652). */
+	/** Polls the boundary provider in the same task as the emits: the counter must update synchronously (PR #3652). */
 	function drainNudges(): CustomMessage[] {
-		if (!asideProvider) throw new Error("aside provider was never captured");
-		const result = asideProvider("work");
-		if (result instanceof Promise) throw new Error("aside provider unexpectedly returned a Promise");
+		if (!boundaryProvider) throw new Error("boundary provider was never captured");
+		const result = boundaryProvider("work");
+		if (result instanceof Promise) throw new Error("boundary provider unexpectedly returned a Promise");
 		return result
 			.map(entry => (typeof entry === "function" ? entry() : entry))
 			.filter((m): m is CustomMessage => m?.role === "custom" && m.customType === NUDGE_TYPE);

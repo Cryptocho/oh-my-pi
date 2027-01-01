@@ -961,8 +961,8 @@ describe("reportPromptResult", () => {
 	});
 
 	test.each([
-		["custom aside does not start work", false, false],
-		["custom aside starts work", false, true],
+		["custom send does not start work", false, false],
+		["triggered custom send starts work", false, true],
 		["user send starts work", true, true],
 		["user send rejects", true, false],
 	] as const)("prompt_result follows the extension outcome: %s", async (_name, userSend, startsTurn) => {
@@ -980,7 +980,7 @@ describe("reportPromptResult", () => {
 		const ticket = results.begin("extension");
 		const tracked = tracker.watchPrompt(() => {
 			if (userSend) actions.sendUserMessage("start work");
-			else actions.sendMessage({ ...custom, attribution: "agent" }, { deliverAs: "aside" });
+			else actions.sendMessage({ ...custom, attribution: "agent" }, { triggerTurn: true });
 			return Promise.resolve(false);
 		});
 		reportPromptResult({
@@ -1055,7 +1055,7 @@ test("a no-turn extension send outside a prompt scope does not leak a rejection"
 	const onUnhandled = (reason: unknown) => unhandled.push(reason);
 	process.on("unhandledRejection", onUnhandled);
 	try {
-		actions.sendMessage({ ...custom, attribution: "agent" }, { deliverAs: "aside" });
+		actions.sendMessage({ ...custom, attribution: "agent" }, { triggerTurn: true });
 		await flushFrames();
 	} finally {
 		process.off("unhandledRejection", onUnhandled);

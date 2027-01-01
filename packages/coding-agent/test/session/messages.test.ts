@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { type AgentMessage, filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { LiveSteeringChannel } from "@oh-my-pi/pi-agent-core/live-steering";
+import type { AssistantMessage, ImageContent, Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import {
@@ -77,8 +78,10 @@ const assistantTypes = (messages: Message[]) => blockTypes(messages.find(entry =
 const userTypes = (messages: Message[]) => blockTypes(messages.find(entry => entry.role === "user"));
 
 describe("convertToLlm", () => {
-	it("sends custom messages as developer turns and incoming agent messages as agent-authored user turns", () => {
-		const [autoSkill, otherCustom, incoming] = convertToLlm([
+	it("keeps ordinary custom messages as developer turns and projects Advisor cards as agent-authored user turns", () => {
+		const advice = '<advisory severity="nit" guidance="weigh, don\'t blindly obey">Check the retry.</advisory>';
+		const advisor = customMessage("advisor", "agent", {}, advice);
+		const [autoSkill, otherCustom, incoming, advisorProjection] = convertToLlm([
 			customMessage(SKILL_PROMPT_MESSAGE_TYPE, "agent"),
 			customMessage("extension-note", "user"),
 			{
@@ -90,9 +93,50 @@ describe("convertToLlm", () => {
 				attribution: "agent",
 				timestamp: 1,
 			},
+			advisor,
 		]);
 		expect([autoSkill?.role, otherCustom?.role]).toEqual(["developer", "developer"]);
 		expect(incoming).toMatchObject({ role: "user", attribution: "agent" });
+		expect(advisorProjection).toEqual({
+			role: "user",
+			content: [{ type: "text", text: advice }],
+			attribution: "agent",
+			timestamp: advisor.timestamp,
+		});
+		expect(advisor).toMatchObject({ role: "custom", customType: "advisor", content: advice, attribution: "agent" });
+	});
+
+	it("keeps Advisor cards live-steerable before later user steering", async () => {
+		const advice = '<advisory severity="nit" guidance="weigh, don\'t blindly obey">Check the retry.</advisory>';
+		const advisor = customMessage("advisor", "agent", {}, advice);
+		const userSteer = userMessage("Please change the retry.", 2);
+		const queue: AgentMessage[] = [advisor, userSteer];
+		const live = new LiveSteeringChannel({
+			wait: async () => {},
+			take: async () => queue.splice(0, 1),
+			toProvider: async messages => {
+				const converted = convertToLlm(messages);
+				return converted.every(message => message.role === "user") ? (converted as UserMessage[]) : undefined;
+			},
+		});
+		const signal = new AbortController().signal;
+
+		const advisorClaim = await live.claim(signal);
+		expect(advisorClaim?.messages).toEqual([
+			{
+				role: "user",
+				content: [{ type: "text", text: advice }],
+				attribution: "agent",
+				timestamp: advisor.timestamp,
+			},
+		]);
+		advisorClaim?.accept();
+
+		const userClaim = await live.claim(signal);
+		expect(userClaim?.messages).toEqual([expect.objectContaining({ role: "user", attribution: "user" })]);
+		userClaim?.accept();
+		expect(live.accepted).toEqual([advisor, userSteer]);
+		expect(live.deferred).toEqual([]);
 	});
 
 	it("projects structured skill steering with images using the current secret registration", () => {

@@ -139,7 +139,7 @@ describe("custom message excludeFromContext", () => {
 		it("never starts a turn for a row the model would not see", async () => {
 			const { session, contexts, rows } = start();
 			expect(await session.sendCustomMessage(row, { triggerTurn: true })).toBe(false);
-			expect(await session.sendCustomMessage(row, { deliverAs: "aside" })).toBe(false);
+			expect(await session.sendCustomMessage(row, { deliverAs: "steer" })).toBe(false);
 			await session.waitForIdle();
 
 			expect(contexts).toHaveLength(0);

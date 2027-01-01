@@ -447,6 +447,15 @@ function editableUserText(message: Extract<AgentMessage, { role: "user" }>): str
 		.join("");
 }
 
+function customMessageText(message: CustomMessage | HookMessage): string {
+	return typeof message.content === "string"
+		? message.content
+		: message.content
+				.filter(part => part.type === "text")
+				.map(part => (part.type === "text" ? part.text : ""))
+				.join("\n");
+}
+
 function rewindTargetKind(message: AgentMessage): RemoteRewindPoint["targetKind"] {
 	if (message.role === "user") return "user";
 	if (message.role === "assistant") return "assistant";
@@ -479,14 +488,12 @@ function displayText(
 	obfuscator?: SecretObfuscator,
 ): string {
 	if (message.role === "user") return userDisplayText(message);
+	if (message.role === "custom" && message.customType === "advisor") {
+		const content = customMessageText(message);
+		return content ? `[advisor] ${content}` : "[advisor]";
+	}
 	if (message.role === "custom" && message.excludeFromContext && message.display !== false) {
-		const content =
-			typeof message.content === "string"
-				? message.content
-				: message.content
-						.filter(part => part.type === "text")
-						.map(part => (part.type === "text" ? part.text : ""))
-						.join("\n");
+		const content = customMessageText(message);
 		return content ? `[${message.customType}] ${content}` : `[${message.customType}]`;
 	}
 	const text = formatSessionHistoryMarkdown([message], {

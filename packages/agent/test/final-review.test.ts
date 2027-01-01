@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { agentLoop, AgentLoopError } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -179,15 +179,20 @@ function makeLoop(
 		streamText?: boolean;
 		endWithResult?: boolean;
 		onTurnEnd?: (messages: AgentMessage[]) => void;
+		getBoundaryMessages?: AgentLoopConfig["getBoundaryMessages"];
+		steering?: AgentMessage[];
 	} = {},
 ) {
 	const model = createMockModel({ responses: [] }).model;
 	const contexts: Context[] = [];
+	const steering = options.steering ?? [];
 	const context: AgentContext = { systemPrompt: ["system"], messages: [], tools: options.tools };
 	const config: AgentLoopConfig = {
 		model,
 		convertToLlm: toLlm,
 		finalReview,
+		getSteeringMessages: async () => steering.splice(0),
+		...(options.getBoundaryMessages ? { getBoundaryMessages: options.getBoundaryMessages } : {}),
 		...(options.onTurnEnd ? { onTurnEnd: messages => options.onTurnEnd?.(messages) } : {}),
 	};
 	const stream = agentLoop(
@@ -232,30 +237,21 @@ describe("final candidate publication review", () => {
 		expect(deltas).toEqual([...text]);
 	});
 
-	it("withholds rejected streamed text and delivers private feedback only to the correction request", async () => {
-		const feedback = [
-			{
-				...createUserMessage("private correction"),
-				synthetic: true,
-				attribution: "agent" as const,
-			},
-		];
+	it("withholds rejected streamed text and retries through ordinary steering", async () => {
+		const correction = { ...createUserMessage("advisor correction"), attribution: "agent" as const };
 		const candidates: AssistantMessage[] = [];
 		const reviewContexts: AgentMessage[][] = [];
-		const discarded: { candidate: AssistantMessage; retryingWithFeedback: boolean }[] = [];
+		const discarded: AssistantMessage[] = [];
 		const turnEnds: AgentMessage[][] = [];
-		const feedbackDelivered: AgentMessage[][] = [];
+		const steering: AgentMessage[] = [];
 		const finalReview: AgentFinalReview = {
 			enabled: () => true,
 			async review(messages, candidate) {
 				candidates.push(candidate);
 				reviewContexts.push(messages);
-				return candidates.length === 1 ? feedback : undefined;
+				if (candidates.length === 1) steering.push(correction);
 			},
-			onFeedback: delivered => {
-				feedbackDelivered.push(delivered);
-			},
-			onDiscard: (candidate, retryingWithFeedback) => discarded.push({ candidate, retryingWithFeedback }),
+			onDiscard: candidate => discarded.push(candidate),
 		};
 		const responses = [
 			createAssistantMessage([{ type: "text", text: "draft secret" }]),
@@ -264,6 +260,7 @@ describe("final candidate publication review", () => {
 		const loop = makeLoop(responses, finalReview, {
 			streamText: true,
 			onTurnEnd: messages => turnEnds.push(messages),
+			steering,
 		});
 		const eventsPromise = collectEvents(loop.stream);
 		const events = await eventsPromise;
@@ -280,23 +277,101 @@ describe("final candidate publication review", () => {
 			),
 		).toBe(true);
 		expect(candidates.map(assistantText)).toEqual(["draft secret", "approved answer"]);
-		expect(discarded).toEqual([{ candidate: candidates[0], retryingWithFeedback: true }]);
-		expect(feedbackDelivered).toHaveLength(1);
-		expect(feedbackDelivered[0]).toBe(feedback);
+		expect(discarded).toEqual([candidates[0]]);
 		expect(loop.contexts).toHaveLength(2);
-		expect(loop.contexts[1]?.messages.at(-1)).toMatchObject({ role: "user", content: "private correction" });
+		expect(loop.contexts[1]?.messages.at(-1)).toMatchObject({ role: "user", content: "advisor correction" });
 		expect(reviewContexts[1]?.some(message => assistantText(message).includes("draft secret"))).toBe(false);
 		expect(
-			reviewContexts[1]?.some(message => message.role === "user" && message.content === "private correction"),
-		).toBe(false);
+			reviewContexts[1]?.some(message => message.role === "user" && message.content === "advisor correction"),
+		).toBe(true);
 		expect(turnEnds).toHaveLength(1);
 		expect(turnEnds[0]?.some(message => assistantText(message).includes("draft secret"))).toBe(false);
 	});
 
-	it("does not replay delivered feedback through later tool rounds", async () => {
-		const feedback = [
-			{ ...createUserMessage("one-shot correction"), synthetic: true, attribution: "agent" as const },
-		];
+	it("polls stop-boundary messages before publishing a reviewed candidate", async () => {
+		const correction = { ...createUserMessage("boundary correction"), attribution: "agent" as const };
+		const candidates: AssistantMessage[] = [];
+		const discarded: AssistantMessage[] = [];
+		let correctionReady = false;
+		const finalReview: AgentFinalReview = {
+			enabled: () => true,
+			async review(_messages, candidate) {
+				candidates.push(candidate);
+				if (candidates.length === 1) correctionReady = true;
+			},
+			onDiscard: candidate => discarded.push(candidate),
+		};
+		const phases: string[] = [];
+		const loop = makeLoop(
+			[
+				createAssistantMessage([{ type: "text", text: "stale boundary candidate" }]),
+				createAssistantMessage([{ type: "text", text: "accepted after boundary steer" }]),
+			],
+			finalReview,
+			{
+				getBoundaryMessages: async phase => {
+					phases.push(phase);
+					if (phase !== "stop" || !correctionReady) return [];
+					correctionReady = false;
+					return [correction];
+				},
+			},
+		);
+		const events = await collectEvents(loop.stream);
+
+		expect(phases).toContain("stop");
+		expect(JSON.stringify(events)).not.toContain("stale boundary candidate");
+		expect(discarded).toEqual([candidates[0]]);
+		expect(loop.contexts[1]?.messages.at(-1)).toMatchObject({ role: "user", content: "boundary correction" });
+		expect(candidates.map(assistantText)).toEqual(["stale boundary candidate", "accepted after boundary steer"]);
+	});
+
+	it("includes provider-accepted live steering in review evidence without changing provider context", async () => {
+		const accepted = createUserMessage("new user instruction");
+		const steering: AgentMessage[] = [];
+		const reviewMessages: AgentMessage[][] = [];
+		const providerContexts: Context[] = [];
+		const finalReview: AgentFinalReview = {
+			enabled: () => true,
+			async review(messages) {
+				reviewMessages.push([...messages]);
+			},
+		};
+		const model = createMockModel({ responses: [] }).model;
+		const config: AgentLoopConfig = {
+			model,
+			convertToLlm: toLlm,
+			finalReview,
+			getSteeringMessages: async () => steering.splice(0),
+			waitForSteeringMessages: async () => {},
+		};
+		let calls = 0;
+		const stream = agentLoop(
+			[createUserMessage("existing conversation")],
+			{ systemPrompt: ["system"], messages: [] },
+			config,
+			undefined,
+			async (_requestedModel, context, options) => {
+				providerContexts.push(context);
+				if (calls++ === 0) {
+					steering.push(accepted);
+					const claim = await options?.liveSteering?.claim(new AbortController().signal);
+					claim?.accept();
+				}
+				return responseStream(createAssistantMessage([{ type: "text", text: `answer ${calls}` }]));
+			},
+		);
+		await collectEvents(stream);
+
+		const hasAccepted = (messages: readonly AgentMessage[]) =>
+			messages.filter(message => message.role === "user" && message.content === "new user instruction").length;
+		expect({ calls, reviewCount: reviewMessages.length }).toEqual({ calls: 2, reviewCount: 2 });
+		expect(reviewMessages.map(hasAccepted)).toEqual([1, 1]);
+		expect(hasAccepted(providerContexts[0]!.messages)).toBe(0);
+		expect(hasAccepted(providerContexts[1]!.messages)).toBe(1);
+	});
+
+	it("records an ordinary steering correction once across later tool rounds", async () => {
 		const schema = type({});
 		let toolExecutions = 0;
 		const work: AgentTool<typeof schema> = {
@@ -310,16 +385,12 @@ describe("final candidate publication review", () => {
 			},
 		};
 		let reviewed = 0;
-		let feedbackDeliveries = 0;
+		const steering: AgentMessage[] = [];
 		const finalReview: AgentFinalReview = {
 			enabled: () => true,
 			async review() {
 				reviewed++;
-				return reviewed === 1 ? feedback : undefined;
-			},
-			onFeedback: delivered => {
-				expect(delivered).toBe(feedback);
-				feedbackDeliveries++;
+				if (reviewed === 1) steering.push({ ...createUserMessage("one-shot correction"), attribution: "agent" });
 			},
 		};
 		const loop = makeLoop(
@@ -329,12 +400,11 @@ describe("final candidate publication review", () => {
 				createAssistantMessage([{ type: "text", text: "corrected after tool" }]),
 			],
 			finalReview,
-			{ tools: [work] },
+			{ tools: [work], steering },
 		);
 		const events = await collectEvents(loop.stream);
 
 		expect(toolExecutions).toBe(1);
-		expect(feedbackDeliveries).toBe(1);
 		expect(loop.contexts).toHaveLength(3);
 		expect(
 			loop.contexts[1]?.messages.some(
@@ -345,7 +415,12 @@ describe("final candidate publication review", () => {
 			loop.contexts[2]?.messages.some(
 				message => message.role === "user" && message.content === "one-shot correction",
 			),
-		).toBe(false);
+		).toBe(true);
+		expect(
+			loop.contexts[2]?.messages.filter(
+				message => message.role === "user" && message.content === "one-shot correction",
+			),
+		).toHaveLength(1);
 		expect(JSON.stringify(events)).not.toContain("first draft");
 	});
 
@@ -405,11 +480,12 @@ describe("final candidate publication review", () => {
 	it("gates provider end(result) candidates without leaking or duplicating them", async () => {
 		const reviewed: AssistantMessage[] = [];
 		const discarded: AssistantMessage[] = [];
+		const steering: AgentMessage[] = [];
 		const finalReview: AgentFinalReview = {
 			enabled: () => true,
 			async review(_messages, candidate) {
 				reviewed.push(candidate);
-				return reviewed.length === 1 ? [createUserMessage("rewrite")] : undefined;
+				if (reviewed.length === 1) steering.push(createUserMessage("rewrite"));
 			},
 			onDiscard: candidate => discarded.push(candidate),
 		};
@@ -419,7 +495,7 @@ describe("final candidate publication review", () => {
 				createAssistantMessage([{ type: "text", text: "end-result accepted" }]),
 			],
 			finalReview,
-			{ endWithResult: true },
+			{ endWithResult: true, steering },
 		);
 		const events = await collectEvents(loop.stream);
 
@@ -657,7 +733,7 @@ describe("final candidate publication review", () => {
 	it("drops a reviewed candidate when fresh steering arrives before publication", async () => {
 		let queued = false;
 		const guidance = { ...createUserMessage("new guidance"), synthetic: true, attribution: "agent" as const };
-		const discarded: { candidate: AssistantMessage; retryingWithFeedback: boolean }[] = [];
+		const discarded: AssistantMessage[] = [];
 		const reviewed: AssistantMessage[] = [];
 		const finalReview: AgentFinalReview = {
 			enabled: () => true,
@@ -666,7 +742,7 @@ describe("final candidate publication review", () => {
 				if (reviewed.length === 1) queued = true;
 				return undefined;
 			},
-			onDiscard: (candidate, retryingWithFeedback) => discarded.push({ candidate, retryingWithFeedback }),
+			onDiscard: candidate => discarded.push(candidate),
 		};
 		const model = createMockModel({ responses: [] }).model;
 		const contexts: Context[] = [];
@@ -700,7 +776,7 @@ describe("final candidate publication review", () => {
 		const events = await collectEvents(stream);
 
 		expect(JSON.stringify(events)).not.toContain("stale candidate");
-		expect(discarded).toEqual([{ candidate: reviewed[0], retryingWithFeedback: false }]);
+		expect(discarded).toEqual([reviewed[0]]);
 		expect(contexts[1]?.messages.some(message => message.role === "user" && message.content === "new guidance")).toBe(
 			true,
 		);
@@ -749,30 +825,28 @@ describe("final candidate publication review", () => {
 		).toBe(true);
 	});
 
-	it("fails closed after bounded repeated rejections", async () => {
-		const discarded: { candidate: AssistantMessage; retryingWithFeedback: boolean }[] = [];
+	it("publishes the reviewed candidate when the gate does not steer", async () => {
+		const discarded: AssistantMessage[] = [];
+		let reviews = 0;
 		const finalReview: AgentFinalReview = {
 			enabled: () => true,
 			async review() {
-				return [createUserMessage("revise again")];
+				reviews++;
 			},
-			onDiscard: (candidate, retryingWithFeedback) => discarded.push({ candidate, retryingWithFeedback }),
+			onDiscard: candidate => discarded.push(candidate),
 		};
-		const responses = Array.from({ length: 4 }, (_, index) =>
-			createAssistantMessage([{ type: "text", text: `draft ${index}` }]),
+		const loop = makeLoop(
+			[createAssistantMessage([{ type: "text", text: "approved without correction" }])],
+			finalReview,
 		);
-		const loop = makeLoop(responses, finalReview);
-		const events: AgentEvent[] = [];
-		let error: unknown;
-		try {
-			for await (const event of loop.stream) events.push(event);
-		} catch (caught) {
-			error = caught;
-		}
+		const events = await collectEvents(loop.stream);
 
-		expect(error).toBeInstanceOf(AgentLoopError);
-		expect(discarded).toHaveLength(4);
-		expect(discarded.map(entry => entry.retryingWithFeedback)).toEqual([true, true, true, false]);
-		expect(JSON.stringify(events)).not.toContain("draft ");
+		expect(reviews).toBe(1);
+		expect(discarded).toEqual([]);
+		expect(
+			events.some(
+				event => event.type === "message_end" && assistantText(event.message) === "approved without correction",
+			),
+		).toBe(true);
 	});
 });

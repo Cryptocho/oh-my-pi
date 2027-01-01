@@ -58,7 +58,7 @@ export function defaultWaveHoldMs(runMs: number): number {
 /** Evicted job ids remembered for {@link AsyncJobManager.getEvictedJob}; the oldest go first. */
 const EVICTED_JOB_LIMIT = 256;
 /**
- * Extra delay after an `async-result` delivery settles (its `ASIDE_MESSAGE_COMMIT`
+ * Extra delay after an `async-result` delivery settles (its `BOUNDARY_MESSAGE_COMMIT`
  * hook fires, resolving `enqueueWithReceipt()`) before retained artifacts are
  * removed. The commit hook fires when the follow-up is inserted into the
  * transcript, not after the model's next provider call has actually read it —
@@ -1604,7 +1604,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * window, and deleting the retained directory before that receipt
 	 * settles would advertise an `agent://` URL whose backing files are
 	 * already gone.
-	 * The receipt itself resolves at `ASIDE_MESSAGE_COMMIT` — when the
+	 * The receipt itself resolves at `BOUNDARY_MESSAGE_COMMIT` — when the
 	 * follow-up is inserted into the transcript, but *before* the next
 	 * provider call that actually shows it to the model (agent-loop fires
 	 * the commit hook, then starts the call). Running cleanup immediately

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
 	type AgentMessage,
-	ASIDE_MESSAGE_COMMIT,
-	ASIDE_MESSAGE_DISCARD,
-	type CommittableAsideMessage,
+	BOUNDARY_MESSAGE_COMMIT,
+	BOUNDARY_MESSAGE_DISCARD,
+	type CommittableBoundaryMessage,
 } from "@oh-my-pi/pi-agent-core";
 import { type AsyncJob, AsyncJobManager, type AsyncJobType } from "@oh-my-pi/pi-coding-agent/async";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -100,12 +100,12 @@ describe("async result yield queue delivery", () => {
 	function streamingReceipt() {
 		const harness = createHarness(true);
 		const receipt = harness.queue.enqueueWithReceipt<AsyncEntry>("async-result", { jobId: "r", result: "done" });
-		const message = harness.queue.drainLazy()[0]?.() as CommittableAsideMessage | undefined;
-		if (!message) throw new Error("Expected a lazy aside");
+		const message = harness.queue.drainLazy()[0]?.() as CommittableBoundaryMessage | undefined;
+		if (!message) throw new Error("Expected a lazy boundary message");
 		return { receipt, message };
 	}
 
-	test("holds a streaming receipt until the aside enters live context", async () => {
+	test("holds a streaming receipt until the boundary message enters live context", async () => {
 		const { receipt, message } = streamingReceipt();
 		let delivered = false;
 		void receipt.then(() => {
@@ -113,14 +113,14 @@ describe("async result yield queue delivery", () => {
 		});
 		await Promise.resolve();
 		expect(delivered).toBe(false);
-		message[ASIDE_MESSAGE_COMMIT]?.();
+		message[BOUNDARY_MESSAGE_COMMIT]?.();
 		await receipt;
 		expect(delivered).toBe(true);
 	});
 
-	test("rejects a streaming receipt when the agent discards its aside", async () => {
+	test("rejects a streaming receipt when the agent discards its boundary message", async () => {
 		const { receipt, message } = streamingReceipt();
-		message[ASIDE_MESSAGE_DISCARD]?.(new Error("deadline expired"));
+		message[BOUNDARY_MESSAGE_DISCARD]?.(new Error("deadline expired"));
 		await expect(receipt).rejects.toThrow("deadline expired");
 	});
 });

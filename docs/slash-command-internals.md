@@ -167,7 +167,7 @@ After that boundary, `AgentSession.prompt(...)` processes slash input in this or
    Applied after slash/custom processing.
 4. **Delivery**
    - idle: prompt is sent immediately to agent
-   - streaming: prompt is queued according to `streamingBehavior` (`steer`, `followUp`, or `aside`)
+   - streaming: prompt is queued according to `streamingBehavior` (`steer` or `followUp`)
 
 `runCommands: false` skips MCP prompt commands but still expands file commands and prompt templates. `expandPromptTemplates: false` bypasses all four expansion stages. Normal user prompts then undergo model-mention expansion and magic-keyword matching; synthetic prompts do not trigger magic notices.
 
@@ -224,7 +224,6 @@ TUI and ACP/RPC dispatch the shared built-in registry before `session.prompt(...
 - then requires `streamingBehavior`:
    - `"steer"` -> queue interrupt message (`agent.steer`)
    - `"followUp"` -> queue post-turn message (`agent.followUp`)
-   - `"aside"` -> inject at the next step boundary without interrupting an in-flight tool batch (a running interruptible `wait` ends)
 - if `streamingBehavior` is omitted, prompt throws an error
 
 ### Important command-specific streaming behavior

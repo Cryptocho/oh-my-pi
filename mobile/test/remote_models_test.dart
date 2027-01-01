@@ -38,12 +38,13 @@ void main() {
       'seq': 4,
       'blocks': const [],
       'rights': {'mode': 'control'},
-      'status': {'sessionId': 'session-1'},
+      'status': {'sessionId': 'session-1', 'steeringTarget': 'aside'},
     });
     expect(oldHost.imagineModeEnabled, isNull);
     expect(oldHost.goal, isNull);
     expect(oldHost.status.sessionTokens, isNull);
     expect(oldHost.status.subagentTokens, isNull);
+    expect(oldHost.status.toJson().containsKey('steeringTarget'), isFalse);
   });
 
   test(

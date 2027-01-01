@@ -106,7 +106,6 @@ import {
 	cfgMotionResolved,
 	cfgPasteAutoFileThreshold,
 	cfgPasteLargeMenuThreshold,
-	cfgSteeringTarget,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
 	isContinueShortcut,
@@ -1921,22 +1920,6 @@ export class InputController {
 				// Enter already cleared the editor synchronously. A later clear here
 				// can erase the tail of an unbracketed paste arriving after Enter.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				// `steeringTarget: aside`: answer plain messages in the run's side conversation,
-				// then steer main only with what the side answer marks necessary.
-				if (
-					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
-					submittedMode !== "loop" &&
-					!inputAudios?.length &&
-					!text.startsWith("/") &&
-					!isCommandDraft(text, richText) &&
-					(await this.ctx.askBtwWhileWorking({
-						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
-						images,
-						draft: { text, richText, imageLinks: inputImageLinks },
-					}))
-				) {
-					return;
-				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to

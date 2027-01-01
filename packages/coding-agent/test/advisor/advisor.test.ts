@@ -31,18 +31,14 @@ import {
 	deriveAdvisorTelemetry,
 	formatAdvisorBatchContent,
 	formatAdvisorContextPrompt,
-	isAdvisorInterruptImmuneTurnActive,
 	isAdvisorTranscriptName,
-	isInterruptingSeverity,
 	quarantineAdvisorUnsafeOutput,
-	resolveAdvisorDeliveryChannel,
 } from "../../src/advisor";
 import { Settings } from "../../src/config/settings";
 import { obfuscateMessages } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import { getOpenAiRemoteCompactionPayload } from "../../src/session/session-context";
 import { formatSessionHistoryMarkdown } from "../../src/session/session-history-format";
-import { YieldQueue } from "../../src/session/yield-queue";
 import { type ImageDescriptionDeps, ImageDescriptions } from "../../src/utils/image-vision-fallback";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -465,63 +461,6 @@ describe("advisor", () => {
 		expect(formatAdvisorContextPrompt([])).toBeUndefined();
 	});
 
-	describe("advisor yield-queue dispatcher", () => {
-		function queue(onSchedule = () => {}) {
-			const injected: AgentMessage[] = [];
-			const yq = new YieldQueue({
-				isStreaming: () => false,
-				injectIdle: async messages => {
-					injected.push(...messages);
-				},
-				scheduleIdleFlush: onSchedule,
-			});
-			const build = (entries: unknown[]) => (entries.length === 0 ? null : ({ role: "custom" } as AgentMessage));
-			yq.register<{ note: string }>("normal", { build });
-			return { yq, injected, build };
-		}
-
-		it("batches advice notes into one custom message", async () => {
-			const { yq, injected } = queue();
-			yq.register<AdvisorNote>("advisor", {
-				build: entries =>
-					({
-						role: "custom",
-						customType: "advisor",
-						display: true,
-						attribution: "agent",
-						timestamp: 1,
-						content: formatAdvisorBatchContent(entries),
-					}) as AgentMessage,
-			});
-			yq.enqueue("advisor", { note: "first note" });
-			yq.enqueue("advisor", { note: "second note", severity: "blocker" });
-			await yq.flush("idle");
-
-			expect(injected).toHaveLength(1);
-			expect(injected[0]).toMatchObject({ role: "custom", customType: "advisor", display: true });
-			const content = (injected[0] as { content: string }).content;
-			expect(content).toContain("first note");
-			expect(content).toContain('severity="blocker"');
-			expect(content).toContain("second note");
-		});
-
-		it("skipIdleFlush prevents idle scheduling and clear(kind) drops only that kind", () => {
-			let scheduled = 0;
-			const { yq, build } = queue(() => {
-				scheduled++;
-			});
-			yq.register<{ note: string }>("advisor", { build, skipIdleFlush: true });
-			yq.enqueue("advisor", { note: "stale advice" });
-			expect(scheduled).toBe(0);
-			yq.enqueue("normal", { note: "keep me" });
-			expect(scheduled).toBe(1);
-
-			yq.clear("advisor");
-			expect(yq.has("advisor")).toBe(false);
-			expect(yq.has("normal")).toBe(true);
-		});
-	});
-
 	describe("AdviseTool", () => {
 		it("dedupes delivered notes until reset, forwarding only strict escalations", async () => {
 			const { tool, delivered, say } = adviseHarness();
@@ -547,14 +486,14 @@ describe("advisor", () => {
 		it("immediately reports WIP findings to the host for safe routing", async () => {
 			const { tool, delivered, say } = adviseHarness();
 			const note = "The result still needs a focused regression test.";
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			expect(await say(note)).toContain("Delivered.");
 			expect(delivered).toEqual([{ note, severity: "concern" }]);
 		});
 
 		it("applies the same per-update budget to WIP findings while exempting blockers", async () => {
 			const { tool, notes, say } = adviseHarness(1);
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			expect(await say("First mid-turn concern.")).toContain("Delivered.");
 			expect(await say("Second mid-turn concern.")).toContain("budget");
 			expect(await say("The write path is broken.", "blocker")).toContain("Delivered.");
@@ -563,7 +502,7 @@ describe("advisor", () => {
 
 		it("does not let a suppressed phrase burn the WIP update budget", async () => {
 			const { tool, notes, say } = adviseHarness(1);
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			expect(await say("Stop.")).toContain("nothing actionable");
 			await say("The migration drops the users table without a backup.");
 			expect(notes()).toEqual(["The migration drops the users table without a backup."]);
@@ -571,7 +510,7 @@ describe("advisor", () => {
 
 		it("rate-limits live over-budget notes, including escalations past a delivered nit", async () => {
 			const { tool, delivered, say } = adviseHarness(1);
-			tool.beginUpdate(false);
+			tool.beginUpdate();
 			expect(await say("First live nit.", "nit")).toContain("Delivered.");
 			for (const note of ["Second distinct live concern.", "Third distinct live concern."]) {
 				const text = await say(note);
@@ -585,12 +524,12 @@ describe("advisor", () => {
 		it("delivers a blocker escalation of an already routed note", async () => {
 			const { tool, delivered, say } = adviseHarness(1);
 			const escalated = { note: "THE MIGRATION DROPS THE USERS TABLE WITHOUT A BACKUP!", severity: "blocker" };
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			await say("The migration drops the users table without a backup.");
 			expect(delivered).toEqual([
 				{ note: "The migration drops the users table without a backup.", severity: "concern" },
 			]);
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			await say(escalated.note, "blocker");
 			expect(delivered).toEqual([
 				{ note: "The migration drops the users table without a backup.", severity: "concern" },
@@ -598,21 +537,12 @@ describe("advisor", () => {
 			]);
 		});
 
-		it("keeps flushDeferredNotes as a harmless compatibility hook", async () => {
-			const { tool, delivered, say } = adviseHarness();
-			tool.beginUpdate(true);
-			await say("Finding sent for host routing.", "nit");
-			tool.flushDeferredNotes();
-			expect(delivered).toEqual([{ note: "Finding sent for host routing.", severity: "nit" }]);
-		});
-
 		it("resetDeliveredNotes allows a discarded delivery to be raised in a fresh conversation", async () => {
 			const { tool, notes, say } = adviseHarness(1);
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			await say("Finding from the old conversation.");
 			expect(notes()).toEqual(["Finding from the old conversation."]);
 			tool.resetDeliveredNotes();
-			tool.flushDeferredNotes();
 			await say("Finding after reset.");
 			expect(notes()).toEqual(["Finding from the old conversation.", "Finding after reset."]);
 		});
@@ -624,9 +554,9 @@ describe("advisor", () => {
 				delivered.push(note);
 				if (releaseIfDropped) releases.set(note, releaseIfDropped);
 			});
-			tool.beginUpdate(true, 1, "decision-1");
+			tool.beginUpdate(1, "decision-1");
 			await tool.execute("tc-1", { note: "First dropped finding." });
-			tool.beginUpdate(false, 2, "decision-2");
+			tool.beginUpdate(2, "decision-2");
 			releases.get("First dropped finding.")?.();
 			await tool.execute("tc-2", { note: "First dropped finding." });
 			await tool.execute("tc-3", { note: "Finding escalated after delivery.", severity: "concern" });
@@ -651,7 +581,7 @@ describe("advisor", () => {
 				undefined,
 				(reason, severity, traceId) => outcomes.push({ reason, severity, traceId }),
 			);
-			tool.beginUpdate(true, 3, "decision-3");
+			tool.beginUpdate(3, "decision-3");
 			await tool.execute("tc-noise", { note: "Stop.", severity: "concern" });
 			await tool.execute(
 				"tc-cancelled",
@@ -666,7 +596,7 @@ describe("advisor", () => {
 
 		it("emits and admits nothing from a cancelled review", async () => {
 			const { tool, notes, say } = adviseHarness();
-			tool.beginUpdate(false);
+			tool.beginUpdate();
 			await say("Stale finding.", "blocker", AbortSignal.abort());
 			expect(notes()).toEqual([]);
 			await say("Stale finding.", "blocker");
@@ -744,29 +674,7 @@ describe("advisor", () => {
 		});
 	});
 
-	describe("advice delivery policy", () => {
-		it("interrupts on concern and blocker, queues a plain nit", () => {
-			expect([undefined, "nit", "concern", "blocker"].map(s => isInterruptingSeverity(s as never))).toEqual([
-				false,
-				false,
-				true,
-				true,
-			]);
-		});
-
-		it.each([
-			[4, undefined, 2, false],
-			[4, 5, 0, false],
-			[4, 5, 2, true],
-			[6, 5, 2, true],
-			[7, 5, 2, false],
-		])(
-			"immune fence: completed %p, start %p, window %p → %p",
-			(completedTurns, immuneTurnStart, immuneTurns, active) => {
-				expect(isAdvisorInterruptImmuneTurnActive({ completedTurns, immuneTurnStart, immuneTurns })).toBe(active);
-			},
-		);
-
+	describe("advisor message formatting", () => {
 		it("wraps each note in an advisory tag with severity and named-advisor attributes, escaping values", () => {
 			const content = formatAdvisorBatchContent([
 				{ note: "first note" },
@@ -3320,74 +3228,6 @@ describe("advisor", () => {
 			const signal = await entered.promise;
 			h.runtime.dispose();
 			expect(signal.aborted).toBe(true);
-		});
-	});
-
-	// `streaming` is the live agent-CORE loop (agent.state.isStreaming), not session `isStreaming`:
-	// only a running core loop consumes a steer; in the post-turn unwind (`streaming: false`) a
-	// suppressed note must preserve, never steer, or it strands and auto-resumes.
-	describe("resolveAdvisorDeliveryChannel", () => {
-		const base = {
-			continueSeverity: "concern",
-			autoResumeSuppressed: false,
-			streaming: false,
-			aborting: false,
-		} as const;
-		const terminal = { ...base, terminalAnswerNoQueuedWork: true } as const;
-		const interrupting = ["concern", "blocker"] as const;
-
-		it.each([
-			// A headless drain that forbids primary turns preserves every severity.
-			...([undefined, "nit", "concern", "blocker"] as const).map(
-				severity => [{ ...terminal, severity, continueSeverity: "nit", preserveOnly: true }, "preserve"] as const,
-			),
-			// Live headless advice keeps the normal channels until the primary finishes.
-			[{ ...base, severity: "nit", streaming: true, preserveOnly: true }, "aside"],
-			...interrupting.map(
-				severity => [{ ...base, severity, streaming: true, preserveOnly: true }, "steer"] as const,
-			),
-			// A non-interrupting note goes to the aside queue unless idle on a terminal answer.
-			[
-				{
-					...base,
-					severity: "nit",
-					continueSeverity: "nit",
-					autoResumeSuppressed: true,
-					streaming: true,
-					aborting: true,
-				},
-				"aside",
-			],
-			[{ ...base, severity: undefined, continueSeverity: "nit" }, "aside"],
-			// Concern/blocker steer when no user interrupt is in effect.
-			...interrupting.flatMap(severity =>
-				[true, false].map(
-					streaming => [{ ...base, severity, continueSeverity: "blocker", streaming }, "steer"] as const,
-				),
-			),
-			// After a terminal answer the continue threshold decides; #5628: a blocker always continues.
-			[{ ...terminal, severity: undefined, continueSeverity: "nit" }, "steer"],
-			[{ ...terminal, severity: "nit" }, "preserve"],
-			[{ ...terminal, severity: "concern" }, "steer"],
-			[{ ...terminal, severity: "concern", continueSeverity: "blocker" }, "preserve"],
-			[{ ...terminal, severity: "blocker", continueSeverity: "blocker" }, "steer"],
-			// A terminal continuation blocked by stop suppression, preserveOnly, or the cooldown stays visible.
-			[{ ...terminal, severity: "concern", autoResumeSuppressed: true }, "preserve"],
-			[{ ...terminal, severity: "concern", preserveOnly: true }, "preserve"],
-			[{ ...terminal, severity: "concern", interruptImmuneTurnActive: true }, "preserve"],
-			[{ ...terminal, severity: "blocker", interruptImmuneTurnActive: true }, "steer"],
-			// Immune turns downgrade a concern to aside but still steer a blocker (#5628).
-			[{ ...base, severity: "concern", streaming: true, interruptImmuneTurnActive: true }, "aside"],
-			[{ ...base, severity: "blocker", interruptImmuneTurnActive: true }, "steer"],
-			[{ ...base, severity: "blocker", autoResumeSuppressed: true, interruptImmuneTurnActive: true }, "preserve"],
-			// Suppressed: preserve while idle or aborting (no auto-resume), steer once streaming again.
-			...interrupting.map(severity => [{ ...base, severity, autoResumeSuppressed: true }, "preserve"] as const),
-			[{ ...base, severity: "blocker", autoResumeSuppressed: true, streaming: true, aborting: true }, "preserve"],
-			...interrupting.map(
-				severity => [{ ...base, severity, autoResumeSuppressed: true, streaming: true }, "steer"] as const,
-			),
-		] as const)("%o → %s", (input, channel) => {
-			expect(resolveAdvisorDeliveryChannel(input)).toBe(channel);
 		});
 	});
 

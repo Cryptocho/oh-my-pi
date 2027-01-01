@@ -3,12 +3,19 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockContent, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	createMockModel,
+	type MockContent,
+	type MockHandler,
+	type MockModelOptions,
+	type MockResponse,
+} from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage, fixedAdvisorTools } from "./helpers/agent-session-setup";
@@ -18,6 +25,26 @@ const ADVISE_CALL = {
 	name: "advise",
 	arguments: { note: "Check the null path before the retry.", severity: "concern" },
 } as const;
+
+function heldResponse(response: MockResponse) {
+	const reached = Promise.withResolvers<AbortSignal | undefined>();
+	const release = Promise.withResolvers<void>();
+	const handler: MockHandler = async (_context, options) => {
+		reached.resolve(options?.signal);
+		const signal = options?.signal;
+		if (signal?.aborted) return { content: [], stopReason: "aborted" };
+		if (signal) {
+			await Promise.race([
+				release.promise,
+				new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })),
+			]);
+		} else {
+			await release.promise;
+		}
+		return signal?.aborted ? { content: [], stopReason: "aborted" } : response;
+	};
+	return { handler, reached: reached.promise, release: () => release.resolve() };
+}
 
 describe("advisor advise-only turn terminates the review", () => {
 	let tempDir: TempDir;
@@ -40,9 +67,23 @@ describe("advisor advise-only turn terminates the review", () => {
 		await tempDir.remove();
 	});
 
-	function createAdvisor(advisorResponses: MockResponse[]) {
-		const primaryMock = createMockModel({ provider: "openai", responses: [{ content: ["primary complete"] }] });
-		const advisorMock = createMockModel({ provider: "openai", responses: advisorResponses });
+	function createAdvisor(
+		advisorResponses: MockResponse[],
+		primaryResponses: MockModelOptions["responses"] = [
+			{ content: ["primary draft"] },
+			{ content: ["corrected primary complete"] },
+		],
+	) {
+		const primaryMock = createMockModel({
+			provider: "openai",
+			responses: primaryResponses,
+			handler: { content: ["corrected primary complete"] },
+		});
+		const advisorMock = createMockModel({
+			provider: "openai",
+			responses: advisorResponses,
+			handler: { content: ["advisor quiet"] },
+		});
 		let readCalls = 0;
 		const readTool: AgentTool = {
 			name: "read",
@@ -56,9 +97,6 @@ describe("advisor advise-only turn terminates the review", () => {
 		};
 		const settings = Settings.isolated({
 			"advisor.syncBacklog": "1",
-			// Isolate the advisor tool loop: the concern is below this session's
-			// publication threshold, so it becomes a card rather than a revision.
-			"advisor.continueSeverity": "blocker",
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"todo.enabled": false,
@@ -67,6 +105,7 @@ describe("advisor advise-only turn terminates the review", () => {
 			agent: new Agent({
 				getApiKey: () => "test-key",
 				initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+				convertToLlm,
 				streamFn: primaryMock.stream,
 			}),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
@@ -79,7 +118,7 @@ describe("advisor advise-only turn terminates the review", () => {
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to be active");
-		return { session, advisor, advisorMock, readCalls: () => readCalls };
+		return { session, advisor, advisorMock, primaryMock, readCalls: () => readCalls };
 	}
 
 	function advisorCards(live: AgentSession): string[] {
@@ -104,22 +143,94 @@ describe("advisor advise-only turn terminates the review", () => {
 		if (investigate) content.push({ type: "toolCall", name: "read", arguments: { path: "src/retry.ts" } });
 		const responses: MockResponse[] = [{ content }];
 		if (investigate) responses.push({ content: ["Confirmed after reading."] });
-		const { session: live, advisor, advisorMock, readCalls } = createAdvisor(responses);
+		const { session: live, advisor, advisorMock, primaryMock, readCalls } = createAdvisor(responses);
 		await live.prompt("review the current update");
 		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
-		expect(advisorMock.calls).toHaveLength(investigate ? 2 : 1);
+		expect(advisorMock.calls).toHaveLength(investigate ? 3 : 2);
 		expect(readCalls()).toBe(investigate ? 1 : 0);
 		expect(advisor.state.error).toBeUndefined();
 		const results = advisor.state.messages.filter(m => m.role === "toolResult" && m.toolName === "advise");
 		expect(results).toHaveLength(noteCount);
 		expect(results.every(m => m.role === "toolResult" && !m.isError)).toBe(true);
-		if (!investigate) expect(advisor.state.messages.at(-1)).toMatchObject({ role: "toolResult", toolName: "advise" });
+		if (!investigate) expect(results.at(-1)).toMatchObject({ role: "toolResult", toolName: "advise" });
 		for (const note of notes.slice(0, noteCount)) expect(advisorCards(live).join("\n")).toContain(note);
 		const published = live.agent.state.messages.findIndex(message => message.role === "assistant");
 		const card = live.agent.state.messages.findIndex(
 			message => message.role === "custom" && message.customType === "advisor",
 		);
-		expect(card).toBeGreaterThan(published);
+		expect(card).toBeGreaterThanOrEqual(0);
+		expect(card).toBeLessThan(published);
+		expect(primaryMock.calls).toHaveLength(2);
+		for (const note of notes.slice(0, noteCount)) {
+			const correctionContext = primaryMock.calls[1]?.context.messages ?? [];
+			expect(JSON.stringify(correctionContext)).toContain(note);
+			expect(
+				correctionContext.some(
+					message =>
+						message.role === "user" &&
+						message.attribution === "agent" &&
+						JSON.stringify(message.content).includes(note),
+				),
+			).toBe(true);
+		}
+	});
+
+	it("bounds consecutive Advisor-only final corrections at three and preserves later advice", async () => {
+		const correctionNotes = ["first terminal correction", "second terminal correction", "third terminal correction"];
+		const primaryResponses = correctionNotes.map((_, index) => ({
+			content: [`primary candidate ${index + 1}`],
+		}));
+		const advisorResponses = [
+			...correctionNotes.map(note => ({
+				content: [{ ...ADVISE_CALL, arguments: { note, severity: "nit" } }],
+			})),
+			{ content: [{ ...ADVISE_CALL, arguments: { note: "fourth terminal correction", severity: "nit" } }] },
+		];
+		const { session: live, primaryMock, advisorMock } = createAdvisor(advisorResponses, primaryResponses);
+
+		await live.prompt("finish the bounded correction task");
+		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
+		await live.waitForIdle();
+
+		expect(primaryMock.calls).toHaveLength(4);
+		expect(advisorMock.calls).toHaveLength(4);
+		for (const note of correctionNotes) {
+			expect(JSON.stringify(primaryMock.calls[3]?.context.messages)).toContain(note);
+		}
+		expect(JSON.stringify(live.agent.state.messages)).toContain("fourth terminal correction");
+		expect(live.agent.state.messages.filter(message => message.role === "assistant")).toHaveLength(1);
+	});
+
+	it("interrupts an in-flight correction request with a blocker after a final-nit steer", async () => {
+		const correctionRequest = heldResponse({ content: ["stale correction candidate"] });
+		const {
+			session: live,
+			primaryMock,
+			advisorMock,
+		} = createAdvisor(
+			[
+				{
+					content: [{ ...ADVISE_CALL, arguments: { note: "first final nit", severity: "nit" } }],
+				},
+			],
+			[{ content: ["first final candidate"] }, correctionRequest.handler, { content: ["corrected after blocker"] }],
+		);
+		const run = live.prompt("review the correction").catch(() => {});
+		const activeSignal = await correctionRequest.reached;
+		expect(primaryMock.calls).toHaveLength(2);
+
+		advisorMock.push({
+			content: [{ ...ADVISE_CALL, arguments: { note: "blocker after final steer", severity: "blocker" } }],
+		});
+		await live.getAdvisorAgent()!.prompt("review the active correction request");
+		expect(activeSignal?.aborted).toBe(true);
+		await run;
+		await live.waitForIdle();
+
+		expect(primaryMock.calls).toHaveLength(3);
+		const correctionContext = JSON.stringify(primaryMock.calls[2]?.context.messages);
+		expect(correctionContext).toContain("first final nit");
+		expect(correctionContext).toContain("blocker after final steer");
 	});
 });
 

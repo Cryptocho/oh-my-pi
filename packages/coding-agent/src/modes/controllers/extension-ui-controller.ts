@@ -1760,10 +1760,7 @@ export class ExtensionUiController {
 		// A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`).
 		const startsTurn =
 			normalized.excludeFromContext !== true &&
-			(options?.triggerTurn === true ||
-				options?.deliverAs === "steer" ||
-				options?.deliverAs === "followUp" ||
-				options?.deliverAs === "aside");
+			(options?.triggerTurn === true || options?.deliverAs === "steer" || options?.deliverAs === "followUp");
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
 		this.ctx.session

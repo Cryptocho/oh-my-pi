@@ -27,8 +27,8 @@ export async function requestPermissionWithSteering<T>(
 	const arrivalSignal = host.steeringArrivalSignal();
 	const steering = new AbortController();
 	const { promise: steerPromise, resolve: resolveSteer } = Promise.withResolvers<PermissionRaceResult>();
-	// Only queued user steers supersede, and never in wait mode. Agent asides and IRC (which also abort
-	// the loop signal) keep their queue position and inject at the next batch boundary.
+	// Only queued user steers supersede, and never in wait mode. Agent-authored
+	// boundary messages and IRC keep their queue position and inject at the next batch boundary.
 	const trySupersede = (): void => {
 		if (steering.signal.aborted || host.agent.getInterruptMode() === "wait") return;
 		if (loopSignal && !loopSignal.aborted) return;

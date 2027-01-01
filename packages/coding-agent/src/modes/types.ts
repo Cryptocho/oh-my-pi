@@ -92,7 +92,6 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
-import type { BtwSpanMessage } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { TanDispatch } from "./tangents";
@@ -1106,8 +1105,6 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
-	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
-	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
 	readonly tangentFocus: string | undefined;
 	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
@@ -1125,7 +1122,7 @@ export interface InteractiveModeContext {
 	handleBtwFollowUpKey(): boolean;
 	/** The inject key (`app.btw.inject`, Alt+I): steer the main session with the completed /btw answer's `<inject>` block (`btw.inject`). */
 	handleBtwInjectKey(): boolean;
-	/** The fold key (`app.btw.fold`, Alt+S): minimize the newest mid-turn aside or /btw note, or open it again. */
+	/** The fold key (`app.btw.fold`, Alt+S): minimize the newest /btw note or open it again. */
 	handleBtwFoldKey(): boolean;
 	handleBtwBranch(
 		question: string,

@@ -70,8 +70,8 @@ import type {
 	AgentToolCallingOptions,
 	AgentToolContext,
 	AgentTurnEndContext,
-	AsideBoundary,
-	AsideMessage,
+	BoundaryMessage,
+	BoundaryPhase,
 	PrepareQueuedMessages,
 	QueuedMessageGate,
 	QueuedMessageQueue,
@@ -541,9 +541,10 @@ export class Agent {
 	#finalReview?: AgentFinalReview;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#onModelCallDispatch?: () => void;
+	#onModelCallComplete?: () => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
-	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
+	#boundaryMessageProvider?: (phase: BoundaryPhase) => BoundaryMessage[] | Promise<BoundaryMessage[]>;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
@@ -590,7 +591,7 @@ export class Agent {
 	/** Declares {@link transformAssistantMessage} never rewrites streamed tool calls; reassign alongside it. */
 	transformAssistantMessagePreservesToolCalls?: boolean;
 	/**
-	 * Hook that peeks whether interrupting IRC asides are queued for the next boundary.
+	 * Hook that peeks whether an interrupting IRC message is queued for the next boundary.
 	 */
 	hasIrcInterrupts?: AgentLoopConfig["hasIrcInterrupts"];
 	/**
@@ -598,12 +599,6 @@ export class Agent {
 	 * are queued for the next boundary.
 	 */
 	hasBackgroundCompletions?: AgentLoopConfig["hasBackgroundCompletions"];
-	/**
-	 * Hook that peeks whether a passive aside is queued for the next boundary;
-	 * ends an interruptible wait without interrupting other tools.
-	 */
-	hasQueuedAsides?: AgentLoopConfig["hasQueuedAsides"];
-
 	constructor(opts: AgentOptions = {}) {
 		this.#state = { ...this.#state, ...opts.initialState };
 		if (opts.initialState?.messages) this.#state.messages = opts.initialState.messages.slice();
@@ -1521,6 +1516,11 @@ export class Agent {
 		this.#onModelCallDispatch = fn;
 	}
 
+	/** Called once a dispatched model request and its response processing settle. */
+	setOnModelCallComplete(fn: (() => void) | undefined): void {
+		this.#onModelCallComplete = fn;
+	}
+
 	/**
 	 * Install or replace the host pre-model-call gate; pass `undefined` to
 	 * remove it. Gates are sampled when a run starts: installing the first
@@ -1544,15 +1544,13 @@ export class Agent {
 	}
 
 	/**
-	 * Provide a source of non-interrupting "aside" messages (e.g. background-job
-	 * completions, late LSP diagnostics) drained at each step boundary. Never
-	 * aborts foreground tools; an interruptible `wait` may end early through the
-	 * peek hooks. See `AgentLoopConfig.getAsideMessages`.
+	 * Provide messages drained after tool batches (`"work"`) and when the model
+	 * would otherwise stop (`"stop"`).
 	 */
-	setAsideMessageProvider(
-		fn: ((boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>) | undefined,
+	setBoundaryMessageProvider(
+		fn: ((phase: BoundaryPhase) => BoundaryMessage[] | Promise<BoundaryMessage[]>) | undefined,
 	): void {
-		this.#asideMessageProvider = fn;
+		this.#boundaryMessageProvider = fn;
 	}
 
 	emitExternalEvent(event: AgentEvent) {
@@ -2492,6 +2490,7 @@ export class Agent {
 				this.#noteDispatchedContext(context);
 				this.#onModelCallDispatch?.();
 			},
+			onModelCallComplete: () => this.#onModelCallComplete?.(),
 			getWireTools: requested => {
 				if (!requestWire) return this.#wireToolsFor(requested);
 				const wire = requestWire.wire;
@@ -2559,9 +2558,8 @@ export class Agent {
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
-			hasQueuedAsides: this.hasQueuedAsides,
 			getFollowUpMessages: signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal),
-			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
+			getBoundaryMessages: async phase => (await this.#boundaryMessageProvider?.(phase)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
 			telemetry: this.#telemetry,

@@ -28,7 +28,7 @@ import {
 	type CustomMessage,
 } from "../../session/transcript/messages";
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
-import { BtwToMain, shownInAsideCard } from "../../ui/transcript/btw-aside";
+import { BtwToMain } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
 import {
 	AsyncNotify,
@@ -169,8 +169,6 @@ function customFace(
 		return { face: () => <AsyncNotify details={details} visible={env.activityVisible} />, foldable: true };
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
-		// Its side-answer card already shows it while mounted; after a transcript rebuild, show it here again.
-		if (shownInAsideCard(message)) return undefined;
 		const content = message.content;
 		return { face: () => <BtwToMain content={content} /> };
 	}

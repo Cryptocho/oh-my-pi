@@ -66,9 +66,6 @@ import {
 	type AdvisorSeverity,
 	compareAdvisorNotes,
 	formatAdvisorBatchContent,
-	isAdvisorInterruptImmuneTurnActive,
-	meetsAdvisorSeverity,
-	resolveAdvisorDeliveryChannel,
 } from "../advisor/advise-tool";
 import {
 	type AdvisorAgent,
@@ -121,17 +118,10 @@ import {
 import type { AgentSessionEvent } from "./agent-session-events";
 import { AgentTraceRecorder } from "./agent-trace-recorder";
 import { formatAdvisorWorkingNote } from "./advisor-working-note";
-import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
-import {
-	type CustomMessage,
-	type CustomMessagePayload,
-	isUserAuthoredMessage,
-	isUserTurnInitiator,
-	replaceLiveMessages,
-} from "./messages";
+import { type CustomMessage, isUserAuthoredMessage, isUserTurnInitiator, replaceLiveMessages } from "./messages";
 import { journalCompletion } from "./model-usage-journal";
-import { isAdvisorCard, isTerminalTextAssistantAnswer, isUserAuthoredQueuedMessage } from "./queued-messages";
+import { isAdvisorCard, isUserAuthoredQueuedMessage } from "./queued-messages";
 import {
 	calculateRetryBackoffDelayMs,
 	formatRetryFallbackSelector,
@@ -146,12 +136,9 @@ import type { CompactionEntry, SessionEntry } from "./session-entries";
 import { formatSessionHistoryMarkdown } from "./session-history-format";
 import type { SessionManager } from "./session-manager";
 import { buildSessionMetadata } from "./session-metadata";
-import type { YieldQueue } from "./yield-queue";
 
 import {
-	cfgAdvisorContinueSeverity,
 	cfgAdvisorEvictStaleResults,
-	cfgAdvisorImmuneTurns,
 	cfgAdvisorMaxNotesPerUpdate,
 	cfgAdvisorReviewInterval,
 	cfgAdvisorReviewMode,
@@ -162,6 +149,7 @@ import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdvisor } from "./settings";
 
 const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
+const MAX_ADVISOR_FINAL_CORRECTION_ROUNDS = 3;
 
 /**
  * Buffer added to a sibling credential's unblock deadline before the advisor
@@ -282,7 +270,7 @@ const ADVISOR_BOUNDARY_GUIDANCE_TURNS = 50;
 
 /**
  * Last genuine user-turn initiator in the transcript. Agent-attributed
- * injections (steers, asides, internal notices) never count, so an advisor
+ * injections (steers and internal notices) never count, so an advisor
  * continuation stays attributed to the advisor until fresh user input arrives.
  * Besides plain `user` messages, user-attributed custom turn initiators count
  * too: a directly invoked `/skill:` prompt starts a genuine user turn without
@@ -465,7 +453,6 @@ interface ScheduledReview {
 
 interface FinalReview {
 	message: AssistantMessage;
-	notes: AdvisorNote[];
 	decisions: Map<string, { traceId: string; reviewed: boolean }>;
 }
 
@@ -575,21 +562,14 @@ export interface SessionAdvisorsOptions {
 	) => Context | Promise<Context>;
 }
 
-/** Options accepted when an advisor injects a primary-session message. */
-export interface AdvisorMessageDeliveryOptions {
-	triggerTurn?: boolean;
-	deliverAs?: "steer" | "followUp" | "nextTurn";
-	queueChipText?: string;
-	acceptTerminalEmptyStop?: boolean;
-}
-
 /** Session capabilities borrowed by the advisor controller. */
+export type AdvisorMessageDeliveryDisposition = "queued" | "preserved" | "dropped";
+
 export interface SessionAdvisorsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
-	yieldQueue: YieldQueue;
 	obfuscator(): SecretObfuscator | undefined;
 	/** Input-image descriptions; an advisor model that cannot see images reads them in its transcript. */
 	imageDescriptions: ImageDescriptions | undefined;
@@ -603,15 +583,14 @@ export interface SessionAdvisorsHost {
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	isDisposed(): boolean;
 	abortInProgress(): boolean;
-	clientBridge(): ClientBridge | undefined;
 	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
-	sendCustomMessage(message: CustomMessagePayload, options?: AdvisorMessageDeliveryOptions): Promise<boolean>;
+	/** Deliver a real steer, or preserve visibly when an automatic turn is not allowed. */
+	deliverAdvisorMessage(message: CustomMessage, options?: { interrupt?: boolean }): AdvisorMessageDeliveryDisposition;
 	extractQueuedAdvisorCards(): CustomMessage[];
 	dropPendingAdvisorCards(): void;
 	preserveAdvisorCard(card: CustomMessage): void;
-	hasPendingNextTurnMessages(): boolean;
 	convertToLlmForSideRequest(messages: AgentMessage[], reader: Model): Message[];
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	resolveContextPromotionTarget(
@@ -675,7 +654,6 @@ export class SessionAdvisors {
 		AdvisorNote,
 		{ traceId: string; agentId: string; deliveryId: string; releaseIfDropped?: () => void }
 	>();
-	#pendingRevision: { feedback: AgentMessage; notes: AdvisorNote[] } | undefined;
 	#advisorEnabled: boolean;
 	#advisorTools: AdvisorToolFactory | undefined;
 	#advisorGetToolContext: SessionAdvisorsOptions["getToolContext"];
@@ -710,12 +688,12 @@ export class SessionAdvisors {
 	#advisorCostSnapshotBarrier: Promise<void> | undefined;
 	#advisorAutoResumeSuppressed = false;
 	#preserveAdvisorAdvice = false;
-	#preserveTerminalYieldAdvice = false;
 	/** Routes late advice against a finished run through the boundary-flush continuation policy during unwind. */
 	#terminalUnwindActive = false;
 	#advisorPrimaryTurnsCompleted = 0;
+	#finalCorrectionUserMessage: AgentMessage | undefined;
+	#consecutiveFinalCorrections = 0;
 	#reviewedCandidate: FinalReview | undefined;
-	readonly #publishedCards = new WeakMap<AgentMessage, AdvisorNote[]>();
 	readonly #observedIrcIds = new Set<string>();
 	#pendingIrcUnits = 0;
 	/**
@@ -729,20 +707,18 @@ export class SessionAdvisors {
 	 * delegations) are reviewed normally. Fresh user input voids the mark.
 	 */
 	#advisorContinuation: { userMessage: AgentMessage | undefined } | undefined;
-	/** Collect overlapping verdicts for one revision or one post-yield card. */
+	/** Collect overlapping notes for one terminal batch. */
 	#advisorTerminalBoundaryOpen = false;
 	/** Named advisors the primary is parked on at a turn boundary; undefined when it is not parked. */
 	#catchupAdvisors: readonly string[] | undefined;
 	#catchupDepth = 0;
 	#precompactWait: AbortController | undefined;
 	#advisorBoundaryNotes: AdvisorNote[] = [];
-	/** Primary-turn count when the staleness header last shipped; `undefined`
+	/** Primary-turn count when the guidance prefix last shipped; `undefined`
 	 *  until the first merged delivery. Gates {@link ADVISOR_BOUNDARY_GUIDANCE}
 	 *  to at most once per {@link ADVISOR_BOUNDARY_GUIDANCE_TURNS} turns. */
 	#advisorBoundaryGuidanceLastTurn: number | undefined;
-	#advisorInterruptImmuneTurnStart: number | undefined;
 	#pendingAdvisorCardEvents = new Set<Promise<void>>();
-	#advisorYieldQueueUnsubscribe: (() => void) | undefined;
 
 	constructor(host: SessionAdvisorsHost, options: SessionAdvisorsOptions) {
 		this.#host = host;
@@ -766,16 +742,12 @@ export class SessionAdvisors {
 		if (this.#advisorEnabled) this.#buildAdvisorRuntime();
 	}
 
-	/** Review an unpublished answer. A single private reply rejects the draft for all advisors. */
-	async reviewFinal(
-		messages: AgentMessage[],
-		candidate: AssistantMessage,
-		signal?: AbortSignal,
-	): Promise<AgentMessage[]> {
-		if (!this.#advisors.length || signal?.aborted) return [];
+	/** Review an unpublished answer; any admitted advice steers through the real session queue. */
+	async reviewFinal(messages: AgentMessage[], candidate: AssistantMessage, signal?: AbortSignal): Promise<void> {
+		if (!this.#advisors.length || signal?.aborted) return;
+		this.#resetFinalCorrectionCount(messages);
 		this.#endFinalReview("cancelled");
-		this.#dropUndeliveredRevision();
-		const reviewed: FinalReview = { message: candidate, notes: [], decisions: new Map() };
+		const reviewed: FinalReview = { message: candidate, decisions: new Map() };
 		this.#reviewedCandidate = reviewed;
 		await this.#reviewBoundary([...messages, candidate], false, signal, true);
 		const notes = this.#takeBoundaryNotes().filter(note => {
@@ -797,47 +769,39 @@ export class SessionAdvisors {
 		) {
 			this.#recordDelivery(notes, "delivery.dropped", "interrupted");
 			this.#endFinalReview("cancelled");
-			return [];
+			return;
 		}
-		const minimum = cfgAdvisorContinueSeverity.get(this.#host.settings);
-		if (!notes.some(note => meetsAdvisorSeverity(note.severity, minimum))) {
-			// A below-threshold card may be shown only after the actual publication:
-			// a new user steer can still invalidate the candidate while the review runs.
-			reviewed.notes = notes;
-			if (notes.length) this.#publishedCards.set(candidate, notes);
-			return [];
+		if (notes.length === 0) return;
+		if (this.#consecutiveFinalCorrections >= MAX_ADVISOR_FINAL_CORRECTION_ROUNDS) {
+			// Keep the correction loop bounded. The candidate may publish, but the
+			// remaining notes stay visible and are not silently discarded.
+			this.#preserveAdvisorBatch(notes, this.#formatBoundaryNotes(notes), "correction-limit");
+			return;
 		}
-		this.#endFinalReview("rejected");
-		this.#terminalUnwindActive = false;
-		this.#recordDelivery(notes, "delivery.attempted", "revision");
-		// The default SDK converter drops custom messages. Use the same synthetic
-		// user shape as other agent-generated input, outside the transcript.
-		const feedback: AgentMessage = {
-			role: "user",
-			synthetic: true,
-			attribution: "agent",
-			content: this.#formatBoundaryNotes(notes),
-			timestamp: Date.now(),
-		};
-		this.#pendingRevision = { feedback, notes };
-		return [feedback];
+		const disposition = this.#deliverAdvisorBatch(notes, this.#formatBoundaryNotes(notes));
+		if (disposition === "queued") {
+			this.#consecutiveFinalCorrections++;
+			this.#endFinalReview("rejected");
+		}
 	}
 
 	/** Discarded drafts are billable even though no assistant message is persisted. */
-	recordDiscardedFinal(candidate: AssistantMessage, retryingWithFeedback: boolean): void {
+	recordDiscardedFinal(candidate: AssistantMessage): void {
 		if (this.#reviewedCandidate?.message === candidate) this.#endFinalReview("cancelled");
-		if (!retryingWithFeedback) this.#dropUndeliveredRevision();
 		journalCompletion(this.#host.sessionManager, { purpose: "main:withheld", usageOnly: true })?.(candidate);
+	}
+
+	#resetFinalCorrectionCount(messages: readonly AgentMessage[]): void {
+		const userMessage = lastPrimaryUserMessage(messages);
+		if (userMessage === this.#finalCorrectionUserMessage) return;
+		this.#finalCorrectionUserMessage = userMessage;
+		this.#consecutiveFinalCorrections = 0;
 	}
 
 	#endFinalReview(outcome: "published" | "rejected" | "cancelled"): void {
 		const final = this.#reviewedCandidate;
 		if (!final) return;
 		this.#reviewedCandidate = undefined;
-		if (outcome === "cancelled") {
-			this.#publishedCards.delete(final.message);
-			this.#recordDelivery(final.notes, "delivery.dropped", "superseded");
-		}
 		for (const [agentId, decision] of final.decisions) {
 			this.#trace?.record({
 				agent: "advisor",
@@ -849,30 +813,8 @@ export class SessionAdvisors {
 		}
 	}
 
-	/** The event consumer has appended the approved assistant answer. Only now
-	 *  is it safe to append a lower-severity card behind it. */
-	onPublishedTurn(message: AgentMessage): void {
-		const notes = this.#publishedCards.get(message);
-		if (!notes) return;
-		this.#publishedCards.delete(message);
-		this.#deliverAdvisorBatch(notes, this.#formatBoundaryNotes(notes), false);
-	}
-
-	#dropUndeliveredRevision(): void {
-		if (!this.#pendingRevision) return;
-		this.#recordDelivery(this.#pendingRevision.notes, "delivery.dropped", "superseded");
-		this.#pendingRevision = undefined;
-	}
-
-	/** Only actual injection, not steering admission or a review verdict, counts as delivery. */
-	observeDelivery(message: AgentMessage, boundary: "revision" | "transcript"): void {
-		if (boundary === "revision") {
-			if (this.#pendingRevision?.feedback === message) {
-				this.#recordDelivery(this.#pendingRevision.notes, "delivery.accepted", boundary);
-				this.#pendingRevision = undefined;
-			}
-			return;
-		}
+	/** Only actual transcript injection, not steer admission or a review verdict, counts as delivery. */
+	observeDelivery(message: AgentMessage, boundary: "transcript"): void {
 		if (!isAdvisorCard(message) || !isRecord(message.details) || !Array.isArray(message.details.notes)) return;
 		this.#recordDelivery(message.details.notes, "delivery.accepted", boundary);
 	}
@@ -885,8 +827,8 @@ export class SessionAdvisors {
 		for (const note of notes) {
 			const meta = this.#deliveries.get(note);
 			if (!meta) continue;
-			// Admission reserves this exact note until actual delivery. A steer
-			// can preempt a proposed revision; the reviewer may raise it again.
+			// Admission reserves this exact note until actual delivery; a failed
+			// send releases it so a later review can raise the advice again.
 			if (event === "delivery.dropped" || event === "delivery.failed") meta.releaseIfDropped?.();
 			this.#trace?.record({
 				agent: "advisor",
@@ -912,10 +854,11 @@ export class SessionAdvisors {
 		message?: AgentMessage,
 	): Promise<void> {
 		if (!this.#advisors.length) return;
-		this.#dropUndeliveredRevision();
 		const reviewed = this.#reviewedCandidate;
 		if (reviewed && reviewed.message === (message ?? messages.at(-1))) {
 			this.#endFinalReview("published");
+			this.#consecutiveFinalCorrections = 0;
+			this.#finalCorrectionUserMessage = lastPrimaryUserMessage(messages);
 			// agent.state receives a cloned message_end asynchronously. The loop's
 			// transcript, not that lagging snapshot, is authoritative at this hook.
 			for (const advisor of this.#advisors) advisor.runtime.acceptFinal(reviewed.message, messages);
@@ -946,8 +889,8 @@ export class SessionAdvisors {
 					.poll()
 					.catch(err => logger.debug("advisor external credential poll failed", { err: String(err) }));
 			}
-			// Only a post-yield wake suppresses cadence. A revision still inside
-			// the publishing loop must be judged on its own evidence.
+			// Only an advisor-only continuation suppresses cadence. A candidate
+			// correction still receives the required terminal review.
 			const continuation = this.#advisorContinuation;
 			const advisorContinuation =
 				continuation !== undefined && lastPrimaryUserMessage(messages) === continuation.userMessage;
@@ -963,12 +906,9 @@ export class SessionAdvisors {
 		} finally {
 			this.#advisorTerminalBoundaryOpen = false;
 			if (!final) this.#flushAdvisorBoundaryNotes();
-			// The merge window covers only this callback. With advisor.syncBacklog
-			// off the review drain can still emit after it returns; those late notes
-			// deliver individually through #routeAdvice, and `#terminalUnwindActive`
-			// (held until the next primary turn starts), not the merge window, is what
-			// keeps them from steering finished work — only a note at or above
-			// `advisor.continueSeverity` may still request a continuation.
+			// The merge window covers only this callback. Late reviews still deliver
+			// immediately through #routeAdvice; the continuation latch prevents an
+			// advisor-only wake from recursively dispatching the same review work.
 			if (!terminalBoundary) this.#terminalUnwindActive = false;
 		}
 	}
@@ -1390,20 +1330,6 @@ export class SessionAdvisors {
 
 	// Advisor runtime lifecycle
 	// -------------------------------------------------------------------------
-	#advisorImmuneTurnLimit(): number {
-		const immuneTurns = cfgAdvisorImmuneTurns.get(this.#host.settings);
-		if (!Number.isFinite(immuneTurns) || immuneTurns <= 0) return 0;
-		return Math.trunc(immuneTurns);
-	}
-
-	#isAdvisorInterruptImmuneTurnActive(): boolean {
-		return isAdvisorInterruptImmuneTurnActive({
-			completedTurns: this.#advisorPrimaryTurnsCompleted,
-			immuneTurnStart: this.#advisorInterruptImmuneTurnStart,
-			immuneTurns: this.#advisorImmuneTurnLimit(),
-		});
-	}
-
 	#advisorMaxNotesPerUpdate(config?: AdvisorConfig): number {
 		const clamp = (value: unknown): number | undefined =>
 			typeof value === "number" && Number.isFinite(value) && value >= 1
@@ -1416,13 +1342,6 @@ export class SessionAdvisors {
 			clamp(cfgAdvisorMaxNotesPerUpdate.get(this.#host.settings)) ??
 			ADVISOR_DEFAULT_BUDGET_PER_UPDATE
 		);
-	}
-
-	// The next primary turn number starts the immune-turn window. While the
-	// interrupting steer is still in flight, completedTurns is lower than this
-	// start, so duplicate concern/blocker advice is also downgraded.
-	#recordAdvisorInterruptDelivered(): void {
-		this.#advisorInterruptImmuneTurnStart = this.#advisorPrimaryTurnsCompleted + 1;
 	}
 
 	/**
@@ -1472,15 +1391,8 @@ export class SessionAdvisors {
 	 * `/tree` and session switch/resume. Beyond {@link AdvisorRuntime.reset}
 	 * (which only re-primes the advisor's transcript view and is also fired by
 	 * within-conversation rewrites like compaction/shake/rewind), this clears the
-	 * session-level interrupt latches so the prior conversation's cooldown cannot
-	 * leak into the new one: the post-interrupt immune-turn window
-	 * (`#advisorPrimaryTurnsCompleted`, `#advisorInterruptImmuneTurnStart`) and the
-	 * user-interrupt auto-resume suppression flag. It also drops advisor deliveries
-	 * still queued against the prior conversation — pending asides in the yield
-	 * queue (advisor entries use `skipIdleFlush`, so they linger until the next
-	 * `drainLazy` rather than self-flushing), interrupting cards parked in the
-	 * agent steer/follow-up queues, and preserved cards deferred to the next turn —
-	 * so none of them inject into the new conversation.
+	 * session-level turn and continuation latches and drops advisor deliveries
+	 * still queued against the prior conversation.
 	 */
 	#resetAdvisorSessionState(preserveCost: boolean): void {
 		if (!preserveCost) {
@@ -1509,20 +1421,18 @@ export class SessionAdvisors {
 			this.#attachAdvisorRecorderFeed(a);
 		}
 		this.#endFinalReview("cancelled");
-		this.#dropUndeliveredRevision();
 		this.#advisorPrimaryTurnsCompleted = 0;
+		this.#finalCorrectionUserMessage = undefined;
+		this.#consecutiveFinalCorrections = 0;
 		this.#pendingIrcUnits = 0;
 		this.#observedIrcIds.clear();
 		this.#terminalUnwindActive = false;
 		this.#advisorTerminalBoundaryOpen = false;
 		this.#preserveAdvisorAdvice = false;
-		this.#preserveTerminalYieldAdvice = false;
 		this.#advisorContinuation = undefined;
-		this.#advisorInterruptImmuneTurnStart = undefined;
 		this.#advisorAutoResumeSuppressed = false;
 		this.#advisorBoundaryNotes = [];
 		this.#advisorBoundaryGuidanceLastTurn = undefined;
-		this.#host.yieldQueue.clear("advisor");
 		this.#host.extractQueuedAdvisorCards();
 		this.#host.dropPendingAdvisorCards();
 	}
@@ -2178,10 +2088,10 @@ export class SessionAdvisors {
 				withImageDescriptions: message => this.#host.imageDescriptions?.withDescriptions(message) ?? message,
 				includeReasoning: descriptor.config.includeReasoning,
 				getModelIdentity: () => formatModelString(advisorRef.agent.state.model),
-				beginAdvisorUpdate: (inProgress, traceId) => {
+				beginAdvisorUpdate: (_inProgress, traceId) => {
 					advisorRef.reviewTraceId = traceId;
 					advisorRef.recorder.beginTurn();
-					advisorRef.adviseTool.beginUpdate(inProgress, advisorRef.pendingCoveredTurn, traceId);
+					advisorRef.adviseTool.beginUpdate(advisorRef.pendingCoveredTurn, traceId);
 				},
 				onTurnError: (error, failedMessages, signal) =>
 					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
@@ -2282,41 +2192,10 @@ export class SessionAdvisors {
 			this.#advisors.push(advisorRef);
 		}
 
-		// One shared non-blocking aside channel for all advisors; the build callback
-		// aggregates every advisor's queued nits into one card (each entry already
-		// carries its own `advisor` name).
-		if (this.#advisors.length > 0 && !this.#advisorYieldQueueUnsubscribe) {
-			this.#advisorYieldQueueUnsubscribe = this.#host.yieldQueue.register<AdvisorNote>("advisor", {
-				build: entries =>
-					entries.length === 0
-						? null
-						: ({
-								role: "custom",
-								customType: "advisor",
-								display: true,
-								attribution: "agent",
-								timestamp: Date.now(),
-								content: formatAdvisorBatchContent(entries),
-								details: { notes: entries } satisfies AdvisorMessageDetails,
-							} satisfies CustomMessage),
-				skipIdleFlush: true,
-			});
-		}
-
 		return this.#advisors.length > 0;
 	}
 
-	/** Whether the primary's tail (past advisor cards) is a terminal text answer with nothing queued behind it. */
-	#hasTerminalTextAnswerWithoutQueuedWork(): boolean {
-		if (this.#host.agent.hasQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
-		const messages = this.#host.agent.state.messages;
-		let tail = messages.length - 1;
-		while (tail >= 0 && isAdvisorCard(messages[tail])) tail--;
-		return isTerminalTextAssistantAnswer(messages[tail]);
-	}
-
-	/** Blockers steer immediately; ordinary notes ride the next safe decision.
-	 *  At a publication boundary merge them before deciding to release or revise. */
+	/** Send every admitted note as a steer; only blockers interrupt before delivery. */
 	#routeAdvice(
 		advisor: ActiveAdvisor,
 		note: string,
@@ -2343,69 +2222,17 @@ export class SessionAdvisors {
 			this.#advisorBoundaryNotes.push(entry);
 			return;
 		}
-		const notes = [entry];
-		const terminalAnswerNoQueuedWork = this.#hasTerminalTextAnswerWithoutQueuedWork();
-		// A note that lands after the boundary window closed (catch-up off, or a
-		// review slower than its wait) gets exactly what the merged boundary flush
-		// would have granted it. The loop may still report streaming here, and an
-		// aside would be drained into an extra turn that skips the continuation latch.
-		if (this.#terminalUnwindActive && terminalAnswerNoQueuedWork) {
-			this.#deliverAdvisorBatch(
-				notes,
-				formatAdvisorBatchContent(notes),
-				this.#continuesFinishedRun(severity),
-				advisor,
-			);
-			return;
-		}
-		const channel = resolveAdvisorDeliveryChannel({
-			severity,
-			continueSeverity: cfgAdvisorContinueSeverity.get(this.#host.settings),
-			autoResumeSuppressed: this.#advisorAutoResumeSuppressed,
-			preserveOnly: this.#preserveAdvisorAdvice,
-			// Key on the live agent-core loop, not session `isStreaming` (which also
-			// counts `#promptInFlightCount` during post-turn unwind). Only a running
-			// loop consumes a steer at its next boundary.
-			streaming: this.#host.agent.state.isStreaming && !this.#preserveTerminalYieldAdvice,
-			aborting: this.#host.abortInProgress(),
-			terminalAnswerNoQueuedWork,
-			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
-		});
-		// A concern belongs at the next decision, not in a running tool's abort signal.
-		if (
-			channel === "aside" ||
-			(channel === "steer" && severity === "concern" && this.#host.agent.state.isStreaming)
-		) {
-			this.#recordDelivery(notes, "delivery.attempted", "aside");
-			void this.#host.yieldQueue
-				.enqueueWithReceipt("advisor", entry)
-				.catch(() => this.#recordDelivery(notes, "delivery.dropped", "aside"));
-			return;
-		}
-		this.#deliverAdvisorBatch(notes, formatAdvisorBatchContent(notes), channel === "steer", advisor);
+		this.#deliverAdvisorBatch([entry], formatAdvisorBatchContent([entry]), advisor);
 	}
 
 	/**
-	 * Merged delivery of everything routed during a terminal-boundary window.
-	 * One message per boundary, carrying every note with per-advisor and
-	 * per-severity attribution, headed by {@link ADVISOR_BOUNDARY_GUIDANCE} so
-	 * the primary reads stale review output critically. Steering is decided per
-	 * note by the same {@link resolveAdvisorDeliveryChannel} policy live routing
-	 * uses — user-stop suppression, headless/terminal-yield preservation, and
-	 * the post-interrupt cooldown all gate a final-review continuation exactly
-	 * as they gate a live steer. The batch steers at most ONE continuation, only
-	 * when a note qualifies on its own merits: its severity meets
-	 * `advisor.continueSeverity` (the advisor continuation latch prevents a
-	 * cascade). Otherwise preserves as a single visible card.
+	 * Merge notes emitted during the same terminal boundary into one steer.
+	 * User-stop and ACP idle-turn gates are enforced by the owning session.
 	 */
 	#flushAdvisorBoundaryNotes(): void {
 		if (this.#advisorBoundaryNotes.length === 0) return;
 		const notes = this.#takeBoundaryNotes();
-		this.#deliverAdvisorBatch(
-			notes,
-			this.#formatBoundaryNotes(notes),
-			notes.some(n => this.#continuesFinishedRun(n.severity)),
-		);
+		this.#deliverAdvisorBatch(notes, this.#formatBoundaryNotes(notes));
 	}
 
 	#takeBoundaryNotes(): AdvisorNote[] {
@@ -2430,78 +2257,15 @@ export class SessionAdvisors {
 		return showGuidance ? `${ADVISOR_BOUNDARY_GUIDANCE}\n${batch}` : batch;
 	}
 
-	/**
-	 * Whether a note against a finished primary run may start one continuation:
-	 * its severity meets `advisor.continueSeverity` (even when the tail is not a
-	 * clean answer) and the shared delivery policy would steer it. `streaming` is
-	 * forced false — the turn IS final even while the loop still reports
-	 * streaming, so "steer" means triggering one latched continuation turn, never
-	 * steering into the completed one; it also keeps user-stop suppression
-	 * independent of the exact unwind state.
-	 */
-	#continuesFinishedRun(severity: AdvisorSeverity | undefined): boolean {
-		const continueSeverity = cfgAdvisorContinueSeverity.get(this.#host.settings);
-		if (!meetsAdvisorSeverity(severity, continueSeverity)) return false;
-		const channel = resolveAdvisorDeliveryChannel({
-			severity,
-			continueSeverity,
-			autoResumeSuppressed: this.#advisorAutoResumeSuppressed,
-			preserveOnly: this.#preserveAdvisorAdvice,
-			streaming: false,
-			aborting: this.#host.abortInProgress(),
-			terminalAnswerNoQueuedWork: this.#hasTerminalTextAnswerWithoutQueuedWork(),
-			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
-		});
-		return channel === "steer";
-	}
-
-	/**
-	 * Deliver one advisor batch as a steer, or as a visible card when steering
-	 * is technically impossible. A steered batch only continues the run when the
-	 * session can actually start (or is already running) a turn. One idle case
-	 * cannot, so `sendCustomMessage({ triggerTurn: true })` would silently bury
-	 * the card in `#pendingNextTurnMessages` until the next user prompt —
-	 * strictly worse than the visible preserved card. Preserve instead:
-	 *  - ACP bridges with `deferAgentInitiatedTurns`: the client cannot show an
-	 *    agent-initiated turn as busy, so idle triggers are refused (#5628 review).
-	 */
-	#deliverAdvisorBatch(notes: AdvisorNote[], content: string, steer: boolean, producer?: ActiveAdvisor): void {
+	/** Deliver a batch through the session's real steer path. */
+	#deliverAdvisorBatch(
+		notes: AdvisorNote[],
+		content: string,
+		producer?: ActiveAdvisor,
+	): AdvisorMessageDeliveryDisposition {
+		if (notes.length === 0) return "dropped";
 		const details = { notes } satisfies AdvisorMessageDetails;
-		if (steer) {
-			const cannotAutoTrigger =
-				!this.#host.agent.state.isStreaming && this.#host.clientBridge()?.deferAgentInitiatedTurns === true;
-			if (!cannotAutoTrigger) {
-				// Arm the post-interrupt immune window only now that a turn is actually
-				// being steered/triggered. A merely preserved card never interrupts, so
-				// arming earlier would downgrade the next `advisor.immuneTurns` worth of
-				// real concerns/blockers to skip-idle-flush asides (#5628 review).
-				this.#recordAdvisorInterruptDelivered();
-				// A steer into a run still working only redirects it; one delivered
-				// while idle or past a terminal boundary starts a continuation that
-				// revises the reviewed work. It supersedes every review of that work
-				// still running or queued, so none can re-raise what is being fixed;
-				// each advisor that lost one reviews at the continuation's end instead.
-				if (!this.#host.agent.state.isStreaming || this.#terminalUnwindActive) {
-					this.#advisorContinuation = { userMessage: lastPrimaryUserMessage(this.#host.agent.state.messages) };
-					for (const advisor of this.#advisors) {
-						if (advisor.runtime.supersede(advisor === producer)) advisor.reviewOwed = true;
-					}
-				}
-				this.#recordDelivery(notes, "delivery.attempted", "steer");
-				void this.#host
-					.sendCustomMessage(
-						{ customType: "advisor", content, display: true, attribution: "agent", details },
-						{ deliverAs: "steer", triggerTurn: true },
-					)
-					.catch(err => {
-						this.#recordDelivery(notes, "delivery.failed", "steer");
-						logger.debug("advisor delivery failed", { err: String(err) });
-					});
-				return;
-			}
-		}
-		this.#recordDelivery(notes, "delivery.attempted", "preserve");
-		this.#host.preserveAdvisorCard({
+		const message: CustomMessage = {
 			role: "custom",
 			customType: "advisor",
 			content,
@@ -2509,7 +2273,53 @@ export class SessionAdvisors {
 			attribution: "agent",
 			details,
 			timestamp: Date.now(),
-		});
+		};
+		const active = this.#host.agent.state.isStreaming;
+		if (this.#preserveAdvisorAdvice && !active) {
+			return this.#preserveAdvisorBatch(notes, content, "headless-preserve");
+		}
+		this.#recordDelivery(notes, "delivery.attempted", "steer");
+		let disposition: AdvisorMessageDeliveryDisposition;
+		try {
+			disposition = this.#host.deliverAdvisorMessage(message, {
+				interrupt: notes.some(note => note.severity === "blocker"),
+			});
+		} catch (error) {
+			this.#recordDelivery(notes, "delivery.failed", "steer");
+			logger.debug("advisor delivery failed", { err: String(error) });
+			return "dropped";
+		}
+		if (disposition === "dropped") this.#recordDelivery(notes, "delivery.failed", "steer");
+		// When an idle or terminal steer can really start work, suppress advice
+		// from that same advisor-only continuation until fresh user input. This
+		// prevents a late review from repeatedly waking the completed run.
+		if (disposition === "queued" && (!active || this.#terminalUnwindActive)) {
+			this.#advisorContinuation = { userMessage: lastPrimaryUserMessage(this.#host.agent.state.messages) };
+			for (const advisor of this.#advisors) {
+				if (advisor.runtime.supersede(advisor === producer)) advisor.reviewOwed = true;
+			}
+		}
+		return disposition;
+	}
+
+	#preserveAdvisorBatch(notes: AdvisorNote[], content: string, boundary: string): AdvisorMessageDeliveryDisposition {
+		this.#recordDelivery(notes, "delivery.attempted", boundary);
+		try {
+			this.#host.preserveAdvisorCard({
+				role: "custom",
+				customType: "advisor",
+				content,
+				display: true,
+				attribution: "agent",
+				details: { notes } satisfies AdvisorMessageDetails,
+				timestamp: Date.now(),
+			});
+			return "preserved";
+		} catch (error) {
+			this.#recordDelivery(notes, "delivery.failed", boundary);
+			logger.debug("advisor card preservation failed", { err: String(error) });
+			return "dropped";
+		}
 	}
 
 	/** Re-prime every advisor's transcript view after an in-conversation history rewrite. */
@@ -2526,7 +2336,6 @@ export class SessionAdvisors {
 
 	#stopAdvisorRuntime(): void {
 		this.#endFinalReview("cancelled");
-		this.#dropUndeliveredRevision();
 		// Detach each recorder feed BEFORE aborting its advisor agent: dispose() aborts
 		// the loop, and an abort emits a final `message_end` we must not enqueue against
 		// a closing recorder (it would reopen and resurrect an already-released file).
@@ -2548,8 +2357,6 @@ export class SessionAdvisors {
 		}
 		this.#advisorRecorderClosed = Promise.all(closes).then(() => {});
 		this.#advisors = [];
-		this.#advisorYieldQueueUnsubscribe?.();
-		this.#advisorYieldQueueUnsubscribe = undefined;
 	}
 
 	#recordAdvisorCost(advisor: ActiveAdvisor, message: AssistantMessage): void {
@@ -3555,29 +3362,20 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) advisor.runtime.flushHeld();
 	}
 
-	/** Preserve advisor output for a terminal yield whose loop is unwinding. */
-	prepareForTerminalYieldAdvisorDrain(): void {
-		this.#preserveAdvisorAdvice = true;
-		this.#preserveTerminalYieldAdvice = true;
-	}
-
 	/** Clear terminal-unwind delivery when a new primary run starts. */
 	onPrimaryAgentStart(): void {
 		this.#terminalUnwindActive = false;
 	}
 
-	/** A queued steer, cancellation or correction limit can preempt a proposed revision. */
+	/** A queued steer or cancellation can supersede a final review. */
 	onPrimaryAgentEnd(): void {
 		this.#endFinalReview("cancelled");
-		this.#dropUndeliveredRevision();
 	}
 
 	/** Restore normal advisor routing when the primary starts or continues work. */
 	onPrimaryTurnStart(): void {
 		this.#endFinalReview("cancelled");
 		this.#terminalUnwindActive = false;
-		if (!this.#preserveTerminalYieldAdvice) return;
-		this.#preserveTerminalYieldAdvice = false;
 		this.#preserveAdvisorAdvice = false;
 	}
 

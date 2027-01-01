@@ -405,7 +405,7 @@ describe("AgentSession derived queued custom display", () => {
 
 	it("never restores a visible agent-authored custom steer; preserves on dequeue, records on interrupt", async () => {
 		const { session } = real;
-		// An IRC aside / extension notice: visible, but agent-authored — not the user's to edit.
+		// An IRC record / extension notice: visible, but agent-authored — not the user's to edit.
 		real.steer({ role: "custom", customType: "irc", content: "peer pinged you", attribution: "agent", details: {} });
 		expect(session.getQueuedMessages().steering).toEqual([]);
 		expect(session.popLastQueuedMessage()).toBeUndefined();

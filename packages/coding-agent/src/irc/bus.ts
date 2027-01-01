@@ -5,7 +5,7 @@
  * generating anything. Delivery resolves the recipient via the global
  * AgentRegistry — parked and killed agents are revived through the
  * AgentLifecycleManager, idle agents are woken with a real turn, and busy
- * agents receive the message as a non-interrupting aside at the next step
+ * agents receive the message as a non-interrupting boundary message at the next step
  * boundary (see AgentSession.deliverIrcMessage).
  */
 
@@ -29,7 +29,7 @@ export interface IrcWaitFilter {
 	from?: string;
 	/**
 	 * Skip broadcast legs and progress notes, which ask the waiter nothing: they
-	 * reach it through ordinary delivery, a non-interrupting aside when it is busy.
+	 * reach it through ordinary delivery, a non-interrupting boundary message when it is busy.
 	 */
 	directOnly?: boolean;
 	/**
@@ -199,7 +199,7 @@ export class IrcBus implements IrcBusApi {
 	/**
 	 * Fire-and-forget delivery. Never blocks on the recipient generating
 	 * anything: the receipt reports how the message reached the recipient
-	 * (waiter/aside = "injected", idle wake = "woken", park revival =
+	 * (waiter/boundary = "injected", idle wake = "woken", park revival =
 	 * "revived"), not what they did with it.
 	 *
 	 * Mailbox semantics: a successfully delivered message never lingers in

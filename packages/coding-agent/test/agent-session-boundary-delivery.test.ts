@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, mock as bunMock, spyOn } f
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	BOUNDARY_MESSAGE_DISCARD,
+	type CommittableBoundaryMessage,
+	type AgentMessage,
+	type AgentTool,
+} from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
 import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -59,7 +65,7 @@ function createSlowTool() {
 	return { tool, started, release, state };
 }
 
-/** Holds image normalization (every aside awaits it) until released. */
+/** Holds image normalization until released. */
 function holdNormalize() {
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -71,8 +77,8 @@ function holdNormalize() {
 	return { started, release };
 }
 
-function extAside(content: string, display = false) {
-	return { customType: "ext-aside", content, display, attribution: "agent" as const };
+function extMessage(content: string, display = false) {
+	return { customType: "ext-message", content, display, attribution: "agent" as const };
 }
 
 function sent(mock: MockModel, index: number): string {
@@ -98,7 +104,7 @@ function bridgeHost(overrides: Partial<IrcBridgeHost> = {}): IrcBridgeHost {
 	};
 }
 
-const userAside = (text: string): AgentMessage => ({
+const userMessage = (text: string): AgentMessage => ({
 	role: "user",
 	content: [{ type: "text", text }],
 	attribution: "user",
@@ -132,14 +138,14 @@ function expectAnnouncedMention(calls: readonly { context: Context }[], text: st
 	expect(texts.join("\n")).not.toContain("^openai/gpt-test");
 }
 
-describe("AgentSession aside delivery", () => {
+describe("AgentSession boundary and queued delivery", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let session: AgentSession | undefined;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("pi-aside-delivery-");
+		tempDir = TempDir.createSync("pi-boundary-delivery-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		modelRegistry = new ModelRegistry(authStorage);
@@ -191,39 +197,8 @@ describe("AgentSession aside delivery", () => {
 		return file;
 	}
 
-	const asideVia: Record<string, (session: AgentSession) => Promise<unknown>> = {
-		sendCustomMessage: s => s.sendCustomMessage(extAside("MID_RUN_ASIDE"), { deliverAs: "aside" }),
-		sendUserMessage: s => s.sendUserMessage("MID_RUN_ASIDE", { deliverAs: "aside" }),
-		// prompt()'s internal isStreaming re-check (the race sendUserMessage hands it) must keep the
-		// caller's aside intent instead of degrading it into a tool-aborting steer.
-		"prompt({ streamingBehavior: 'aside' })": s =>
-			s.prompt("MID_RUN_ASIDE", { expandPromptTemplates: false, streamingBehavior: "aside" }),
-	};
-	it.each(Object.keys(asideVia))(
-		"an aside delivered mid-run via %s neither aborts the in-flight tool nor drains agent-core queues",
-		async via => {
-			const slow = createSlowTool();
-			const { session, mock } = createSession({ responses: [slowCall], tools: [slow.tool] });
-			const run = session.prompt("go");
-			await slow.started.promise;
-			await asideVia[via]!(session);
-
-			expect(slow.state.abortSeen).toBe(false);
-			expect(session.agent.hasQueuedMessages()).toBe(false);
-			expect(session.agent.peekSteeringQueue()).toHaveLength(0);
-			expect(session.agent.peekFollowUpQueue()).toHaveLength(0);
-
-			slow.release.resolve();
-			await run;
-			await session.waitForIdle();
-			expect(sent(mock, 1)).toContain("SLOW_DONE");
-			expect(sent(mock, 1)).toContain("MID_RUN_ASIDE");
-			expect(transcriptCount(session, "MID_RUN_ASIDE")).toBe(1);
-		},
-	);
-
 	it.each([false, true])(
-		"a user aside ends an owned-job wait without consuming the later job result (agent registry: %s)",
+		"a user steer ends an owned-job wait without consuming the later job result (agent registry: %s)",
 		async withRegistry => {
 			const nextCall = Promise.withResolvers<void>();
 			const waitStarted = Promise.withResolvers<void>();
@@ -262,29 +237,29 @@ describe("AgentSession aside delivery", () => {
 				await Bun.sleep(450);
 				expect(mock.calls).toHaveLength(1);
 				expect(manager.getRunningJobs({ ownerId: "Main" })).toHaveLength(1);
-				await session.sendUserMessage("ASIDE_DURING_WAIT", { deliverAs: "aside" });
-				const timer = setTimeout(() => nextCall.reject(new Error("Aside remained behind the pending wait")), 1_500);
+				await session.sendUserMessage("STEER_DURING_WAIT", { deliverAs: "steer" });
+				const timer = setTimeout(() => nextCall.reject(new Error("Steer remained behind the pending wait")), 1_500);
 				try {
 					await nextCall.promise;
 				} finally {
 					clearTimeout(timer);
 				}
-				expect(sent(mock, 1)).toContain("ASIDE_DURING_WAIT");
+				expect(sent(mock, 1)).toContain("STEER_DURING_WAIT");
 				expect(sent(mock, 1)).toContain("Wait interrupted by message.");
 				expect(sent(mock, 1)).not.toContain("deferred wake");
 				expect(manager.getRunningJobs({ ownerId: "Main" })).toHaveLength(1);
 			} finally {
-				job.resolve("JOB_RESULT_AFTER_ASIDE");
+				job.resolve("JOB_RESULT_AFTER_STEER");
 				await run;
 				await session.waitForRunEnd();
 			}
 			expect(
 				session.agent.state.messages.filter(
-					message => message.role === "user" && JSON.stringify(message.content).includes("ASIDE_DURING_WAIT"),
+					message => message.role === "user" && JSON.stringify(message.content).includes("STEER_DURING_WAIT"),
 				),
 			).toHaveLength(1);
-			expect(sent(mock, -1)).toContain("JOB_RESULT_AFTER_ASIDE");
-			expect(transcriptCount(session, "JOB_RESULT_AFTER_ASIDE")).toBe(1);
+			expect(sent(mock, -1)).toContain("JOB_RESULT_AFTER_STEER");
+			expect(transcriptCount(session, "JOB_RESULT_AFTER_STEER")).toBe(1);
 			await session.setWorkPoolYieldItems([]);
 			await session.waitForIdle();
 			expect(sent(mock, -1)).toContain("deferred wake");
@@ -318,41 +293,39 @@ describe("AgentSession aside delivery", () => {
 		expect(sent(mock, 1)).toContain("CLIENT_PROMPT");
 	});
 
-	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
+	it("a queued steer survives a non-user abort and is delivered on resume", async () => {
 		const started = Promise.withResolvers<void>();
 		const { session, mock } = createSession({ responses: [stall(started), { content: ["peer reply"] }] });
-		let observedRecords: unknown[] | undefined;
-		session.setIrcWakeTurnObserver(records => {
-			observedRecords = records;
-			return undefined;
-		});
 
 		const run = session.prompt("go");
 		await started.promise;
-		await session.sendUserMessage("STRANDED_USER_ASIDE", { deliverAs: "aside" });
+		await session.sendUserMessage("STRANDED_USER_STEER", { deliverAs: "steer" });
 		// A non-user abort does not suppress auto-resume like Esc does; it skips the loop's final
-		// aside poll, stranding the aside with no loop left to drain it.
+		// boundary poll, leaving the queued steer to resume through the normal message drain.
 		await session.abort({ reason: "internal" });
 		await session.waitForIdle();
 		await run.catch(() => {});
 
-		expect(JSON.stringify(observedRecords)).toContain("STRANDED_USER_ASIDE");
+		expect(sent(mock, 1)).toContain("STRANDED_USER_STEER");
 		expect(
 			session.agent.state.messages.some(
-				message => message.role === "user" && JSON.stringify(message.content).includes("STRANDED_USER_ASIDE"),
+				message => message.role === "user" && JSON.stringify(message.content).includes("STRANDED_USER_STEER"),
 			),
 		).toBe(true);
 		expect(mock.calls.length).toBe(2);
 	});
 
-	it("an idle session receiving an aside starts a turn", async () => {
+	it("an idle custom message starts a turn when explicitly requested", async () => {
 		const { session, mock } = createSession();
-		const startedTurn = await session.sendCustomMessage(extAside("IDLE_ASIDE_BODY"), { deliverAs: "aside" });
+		const startedTurn = await session.sendCustomMessage(extMessage("IDLE_STEER_BODY"), {
+			deliverAs: "steer",
+			triggerTurn: true,
+		});
 		await session.waitForIdle();
 
 		expect(startedTurn).toBe(true);
 		expect(mock.calls).toHaveLength(1);
-		expect(sent(mock, 0)).toContain("IDLE_ASIDE_BODY");
+		expect(sent(mock, 0)).toContain("IDLE_STEER_BODY");
 	});
 
 	// #21768: a kept-alive subagent's agent-initiated turn ran unobserved, so its result never reached the parent.
@@ -365,36 +338,36 @@ describe("AgentSession aside delivery", () => {
 				events.push("finish");
 			};
 		});
-		await session.sendCustomMessage(extAside("ADVISOR_NOTE"), { triggerTurn: true });
+		await session.sendCustomMessage(extMessage("ADVISOR_NOTE"), { triggerTurn: true });
 		await session.waitForIdle();
 		await session.waitForTurnObservations();
 
 		expect(events).toEqual(["start:true", "finish"]);
 	});
 
-	it("two asides sent back to back to an idle session both reach the model, in order", async () => {
+	it("two custom steers sent back to back to an idle session both reach the model, in order", async () => {
 		const { session, mock } = createSession();
 		await Promise.all([
-			session.sendCustomMessage(extAside("FIRST_ASIDE", true), { deliverAs: "aside", triggerTurn: true }),
-			session.sendCustomMessage(extAside("SECOND_ASIDE", true), { deliverAs: "aside", triggerTurn: true }),
+			session.sendCustomMessage(extMessage("FIRST_STEER", true), { deliverAs: "steer", triggerTurn: true }),
+			session.sendCustomMessage(extMessage("SECOND_STEER", true), { deliverAs: "steer", triggerTurn: true }),
 		]);
 		await session.waitForIdle();
 
 		const last = sent(mock, -1);
-		expect(last).toContain("SECOND_ASIDE");
-		expect(last.indexOf("FIRST_ASIDE")).toBeGreaterThan(-1);
-		expect(last.indexOf("FIRST_ASIDE")).toBeLessThan(last.indexOf("SECOND_ASIDE"));
+		expect(last).toContain("SECOND_STEER");
+		expect(last.indexOf("FIRST_STEER")).toBeGreaterThan(-1);
+		expect(last.indexOf("FIRST_STEER")).toBeLessThan(last.indexOf("SECOND_STEER"));
 		const persisted = session.sessionManager
 			.getEntries()
 			.filter(entry => entry.type === "custom_message")
 			.map(entry => entry.content);
-		expect(persisted).toEqual(["FIRST_ASIDE", "SECOND_ASIDE"]);
+		expect(persisted).toEqual(["FIRST_STEER", "SECOND_STEER"]);
 	});
 
 	it.each([
 		["newSession", (s: AgentSession, _target: string) => s.newSession()],
 		["switchSession", (s: AgentSession, target: string) => s.switchSession(target)],
-	] as const)("a stranded aside queued during an aborted turn does not leak across %s", async (_name, transition) => {
+	] as const)("a queued steer during an aborted turn does not leak across %s", async (_name, transition) => {
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const targetFile = await createTargetSessionFile(sessionDir);
 		const started = Promise.withResolvers<void>();
@@ -404,43 +377,37 @@ describe("AgentSession aside delivery", () => {
 		});
 		const run = session.prompt("go");
 		await started.promise;
-		await session.sendUserMessage("LEAK_CANDIDATE_ASIDE", { deliverAs: "aside" });
+		await session.sendUserMessage("LEAK_CANDIDATE_STEER", { deliverAs: "steer" });
 
-		// The transition aborts the run, skipping the loop's final aside poll; uncleared, the aside
+		// The transition aborts the run, skipping the loop's final boundary poll; uncleared, the steer
 		// would flush into the new transcript at the next prompt.
 		expect(await transition(session, targetFile)).toBe(true);
 		await run.catch(() => {});
 		await session.waitForIdle();
-		expect(transcriptCount(session, "LEAK_CANDIDATE_ASIDE")).toBe(0);
+		expect(transcriptCount(session, "LEAK_CANDIDATE_STEER")).toBe(0);
 
 		await session.prompt("ping");
 		await session.waitForIdle();
 		expect(mock.calls).toHaveLength(2);
-		expect(sent(mock, 1)).not.toContain("LEAK_CANDIDATE_ASIDE");
+		expect(sent(mock, 1)).not.toContain("LEAK_CANDIDATE_STEER");
 	});
 
-	it("#queueCustomMessage resumes a stranded aside instead of leaving it queued with no loop to drain it", async () => {
+	it("#queueCustomMessage schedules an idle steer without leaving it queued", async () => {
 		// The run can settle while #queueCustomMessage awaits normalization; promptCustomMessage's
-		// queueOnly path on an idle session hits the same code and must wake the aside itself.
+		// queueOnly path on an idle session hits the same code and must start its queued turn.
 		const { session, mock } = createSession();
-		let observedRecords: unknown[] | undefined;
-		session.setIrcWakeTurnObserver(records => {
-			observedRecords = records;
-			return undefined;
-		});
 
-		await session.promptCustomMessage(extAside("SETTLED_RACE_ASIDE"), {
-			streamingBehavior: "aside",
+		await session.promptCustomMessage(extMessage("SETTLED_RACE_STEER"), {
+			streamingBehavior: "steer",
 			queueOnly: true,
 		});
 		await session.waitForIdle();
 
-		expect(JSON.stringify(observedRecords)).toContain("SETTLED_RACE_ASIDE");
 		expect(mock.calls).toHaveLength(1);
-		expect(sent(mock, 0)).toContain("SETTLED_RACE_ASIDE");
+		expect(sent(mock, 0)).toContain("SETTLED_RACE_STEER");
 	});
 
-	it("sendCustomMessage(deliverAs: 'aside') folds into context instead of starting a turn after a user interrupt", async () => {
+	it("sendCustomMessage(deliverAs: 'steer') folds into context instead of starting a turn after a user interrupt", async () => {
 		// A user Esc that settled the run (possibly while normalization ran) must not be undone by
 		// a fresh autonomous turn.
 		const slow = createSlowTool();
@@ -453,18 +420,69 @@ describe("AgentSession aside delivery", () => {
 		await session.waitForIdle();
 		const callsBefore = mock.calls.length;
 
-		const dispatched = await session.sendCustomMessage(extAside("SUPPRESSED_ASIDE"), { deliverAs: "aside" });
+		const dispatched = await session.sendCustomMessage(extMessage("SUPPRESSED_STEER"), { deliverAs: "steer" });
 
 		expect(dispatched).toBe(false);
 		expect(mock.calls).toHaveLength(callsBefore);
-		expect(transcriptCount(session, "SUPPRESSED_ASIDE")).toBe(1);
+		expect(transcriptCount(session, "SUPPRESSED_STEER")).toBe(1);
 	});
 
-	it("sendCustomMessage(deliverAs: 'aside') reports false when the agent-initiated turn never dispatches", async () => {
+	it("a steer dropped after user stop does not enable a background wake to restart the run", async () => {
+		const started = Promise.withResolvers<void>();
+		const { session, mock } = createSession({ responses: [stall(started)] });
+		const run = session.prompt("go");
+		await started.promise;
+
+		const normalize = holdNormalize();
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const dropped = session.prompt("discard this steer", {
+			images: [image],
+			streamingBehavior: "steer",
+			throwOnDrop: true,
+		});
+		await normalize.started.promise;
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await run.catch(() => {});
+		normalize.release.resolve();
+		await expect(dropped).rejects.toBeInstanceOf(PromptDroppedError);
+
+		session.yieldQueue.register<string>("stop-latch-probe", {
+			build: entries => ({
+				role: "custom",
+				customType: "stop-latch-probe",
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		await session.yieldQueue.enqueueWithReceipt("stop-latch-probe", "PROBE");
+		expect(mock.calls).toHaveLength(1);
+		expect(transcriptCount(session, "PROBE")).toBe(1);
+	});
+
+	it("keeps late TTSR warnings queued until an explicit turn instead of waking an idle session", async () => {
+		const { session, mock } = createSession();
+		session.yieldQueue.enqueue("ttsr-injection", { content: "LATE_TTSR_WARNING", ruleNames: ["test-rule"] });
+
+		expect(mock.calls).toHaveLength(0);
+		expect(session.yieldQueue.has("ttsr-injection")).toBe(true);
+		await session.prompt("continue");
+		await session.waitForIdle();
+
+		expect(mock.calls.length).toBeGreaterThan(0);
+		expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes("LATE_TTSR_WARNING"))).toBe(true);
+		expect(session.yieldQueue.has("ttsr-injection")).toBe(false);
+	});
+
+	it("a triggered custom steer reports false when its agent-initiated turn never dispatches", async () => {
 		// An abort racing the usage-aware preflight returns before agent.prompt; callers treating the
 		// boolean as proof of dispatched work (RPC's hasAgentMessageTask gate) must see false.
 		const { session, mock } = createSession();
-		const dispatched = session.sendCustomMessage(extAside("PREFLIGHT_RACE_ASIDE"), { deliverAs: "aside" });
+		const dispatched = session.sendCustomMessage(extMessage("PREFLIGHT_RACE_STEER"), {
+			deliverAs: "steer",
+			triggerTurn: true,
+		});
 		// isStreaming flips synchronously with the preflight's abort-controller registration; abort
 		// lands inside the preflight's first await.
 		while (!session.isStreaming) await Promise.resolve();
@@ -510,12 +528,12 @@ describe("AgentSession aside delivery", () => {
 	it("IrcBridge.restorePending merges a rolled-back snapshot ahead of records queued during the rollback", () => {
 		// e.g. an IRC auto-reply appended while a rolled-back switchSession's async work ran.
 		const irc = new IrcBridge(bridgeHost());
-		const original = userAside("ORIGINAL");
-		irc.queueAside([original]);
+		const original = userMessage("ORIGINAL");
+		irc.queueBoundary([original]);
 		const snapshot = irc.clearPending();
 		expect(irc.hasPending()).toBe(false);
-		const duringRollback = userAside("DURING_ROLLBACK");
-		irc.queueAside([duringRollback]);
+		const duringRollback = userMessage("DURING_ROLLBACK");
+		irc.queueBoundary([duringRollback]);
 
 		irc.restorePending(snapshot);
 		expect(irc.drainPending()).toEqual([original, duringRollback]);
@@ -533,8 +551,34 @@ describe("AgentSession aside delivery", () => {
 		expect(irc.hasPending()).toBe(false);
 	});
 
+	it("restores an IRC record when a later stop-boundary cancellation discards it", async () => {
+		const original = Agent.prototype.setBoundaryMessageProvider;
+		let getBoundaryMessages: Parameters<Agent["setBoundaryMessageProvider"]>[0];
+		spyOn(Agent.prototype, "setBoundaryMessageProvider").mockImplementation(function (this: Agent, provider) {
+			if (provider) getBoundaryMessages = provider;
+			original.call(this, provider);
+		});
+		const started = Promise.withResolvers<void>();
+		const { session } = createSession({ responses: [stall(started)], config: { agentId: "Main" } });
+		const run = session.prompt("go");
+		await started.promise;
+		await session.deliverIrcMessage(ircMessage("cancelled-boundary", "Peer", "Main", "still pending"));
+
+		if (!getBoundaryMessages) throw new Error("Session did not register its boundary provider");
+		const boundary = await getBoundaryMessages("stop");
+		const first = boundary[0];
+		if (typeof first !== "function") throw new Error("Expected a pending IRC boundary message");
+		const message = first() as CommittableBoundaryMessage;
+		message[BOUNDARY_MESSAGE_DISCARD]?.(new Error("follow-up queue cancelled"));
+		await setImmediate();
+
+		expect(session.hasQueuedIrcFrom("Peer")).toBe(true);
+		await session.dispose();
+		await run.catch(() => {});
+	});
+
 	it("IrcBridge parks deferred wakes where turn injection cannot flush them", () => {
-		// Flushing a pooled deferred wake as an ordinary aside, with no observer, would never answer the sender.
+		// Flushing a pooled deferred wake as a regular boundary message, with no observer, would never answer the sender.
 		const emitted: AgentMessage[] = [];
 		const irc = new IrcBridge(
 			bridgeHost({
@@ -543,40 +587,40 @@ describe("AgentSession aside delivery", () => {
 				} as unknown as Agent,
 			}),
 		);
-		const aside = userAside("NOTE");
+		const boundaryNote = userMessage("NOTE");
 		irc.queueDeferredWake([peerWake]);
-		irc.queueAside([aside]);
+		irc.queueBoundary([boundaryNote]);
 		expect(irc.hasPending()).toBe(true);
 		irc.flushPending();
-		expect(emitted).toEqual([aside, aside]);
+		expect(emitted).toEqual([boundaryNote, boundaryNote]);
 		expect(irc.drainPending()).toEqual([]);
 		expect(irc.drainDeferredWakes()).toEqual([peerWake]);
 		expect(irc.hasPending()).toBe(false);
 	});
 
-	it("validates the session generation before an idle sendCustomMessage aside dispatch", async () => {
+	it("validates the session generation before an idle sendCustomMessage steer", async () => {
 		// Normalization outliving a concurrent newSession() must not prompt or fold the stale message.
 		const { session } = createSession();
 		const normalize = holdNormalize();
 		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
 		const dispatched = session.sendCustomMessage(
 			{
-				customType: "ext-aside",
-				content: [{ type: "text", text: "IDLE_GENERATION_ASIDE" }, image],
+				customType: "ext-message",
+				content: [{ type: "text", text: "IDLE_GENERATION_STEER" }, image],
 				display: true,
 				attribution: "agent",
 			},
-			{ deliverAs: "aside" },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		await normalize.started.promise;
 		await session.newSession();
 		normalize.release.resolve();
 
 		expect(await dispatched).toBe(false);
-		expect(transcriptCount(session, "IDLE_GENERATION_ASIDE")).toBe(0);
+		expect(transcriptCount(session, "IDLE_GENERATION_STEER")).toBe(0);
 	});
 
-	it("rejects a queued custom aside with throwOnDrop when newSession replaces its transcript", async () => {
+	it("rejects a queued custom steer with throwOnDrop when newSession replaces its transcript", async () => {
 		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
 		const { session } = createSession({ config: { sessionManager } });
 		await session.prompt("original session");
@@ -585,12 +629,12 @@ describe("AgentSession aside delivery", () => {
 		const originalFile = sessionManager.getSessionFile();
 		if (!originalFile) throw new Error("Expected original session file");
 
-		const marker = "DROPPED_CUSTOM_ASIDE";
+		const marker = "DROPPED_CUSTOM_STEER";
 		const normalize = holdNormalize();
 		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
-		const aside = session.promptCustomMessage(
-			{ ...extAside(marker, true), content: [{ type: "text", text: marker }, image] },
-			{ streamingBehavior: "aside", queueOnly: true, throwOnDrop: true },
+		const queued = session.promptCustomMessage(
+			{ ...extMessage(marker, true), content: [{ type: "text", text: marker }, image] },
+			{ streamingBehavior: "steer", queueOnly: true, throwOnDrop: true },
 		);
 		try {
 			await normalize.started.promise;
@@ -599,16 +643,15 @@ describe("AgentSession aside delivery", () => {
 			normalize.release.resolve();
 		}
 
-		await expect(aside).rejects.toBeInstanceOf(PromptDroppedError);
+		await expect(queued).rejects.toBeInstanceOf(PromptDroppedError);
 		await session.waitForIdle();
 		expect(await Bun.file(originalFile).text()).not.toContain(marker);
 		expect(JSON.stringify(sessionManager.getEntries())).not.toContain(marker);
 		expect(transcriptCount(session, marker)).toBe(0);
 	});
 
-	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {
-		// newSession() disconnects the agent before bumping the generation; an aside resolving in that
-		// gap must not wake agent.prompt() on the disconnected agent.
+	it("drops a steer that finishes preprocessing while newSession() has disconnected the agent", async () => {
+		// newSession() disconnects before it bumps the generation; late admission must not queue on that gap.
 		const started = Promise.withResolvers<void>();
 		const { session, mock } = createSession({ responses: [stall(started)] });
 		const run = session.prompt("go");
@@ -626,26 +669,24 @@ describe("AgentSession aside delivery", () => {
 		});
 		const normalize = holdNormalize();
 
-		const aside = session.sendUserMessage("DISCONNECTED_ASIDE", { deliverAs: "aside" });
+		const queued = session.sendUserMessage("DISCONNECTED_STEER", { deliverAs: "steer" });
 		await normalize.started.promise;
 		const created = session.newSession();
 		// Disconnect/abort have run; agent.reset() and the generation bump have not.
 		await advisorsGateReached.promise;
 		normalize.release.resolve();
-		await aside;
-		// A stray wake starts agent.prompt() asynchronously.
-		for (let i = 0; i < 5; i++) await Promise.resolve();
-		expect(mock.calls).toHaveLength(1);
+		await expect(queued).rejects.toBeInstanceOf(PromptDroppedError);
 
 		releaseAdvisorsGate.resolve();
 		expect(await created).toBe(true);
 		await run.catch(() => {});
 		await session.waitForIdle();
-		expect(transcriptCount(session, "DISCONNECTED_ASIDE")).toBe(0);
+		expect(mock.calls).toHaveLength(1);
+		expect(transcriptCount(session, "DISCONNECTED_STEER")).toBe(0);
 	});
 
-	it("preserves a normalized aside across a rolled-back switchSession()", async () => {
-		// switchSession() bumps the generation, then restores it on failure; an aside normalized in
+	it("preserves a normalized steer across a rolled-back switchSession()", async () => {
+		// switchSession() bumps the generation, then restores it on failure; a steer normalized in
 		// that window belongs to the still-live original session.
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const targetFile = await createTargetSessionFile(sessionDir);
@@ -671,9 +712,9 @@ describe("AgentSession aside delivery", () => {
 			rollbackReached.resolve();
 			await releaseRollback.promise;
 		});
-		let asideSettled = false;
-		const aside = session.sendUserMessage("ROLLBACK_ASIDE", { deliverAs: "aside" }).then(() => {
-			asideSettled = true;
+		let steerSettled = false;
+		const queued = session.sendUserMessage("ROLLBACK_STEER", { deliverAs: "steer" }).then(() => {
+			steerSettled = true;
 		});
 
 		await normalize.started.promise;
@@ -685,13 +726,13 @@ describe("AgentSession aside delivery", () => {
 		});
 		normalize.release.resolve();
 		await setImmediate();
-		expect(asideSettled).toBe(false);
+		expect(steerSettled).toBe(false);
 
 		failSetSessionFile.resolve();
 		await rollbackReached.promise;
 		await setImmediate();
-		// The restored generation owns the aside again while readiness still awaits reconciliation.
-		expect(asideSettled).toBe(true);
+		// The restored generation owns the steer again while readiness still awaits reconciliation.
+		expect(steerSettled).toBe(true);
 		expect(session.isSessionTransitioning).toBe(true);
 		expect(ready).toBe(false);
 
@@ -701,8 +742,8 @@ describe("AgentSession aside delivery", () => {
 		await session.waitForIdle();
 		expect(session.isSessionTransitioning).toBe(false);
 		expect(mock.calls).toHaveLength(2);
-		expect(sent(mock, 1)).toContain("ROLLBACK_ASIDE");
-		await aside;
+		expect(sent(mock, 1)).toContain("ROLLBACK_STEER");
+		await queued;
 		await run.catch(() => {});
 	});
 
@@ -752,10 +793,10 @@ describe("AgentSession aside delivery", () => {
 		const { session, mock, events, wakeCalled, observerFinished, gate } = createBackgroundJobSession([
 			stall(started, "go turn"),
 		]);
-		// The agent-attributed run opens no observation; only the aside wake turn does.
+		// The agent-attributed run opens no observation; only the IRC wake turn does.
 		const run = session.prompt("go", { attribution: "agent" });
 		await started.promise;
-		await session.sendUserMessage("WAKE_BG_ASIDE", { deliverAs: "aside" });
+		await session.sendUserMessage("WAKE_BG_STEER", { deliverAs: "steer" });
 		await session.abort({ reason: "internal" });
 		await session.waitForIdle();
 		await run.catch(() => {});
@@ -854,8 +895,6 @@ describe("AgentSession aside delivery", () => {
 			session.sendUserMessage(text, { deliverAs: "steer" }),
 		"sendUserMessage({ deliverAs: 'followUp' })": (session: AgentSession, text: string) =>
 			session.sendUserMessage(text, { deliverAs: "followUp" }),
-		"sendUserMessage({ deliverAs: 'aside' })": (session: AgentSession, text: string) =>
-			session.sendUserMessage(text, { deliverAs: "aside" }),
 	};
 	it.each(Object.keys(queueMentionVia) as (keyof typeof queueMentionVia)[])(
 		"a mention queued mid-run through session.%s mints its alias and rides the session-agent notice",
@@ -895,7 +934,7 @@ describe("AgentSession aside delivery", () => {
 			["steer", plain],
 		],
 		[
-			["sendUserMessage({ deliverAs: 'aside' })", mention],
+			["sendUserMessage({ deliverAs: 'steer' })", mention],
 			["steer", plain],
 		],
 	] as const)("messages queued as %j then %j announce the mention once", async (first, second) => {

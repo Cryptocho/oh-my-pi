@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type AgentMessage, ASIDE_MESSAGE_COMMIT, type CommittableAsideMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, BOUNDARY_MESSAGE_COMMIT, type CommittableBoundaryMessage } from "@oh-my-pi/pi-agent-core";
 import { type YieldDispatcher, YieldQueue } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
 import { liveAfterGc } from "../helpers/gc";
 
@@ -12,7 +12,7 @@ function userMessage(text: string): AgentMessage {
 const texts = (messages: AgentMessage[]) => messages.map(message => ("content" in message ? message.content : ""));
 
 /** A queue recording what it injects; idle injection is `injectIdle` when given. */
-function createHarness(streaming: boolean, injectIdle?: (messages: CommittableAsideMessage[]) => Promise<void>) {
+function createHarness(streaming: boolean, injectIdle?: (messages: CommittableBoundaryMessage[]) => Promise<void>) {
 	const state = { streaming };
 	const streamingMessages: AgentMessage[] = [];
 	const idleBatches: AgentMessage[][] = [];
@@ -44,7 +44,7 @@ async function deliverOne(
 ): Promise<WeakRef<object>> {
 	const { queue, register, scheduledFlushes } = createHarness(lazy === true, async messages => {
 		transcript.push(...messages);
-		if (commits) messages[0][ASIDE_MESSAGE_COMMIT]?.();
+		if (commits) messages[0][BOUNDARY_MESSAGE_COMMIT]?.();
 		if (holdsTurn) await turn;
 		if (fails) throw turnFailure;
 	});
@@ -56,9 +56,9 @@ async function deliverOne(
 		(error: unknown) => (error === turnFailure ? "rejected" : error),
 	);
 	if (lazy) {
-		const message: CommittableAsideMessage = queue.drainLazy()[0]!()!;
+		const message: CommittableBoundaryMessage = queue.drainLazy()[0]!()!;
 		transcript.push(message);
-		message[ASIDE_MESSAGE_COMMIT]?.();
+		message[BOUNDARY_MESSAGE_COMMIT]?.();
 	} else {
 		flushes.push(scheduledFlushes[0]!());
 	}
@@ -175,19 +175,19 @@ describe("YieldQueue", () => {
 	// stripped the second delivery's hooks, so the later receipt never settled.
 	test("a saved settlement hook called again leaves a later delivery's hooks in place", async () => {
 		const { queue, register } = createHarness(true);
-		const shared: CommittableAsideMessage = userMessage("shared");
+		const shared: CommittableBoundaryMessage = userMessage("shared");
 		register("items", { build: () => shared });
 
 		const first = queue.enqueueWithReceipt("items", { id: "first" });
 		expect(queue.drainLazy()[0]!()).toBe(shared);
-		const staleCommit = shared[ASIDE_MESSAGE_COMMIT]!;
+		const staleCommit = shared[BOUNDARY_MESSAGE_COMMIT]!;
 		staleCommit();
 		await first;
 
 		const later = queue.enqueueWithReceipt("items", { id: "later" });
 		expect(queue.drainLazy()[0]!()).toBe(shared);
 		staleCommit();
-		shared[ASIDE_MESSAGE_COMMIT]?.();
+		shared[BOUNDARY_MESSAGE_COMMIT]?.();
 		await later;
 	});
 });

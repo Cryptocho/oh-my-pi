@@ -74,26 +74,26 @@ export interface QueuedMessageGate {
 	release(messages: readonly AgentMessage[]): void;
 }
 
-/** Called once an aside has been inserted into the agent's live context. */
-export const ASIDE_MESSAGE_COMMIT = Symbol("aside-message-commit");
-/** Called when an aside was drained but the agent loop ended before inserting it. */
-export const ASIDE_MESSAGE_DISCARD = Symbol("aside-message-discard");
+/** Called once a boundary message has been inserted into the agent's live context. */
+export const BOUNDARY_MESSAGE_COMMIT = Symbol("boundary-message-commit");
+/** Called when a boundary message was drained but not inserted into the live context. */
+export const BOUNDARY_MESSAGE_DISCARD = Symbol("boundary-message-discard");
 
-export type CommittableAsideMessage = AgentMessage & {
-	[ASIDE_MESSAGE_COMMIT]?: () => void;
-	[ASIDE_MESSAGE_DISCARD]?: (error: Error) => void;
+export type CommittableBoundaryMessage = AgentMessage & {
+	[BOUNDARY_MESSAGE_COMMIT]?: () => void;
+	[BOUNDARY_MESSAGE_DISCARD]?: (error: Error) => void;
 };
 
 /**
- * An aside entry: a ready {@link AgentMessage}, or a sync thunk evaluated at
+ * A boundary entry: a ready {@link AgentMessage}, or a sync thunk evaluated at
  * injection time that returns the message to inject or `null` to skip it. Thunks
  * let the producer make the final inject-or-drop decision against current state
  * (e.g. dropping late diagnostics a newer edit superseded).
  */
-export type AsideMessage = CommittableAsideMessage | (() => CommittableAsideMessage | null);
+export type BoundaryMessage = CommittableBoundaryMessage | (() => CommittableBoundaryMessage | null);
 
-/** Where the loop polls asides: after a tool batch (`"work"`) or after a turn without tool calls (`"stop"`). */
-export type AsideBoundary = "work" | "stop";
+/** Where the loop polls messages: after a tool batch (`"work"`) or after a turn without tool calls (`"stop"`). */
+export type BoundaryPhase = "work" | "stop";
 
 export interface AgentTurnEndContext {
 	/** Assistant/user message that just completed this turn boundary. */
@@ -121,26 +121,21 @@ export interface AgentTurnEndContext {
 
 /**
  * Optional host review for a terminal assistant candidate. Candidate events are
- * withheld until review accepts them; a non-empty result becomes private input
- * to a correction request and is not emitted as transcript events.
+ * withheld until review accepts them. Fresh queued input during review replaces
+ * the candidate before publication.
  */
 export interface AgentFinalReview {
 	/** Whether a final candidate from the next model response should be reviewed. */
 	enabled: () => boolean;
 	/**
 	 * Review a candidate before any of its message/turn events are published.
-	 * `messages` excludes `candidate`. Return feedback to reject the candidate,
-	 * or nothing/empty feedback to accept it.
+	 * `messages` excludes `candidate`. To reject it, deliver correction through
+	 * the ordinary steering queue before resolving; otherwise the candidate is
+	 * accepted.
 	 */
-	review: (
-		messages: AgentMessage[],
-		candidate: AssistantMessage,
-		signal?: AbortSignal,
-	) => Promise<AgentMessage[] | undefined>;
-	/** Called once feedback is part of a provider-bound request about to dispatch. */
-	onFeedback?: (feedback: AgentMessage[]) => void;
-	/** Called when a withheld candidate is discarded; the retry flag is true only for feedback-driven continuation. */
-	onDiscard?: (candidate: AssistantMessage, retryingWithFeedback: boolean) => void;
+	review: (messages: AgentMessage[], candidate: AssistantMessage, signal?: AbortSignal) => Promise<void>;
+	/** Called when a withheld candidate is discarded before publication. */
+	onDiscard?: (candidate: AssistantMessage) => void;
 }
 
 export interface AgentPreModelCallStop {
@@ -502,8 +497,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	hasIrcInterrupts?: () => boolean | Promise<boolean>;
 	/**
 	 * Peeks whether a background notice (finished job, exited supervised
-	 * process, output a running job was asked to report) is queued for aside
-	 * injection at the next boundary.
+	 * process, output a running job was asked to report) is queued for boundary
+	 * injection.
 	 *
 	 * Same rules as {@link hasIrcInterrupts}: non-consuming, only cuts
 	 * *interruptible* waits short, in either interruptMode. Without
@@ -514,16 +509,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * background.
 	 */
 	hasBackgroundCompletions?: () => boolean | Promise<boolean>;
-	/**
-	 * Peeks whether a passive aside (an extension or user message queued with
-	 * `deliverAs: "aside"`) is waiting for injection at the next boundary.
-	 *
-	 * Same rules as {@link hasBackgroundCompletions}: non-consuming, ends only
-	 * *interruptible* waits, never raises {@link ToolCallContext.steeringSignal}.
-	 * The host still injects the aside once at the boundary; ordinary running
-	 * tools finish first.
-	 */
-	hasQueuedAsides?: () => boolean | Promise<boolean>;
 	/**
 	 * Receives a tool's `onUpdate` frames that arrive after this run's event
 	 * stream ended: a call that returned while its background job keeps
@@ -541,21 +526,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	getFollowUpMessages?: (signal?: AbortSignal) => Promise<AgentMessage[]>;
 	/**
-	 * Returns non-interrupting "aside" messages to inject at a step boundary.
-	 *
-	 * Polled after each tool batch (before the next LLM call) AND at the yield
-	 * check. Unlike steering, these never abort foreground tools (only an
-	 * interruptible `wait` ends early, via the peek hooks) — they are passive
-	 * notifications (e.g. background-job completions, late LSP diagnostics) that
-	 * should reach the model between requests without waiting for the agent to
-	 * fully stop. Returned messages are appended to the context with normal
-	 * message events and keep the loop running so the model can react.
-	 *
-	 * `boundary` is `"work"` after a tool batch and `"stop"` when the model ended
-	 * its turn without tool calls; a provider may hold back messages that should
-	 * not extend a finished turn.
+	 * Returns messages to inject at a step boundary, after tool batches or when
+	 * the model would otherwise stop. These messages are appended to context with
+	 * normal message events and keep the loop running so the model can react.
+	 * The provider may hold back messages that should not extend a finished turn.
 	 */
-	getAsideMessages?: (boundary: AsideBoundary) => Promise<AsideMessage[]>;
+	getBoundaryMessages?: (phase: BoundaryPhase) => Promise<BoundaryMessage[]>;
 	/**
 	 * Hook fired right before the loop would exit.
 	 *
@@ -611,6 +587,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * actually dispatched. `context` is the provider context the request is built from.
 	 */
 	onModelCallDispatch?: (context: Context) => void;
+	/** Called once the dispatched stream request and its response processing have settled, errored, or aborted. */
+	onModelCallComplete?: () => void;
 
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
@@ -744,7 +722,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 		signal?: AbortSignal,
 	) => Promise<BeforeToolCallResult | undefined> | BeforeToolCallResult | undefined;
 	/**
-	 * Called after a turn ends and before the loop polls steering/asides for the
+	 * Called after a turn ends and before the loop polls steering/boundary messages for the
 	 * next iteration. `context` carries the just-finished turn; `context.willContinue`
 	 * is true when the current tool-loop batch is continuing without yielding to
 	 * post-turn steering.

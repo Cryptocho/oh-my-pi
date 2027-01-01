@@ -34,7 +34,10 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentTurnEndContext,
-	type AsideMessage,
+	type BoundaryMessage,
+	type BoundaryPhase,
+	BOUNDARY_MESSAGE_COMMIT,
+	BOUNDARY_MESSAGE_DISCARD,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	isFinalReviewPrefix,
@@ -801,6 +804,8 @@ import {
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
+const ADVISOR_BLOCKER_INTERRUPT_REASON = "Advisor blocker interrupted active work";
+
 /** Advisor settings whose edit toggles or rebuilds a running advisor. */
 const cfgAdvisorRuntimeInputs = combine({
 	enabled: cfgAdvisorEnabled,
@@ -1365,6 +1370,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#settledAgentEnd: AgentEndEvent | undefined;
 	/** A run is open: from its first `agent_start` until its `agent_end` (see {@link isRunActive}). */
 	#runActive = false;
+	/** True from provider dispatch until its response stream settles, including buffered/pre-token streams. */
+	#modelCallInFlight = false;
 	/** The open run's latest loop end; undefined while that loop is live or still routing. */
 	#loopEnd: LoopEnd | undefined;
 	/** Settles when the open run ends or is abandoned; see {@link waitForRunEnd}. */
@@ -1376,7 +1383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#sessionChangeCallbacks = new Set<() => void>();
 	#observedSessionId: string | undefined;
 
-	/** Messages queued to be included with the next user prompt as context ("asides"). */
+	/** Hidden custom messages queued to be included with the next prompt. */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
@@ -1773,13 +1780,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #preparingSteers = new Set<Promise<void>>();
 	#promptGeneration = 0;
 	// abort() can finish in a message_end listener before queued settle work runs.
-	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
-	 *  queue (restored on a rolled-back switchSession()). A message-queueing call that spans an
+	/** Bumped by newSession()/switchSession() at the same point they clear pending IRC and
+	 *  boundary messages (restored on a rolled-back switchSession()). A message-queueing call that spans an
 	 *  await (image normalization) captures this before the await and checks
 	 *  it again right before enqueueing into IrcBridge, so a record started for the outgoing
 	 *  session cannot land in a different session's queue after the transition. Deliberately
-	 *  distinct from #promptGeneration, which also changes on a plain abort() — asides must still
-	 *  enqueue and fold/resume normally across an in-session interrupt, only a session identity
+	 *  distinct from #promptGeneration, which also changes on a plain abort() — boundary messages
+	 *  still enqueue and fold/resume across an in-session interrupt; only a session identity
 	 *  change should drop them. */
 	#sessionGeneration = 0;
 	/** Advances when a fresh transcript starts: `/clear` or `/new`. Resuming or reloading an
@@ -1789,7 +1796,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Latest `session_init` of the transcript the model calls ran on; `init` is null when it has none. */
 	#sessionInit: { sessionFile: string | undefined; init: PersistedSessionInit | null } | undefined;
 	/** Settles when switchSession commits or restores its previous generation on rollback.
-	 *  newSession never rolls its generation back, so it does not delay stale aside/SDK calls. */
+	 *  newSession never rolls its generation back, so it does not delay stale queue/SDK calls. */
 	#sessionGenerationSettled: Promise<void> | undefined;
 	/** Readiness barrier for the outermost session/transcript transition, including all
 	 *  hooks and rollback reconciliation, independently of when its generation settles. */
@@ -2080,15 +2087,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.#scheduleQueuedMessageDrain();
-		this.#resumeStrandedIrcAsides();
+		this.#resumeStrandedBoundaryMessages();
 	}
 
-	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
+	/** IRC records that arrive after the loop's final boundary poll — or while an abort skipped that
 	 *  poll — land in pending IRC queues with no loop left to drain them; the queued-message drain's
 	 *  gate (agent.hasQueuedMessages()) does not count peer IRC interrupts. Once idle, wake a turn so
 	 *  the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
-	 *  resume turn whose aside poll already consumes these (no double-wake). */
-	#resumeStrandedIrcAsides(): void {
+	 *  resume turn whose boundary poll already consumes these (no double-wake). */
+	#resumeStrandedBoundaryMessages(): void {
 		if (this.#queueDrainPauseDepth > 0 || this.#isDisposed || this.isStreaming || !this.#irc.hasPending()) {
 			return;
 		}
@@ -2106,14 +2113,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 		if (this.#unsubscribeAgent === undefined) return;
 		if (this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()) return;
-		// Parked and windowed wake records resume alongside ordinary stranded asides;
+		// Parked and windowed wake records resume alongside other stranded boundary messages;
 		// they were already decided wake-intended when queued.
 		const records = [...this.#irc.drainDeferredWakes(), ...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()];
 		if (this.#advisors.autoResumeSuppressed) {
 			// A user interrupt is still in effect (it reclaimed advisor cards, and an
 			// editor-restoring one recorded the visible agent work it withdrew, to keep the run
 			// the user stopped from auto-resuming). Only a real peer IRC message justifies waking a fresh
-			// turn here; extension/user asides fold into context, staying user-driven
+			// turn here; non-IRC boundary messages fold into context, staying user-driven
 			// until the next deliberate prompt.
 			const wake: AgentMessage[] = [];
 			const fold: AgentMessage[] = [];
@@ -2129,10 +2136,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Append messages to the transcript without starting a turn; the next turn sends them to the
-	 *  model. Used for stranded IRC and other asides, advisor cards, and messages an interrupt records. All records
+	 *  model. Used for stranded IRC and other boundary messages, advisor cards, and messages an interrupt records. All records
 	 *  (custom and non-custom alike) route through emitExternalEvent so message_end both appends to
 	 *  context and notifies event listeners — #persistMessageEnd handles custom-role persistence
-	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom aside that
+	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom message that
 	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
 	 *  (extension-ui-controller's #applyCustomMessageDisplay), matching IrcBridge.flushPending(). */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
@@ -2140,6 +2147,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
 		}
+	}
+
+	/** Restores IRC records the core discarded before injection, unless their transcript changed meanwhile. */
+	#restoreDiscardedIrcBoundaryMessages(records: AgentMessage[], sessionGeneration: number): void {
+		void (async () => {
+			if (this.isSessionTransitioning) await this.waitForSessionTransition();
+			if (this.#isDisposed || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+			if (this.#sessionGeneration !== sessionGeneration) return;
+			this.#irc.restoreDrained(records);
+			this.#resumeStrandedBoundaryMessages();
+		})().catch(error => logger.warn("IRC boundary restore after cancellation failed", { error: String(error) }));
 	}
 
 	/** Draw and save the rows kept out of context that a live run queued (see {@link #pendingExcludedRows}). */
@@ -2173,7 +2191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Re-validates a #sessionGeneration snapshot captured before an aside/SDK call's await.
+	/** Re-validates a #sessionGeneration snapshot captured before a queue/SDK call's await.
 	 *  A mismatch alone does not mean the record's source session is gone —
 	 *  switchSession() restores the exact prior generation on rollback — so wait out any in-flight
 	 *  generation change (#sessionGenerationSettled) and recheck rather than discarding immediately.
@@ -2188,7 +2206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return false;
 	}
 
-	/** Wake a turn for incoming IRC — idle delivery and stranded-aside resume both route here. The
+	/** Wake a turn for incoming IRC — idle delivery and stranded-boundary resume both route here. The
 	 *  records wait out the idle delivery window, whose close starts one turn for them and whatever
 	 *  else was delivered meanwhile ({@link #closeIdleDeliveryWindow}). */
 	#wakeForIrc(records: AgentMessage[]): void {
@@ -2216,7 +2234,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A newer window delivers what this one held.
 			if (this.#idleDeliveryWindow !== undefined && this.#idleDeliveryWindow !== window) return;
 			this.#idleDeliveryWindow = undefined;
-			// Held IRC wakes stay queued for the stranded-aside resume; abort re-requests the yield flush.
+			// Held IRC wakes stay queued for the stranded-boundary resume; abort re-requests the yield flush.
 			this.#idleYieldFlush = undefined;
 			this.yieldQueue.cancelIdleFlushScheduling();
 		};
@@ -2251,7 +2269,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.hasAdmittedSubmission) {
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
 			void this.waitForAdmittedSubmissions().then(() => {
-				this.#resumeStrandedIrcAsides();
+				this.#resumeStrandedBoundaryMessages();
 				this.yieldQueue.requestIdleFlush();
 			});
 			return;
@@ -2286,7 +2304,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#foldIdleDeliveriesIntoPrompt(): void {
 		const wakes = this.#irc.drainIdleWakes();
 		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
-		else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
+		else this.#irc.queueBoundary(this.#parkHeldPeerWakes(wakes));
 		this.#irc.flushPending();
 		const delivery = this.yieldQueue.takeIdle();
 		if (delivery.messages.length === 0) return;
@@ -2307,17 +2325,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Returns whether the wake dispatches: false when it parked or deferred the records instead. */
 	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
 		if (this.#queueDrainPauseDepth > 0) {
-			this.#irc.queueAside(wakeRecords);
+			this.#irc.queueBoundary(wakeRecords);
 			return false;
 		}
 		// The owner has not prompted the assignment yet: a wake turn now would run on the
 		// system prompt alone and the assignment would then lose the prompt race (#17587).
-		// Parent records ride the first prompt's turn (#promptWithMessage flushes asides);
+		// Parent records ride the first prompt's turn (#promptWithMessage flushes boundary messages);
 		// a peer's keep a wake turn of their own once that run allows it, as under a hold.
 		if (this.#ircAwaitingAssignment) {
 			for (const record of wakeRecords) {
 				if (this.#irc.isPeerMessage(record)) this.#irc.queueDeferredWake([record]);
-				else this.#irc.queueAside([record]);
+				else this.#irc.queueBoundary([record]);
 			}
 			return false;
 		}
@@ -2345,17 +2363,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (this.hasAdmittedSubmission) {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
 						// into its turn; whatever is still pending once it settles wakes as usual.
-						this.#irc.queueAside(wakeRecords);
+						this.#irc.queueBoundary(wakeRecords);
 						await this.waitForAdmittedSubmissions();
-						this.#resumeStrandedIrcAsides();
+						this.#resumeStrandedBoundaryMessages();
 						return;
 					}
 					if (this.#promptGeneration !== promptGeneration) {
 						// An abort during the wait never saw this wake start, so it does not cancel it: the records
-						// take the stranded-aside path, which wakes for IRC messages as a delivery right after the
-						// abort would, and folds other asides while the user's interrupt holds.
-						this.#irc.queueAside(wakeRecords);
-						this.#resumeStrandedIrcAsides();
+						// take the stranded-boundary path, which wakes for IRC messages as a delivery right after the
+						// abort would, and folds other boundary messages while the user's interrupt holds.
+						this.#irc.queueBoundary(wakeRecords);
+						this.#resumeStrandedBoundaryMessages();
 						return;
 					}
 					this.#startIrcWake(wakeRecords);
@@ -2412,14 +2430,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// A pooled turn owns this worker (installed, running, or
 					// dispatch-imminent): park wake-intended records where pooled
 					// turns cannot flush them, for a monitored wake after clearing.
-					// Flushing them as ordinary asides would feed them to the batch
+					// Flushing them as ordinary boundary messages would feed them to the batch
 					// with no observer to reply to the sender.
 					this.#irc.queueDeferredWake(records);
 					logger.debug("IRC wake turn parked while pooled");
 					return;
 				}
 				if (this.agent.state.isStreaming) {
-					this.#irc.queueAside(records);
+					this.#irc.queueBoundary(records);
 					logger.debug("IRC wake turn deferred behind the running turn");
 					return;
 				}
@@ -2437,13 +2455,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				delivery?.discard(toError(error));
 				if (error instanceof AgentBusyError) {
 					// Lost the prompt race after passing the checks above: an
-					// ordinary running turn takes these as asides, but a pooled
+					// ordinary running turn takes these at a boundary, but a pooled
 					// turn must not flush them, so park them instead.
 					if (this.#workPoolYieldItems.length > 0) {
 						this.#irc.queueDeferredWake(records);
 						logger.debug("IRC wake turn parked while pooled");
 					} else {
-						this.#irc.queueAside(records);
+						this.#irc.queueBoundary(records);
 						logger.debug("IRC wake turn deferred behind the running turn");
 					}
 					return;
@@ -2616,7 +2634,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Record a suppressed advisor concern as visible, persisted advice without
 	 *  triggering a turn. When the agent is idle (the normal post-interrupt case,
 	 *  including the post-prompt unwind window where the core loop has ended), emit
-	 *  message_start/message_end like #flushPendingIrcAsides so #handleAgentEvent
+	 *  message_start/message_end like #flushPendingIrcMessages so #handleAgentEvent
 	 *  renders it live (TUI/ACP) and persists it as a CustomMessageEntry. Only while
 	 *  an abort is still tearing a live turn down do we park it hidden, so abort's
 	 *  settle step replays it once idle — never appended into a live streamMessage. */
@@ -2626,6 +2644,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		this.#recordWithoutTurn([card]);
+	}
+
+	/** Synchronously enqueue advisor advice as a real steer, interrupting active work only for blockers. */
+	#deliverAdvisorMessage(card: CustomMessage, options?: { interrupt?: boolean }): "queued" | "preserved" | "dropped" {
+		if (this.#isDisposed) return "dropped";
+		const agentIsStreaming = this.agent.state.isStreaming;
+		const clientDefersIdleTurns =
+			this.#clientBridge?.deferAgentInitiatedTurns === true && this.#clientPromptInFlightCount === 0;
+		if (this.#abortInProgress || this.#advisors.autoResumeSuppressed || clientDefersIdleTurns) {
+			try {
+				this.#preserveAdvisorCard(card);
+				return "preserved";
+			} catch (error) {
+				logger.debug("advisor card preservation failed", { err: String(error) });
+				return "dropped";
+			}
+		}
+		// Terminal review state can outlive the reviewed request while Core reuses the
+		// open turn for a correction request. Runtime activity, not that prior boundary,
+		// decides whether a blocker must interrupt.
+		const activeWork = this.#modelCallInFlight || this.agent.state.pendingToolCalls.size > 0;
+		if (options?.interrupt && agentIsStreaming && activeWork) {
+			this.agent.abort(new Error(ADVISOR_BLOCKER_INTERRUPT_REASON));
+		}
+		try {
+			this.#allowQueuedMessageDrainRetry();
+			this.agent.steer(card);
+			if (!agentIsStreaming) this.#scheduleIdleQueueDrain();
+			return "queued";
+		} catch (error) {
+			logger.debug("advisor steer enqueue failed", { err: String(error) });
+			return "dropped";
+		}
 	}
 
 	#resetInFlight(): void {
@@ -3040,9 +3091,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				// A user interrupt is still in effect: background completions (async job
-				// results, launch completions, MCP/advisor asides) must not restart
+				// results, launch completions, MCP and other internal notices) must not restart
 				// the run the user stopped. Fold them into context so the next deliberate
-				// prompt sees them — same policy as #resumeStrandedIrcAsides — until a later
+				// prompt sees them — same policy as #resumeStrandedBoundaryMessages — until a later
 				// turn has ended on its own.
 				if (this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt) {
 					logger.debug("Background delivery folded into context without a turn", {
@@ -3107,8 +3158,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#isDisposed || !isLaunchCompletionOwner(entry.owner, this.sessionManager.getSessionId()),
 			build: buildLaunchCompletionBatchMessage,
 		});
+		this.yieldQueue.register<{ content: string; ruleNames: string[] }>("ttsr-injection", {
+			skipIdleFlush: true,
+			build: entries => ({
+				role: "custom",
+				customType: "ttsr-injection",
+				content: entries.map(entry => entry.content).join("\n\n"),
+				display: false,
+				details: { rules: [...new Set(entries.flatMap(entry => entry.ruleNames))] },
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
 		// Background-job completions / late diagnostics are pulled into the run at
-		// each step boundary as non-interrupting asides. Peer IRCs share the aside
+		// each step boundary as non-interrupting boundary messages. Peer IRCs share the
 		// injection boundary; all but progress notes and peer broadcasts (a broadcast
 		// from the waiter's ancestor interrupts too) expose a non-consuming interrupt
 		// peek so `wait` can return early before the boundary drains them.
@@ -3124,12 +3187,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable("passive-job-result") ||
-			this.yieldQueue.hasDeliverable("passive-job-notify");
-		// Passive asides (`deliverAs: "aside"`) also end an interruptible `wait`
-		// instead of sitting behind it. Deferred wakes are not peeked: no
-		// boundary injection would drain them. Foreground tools are unaffected.
-		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
-		this.agent.setAsideMessageProvider(boundary => {
+			this.yieldQueue.hasDeliverable("passive-job-notify") ||
+			this.yieldQueue.hasDeliverable("ttsr-injection");
+		// Deferred IRC wakes are not peeked: no boundary injection would drain them.
+		// Foreground tools are unaffected by the boundary-message provider.
+		this.agent.setBoundaryMessageProvider(async (boundary: BoundaryPhase) => {
 			// A passive result not yet presented when the final answer is ready belongs
 			// to explicit wait/proc inspection, not another model call at the stop boundary.
 			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
@@ -3141,13 +3203,52 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
 			let hasDelivery = false;
-			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
+			const sessionGeneration = this.#sessionGeneration;
+			const pendingIrcRecords = this.#irc.drainPending({ keepPeerMessages });
+			const discardedIrcRecords = new Set<AgentMessage>();
+			let restoreScheduled = false;
+			const scheduleIrcRestore = (): void => {
+				if (restoreScheduled) return;
+				restoreScheduled = true;
+				queueMicrotask(() => {
+					const records = pendingIrcRecords.filter(record => discardedIrcRecords.has(record));
+					if (records.length > 0) this.#restoreDiscardedIrcBoundaryMessages(records, sessionGeneration);
+				});
+			};
+			const queued: BoundaryMessage[] = pendingIrcRecords.map(record => () => {
+				let settled = false;
+				const cleanup = (): void => {
+					Reflect.deleteProperty(record, BOUNDARY_MESSAGE_COMMIT);
+					Reflect.deleteProperty(record, BOUNDARY_MESSAGE_DISCARD);
+				};
+				Object.defineProperties(record, {
+					[BOUNDARY_MESSAGE_COMMIT]: {
+						configurable: true,
+						value: () => {
+							if (settled) return;
+							settled = true;
+							cleanup();
+						},
+					},
+					[BOUNDARY_MESSAGE_DISCARD]: {
+						configurable: true,
+						value: () => {
+							if (settled) return;
+							settled = true;
+							cleanup();
+							discardedIrcRecords.add(record);
+							scheduleIrcRestore();
+						},
+					},
+				});
+				return record;
+			});
 			queued.push(...this.yieldQueue.drainLazy());
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
 			// A description that settled after its image was sent rides the next model call.
 			if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
-			const thunks: AsideMessage[] = queued.map(entry => () => {
+			const thunks: BoundaryMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
 				if (message) hasDelivery = true;
 				return message;
@@ -3291,8 +3392,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
 		this.agent.setOnModelCallDispatch(() => {
+			this.#modelCallInFlight = true;
 			this.#persistFoldedHead();
 			this.#tools.markHeadSent();
+		});
+		this.agent.setOnModelCallComplete(() => {
+			this.#modelCallInFlight = false;
 		});
 		this.#secrets =
 			config.secrets ??
@@ -3480,7 +3585,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
-			yieldQueue: this.yieldQueue,
 			obfuscator: () => this.#obfuscator,
 			imageDescriptions: config.imageDescriptions,
 			providerSessionState: this.#providerSessionState,
@@ -3491,16 +3595,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onSseEvent: this.#onSseEvent,
 			isDisposed: () => this.#isDisposed,
 			abortInProgress: () => this.#abortInProgress,
-			clientBridge: () => this.#clientBridge,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
+			deliverAdvisorMessage: (message, options) => this.#deliverAdvisorMessage(message, options),
 			extractQueuedAdvisorCards: () => this.#extractQueuedAdvisorCards(),
 			dropPendingAdvisorCards: () => {
 				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isAdvisorCard(message));
 			},
 			preserveAdvisorCard: card => this.#preserveAdvisorCard(card),
-			hasPendingNextTurnMessages: () => this.#pendingNextTurnMessages.length > 0,
 			convertToLlmForSideRequest: (messages, reader) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
@@ -3573,12 +3675,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.setFinalReview({
 				enabled: () => this.#advisors.isAdvisorActive(),
 				review: (messages, candidate, signal) => this.#advisors.reviewFinal(messages, candidate, signal),
-				onDiscard: (candidate, retryingWithFeedback) => {
-					this.#advisors.recordDiscardedFinal(candidate, retryingWithFeedback);
+				onDiscard: candidate => {
+					this.#advisors.recordDiscardedFinal(candidate);
 					this.#reportBrokerUsage(candidate);
-				},
-				onFeedback: feedback => {
-					for (const message of feedback) this.#advisors.observeDelivery(message, "revision");
 				},
 			});
 		}
@@ -5056,17 +5155,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	/**
-	 * Non-interrupting delivery: mid-run the warning joins the next step; an idle
-	 * session starts a turn so the agent can act on it. Persisting the message
-	 * records the rules as injected (see #persistMessageEnd).
-	 */
+	/** Queue the hidden TTSR notice through the internal yield path. */
 	async #deliverRuleWarning(content: string, ruleNames: string[]): Promise<void> {
 		if (this.#isDisposed) return;
-		await this.sendCustomMessage(
-			{ customType: "ttsr-injection", content, display: false, details: { rules: ruleNames }, attribution: "agent" },
-			{ deliverAs: "aside" },
-		);
+		this.yieldQueue.enqueue("ttsr-injection", { content, ruleNames });
 	}
 
 	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta): Promise<string> {
@@ -5475,7 +5567,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
 			if (!alreadyTerminated) {
-				this.#advisors.prepareForTerminalYieldAdvisorDrain();
 				this.#markTerminalYieldToolCall(event.toolCallId);
 				this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 			}
@@ -5983,7 +6074,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// can otherwise queue validation that a delayed turn-start reset erases.
 		if (event.type === "turn_start") this.#streamingEditGuard.reset();
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
-		// handler. The agent loop's next-turn `getAsideMessages` poll can run
+		// handler. The agent loop's boundary-message poll can run
 		// before queued microtasks drain, so `#takeMidRunTodoNudge` MUST see the
 		// freshest counter — otherwise a turn that just invoked `todo` could
 		// trip a spurious nudge against stale state, and a turn that just hit
@@ -6113,8 +6204,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.onPrimaryTurnStart();
 			this.#goalRuntime.onTurnStart(`turn-${++this.#goalTurnCounter}`, this.#goalUsage());
 		}
-		if (event.type === "turn_end") this.#advisors.onPublishedTurn(event.message);
-
 		if (event.type === "tool_execution_start") {
 			this.#recordToolExecutionStart(event);
 		}
@@ -7362,7 +7451,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				result: ctx.result,
 			})
 		) {
-			this.#advisors.prepareForTerminalYieldAdvisorDrain();
 			this.#markTerminalYieldToolCall(ctx.toolCall.id);
 			this.#synchronouslyTerminatedYieldToolCallIds.add(ctx.toolCall.id);
 			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
@@ -8590,8 +8678,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Synchronously mark the session as disposing so new work is rejected
-	 * immediately: eval starts throw, queued asides are dropped, the aside
-	 * provider is detached, and settings listeners bound to the session stop
+	 * immediately: eval starts throw, queued boundary messages are dropped, the
+	 * boundary provider is detached, and settings listeners bound to the session stop
 	 * (a config reload mid-teardown must not reconnect or re-steer anything).
 	 * Idempotent; `dispose()` runs it first.
 	 *
@@ -8620,10 +8708,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
 		this.yieldQueue.clear();
-		this.agent.setAsideMessageProvider(undefined);
+		this.agent.setBoundaryMessageProvider(undefined);
 		this.agent.hasIrcInterrupts = undefined;
 		this.agent.hasBackgroundCompletions = undefined;
-		this.agent.hasQueuedAsides = undefined;
 		this.#advisors.stopRuntime();
 		this.#eval.beginDispose();
 	}
@@ -9050,7 +9137,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
 		this.#prunedTerminalFailure = undefined;
-		// The cleared context is a new transcript: an aside or held message captured for the old one drops
+		// The cleared context is a new transcript: a boundary or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
 		this.#irc.drainIdleWakes();
@@ -10406,14 +10493,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async sendGoalModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" }): Promise<void> {
+	async sendGoalModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" }): Promise<void> {
 		await this.#sendModeContextMessage(this.#buildGoalModeMessage(), options);
 	}
 
 	/** Send a mode's context message with its attribution; nothing when the mode has none to send. */
 	async #sendModeContextMessage(
 		message: CustomMessage | null,
-		options: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" } | undefined,
+		options: { deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined,
 	): Promise<void> {
 		if (!message) return;
 		await this.sendCustomMessage(
@@ -11082,11 +11169,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		];
 
 		// Agent-initiated synthetic prompts (auto-continue, recovery, reminders) are not user turns.
-		if (options?.userInitiated ?? !options?.synthetic) this.#noteUserTurn();
+		const userInitiated = options?.userInitiated ?? !options?.synthetic;
+		const onPromptAccepted = (): void => {
+			if (userInitiated) this.#noteUserTurn();
+			options?.onPromptAccepted?.();
+		};
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 
-		// If streaming, queue via steer()/followUp()/aside based on option
+		// If streaming, queue via steer()/followUp() based on option
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
@@ -11109,7 +11200,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: typedText,
 				audios: options?.audios,
 				onPromptQueued: options?.onPromptQueued,
-				onPromptAccepted: options?.onPromptAccepted,
+				onPromptAccepted,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
@@ -11262,6 +11353,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
+				onPromptAccepted,
 				followUpBatch: followUps,
 				clientOwned: true,
 				images: normalizedImages,
@@ -11309,7 +11401,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns true when the message is (or will be) picked up by an agent turn
 	 * — queued into a running turn, or a new turn started synchronously. A drop
 	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
-	 * a drop during image preparation or aside queueing resolves `true`, and a
+	 * a drop during image preparation or queue admission resolves `true`, and a
 	 * drop during turn setup resolves `false`.
 	 */
 	async promptCustomMessage<T = unknown>(
@@ -11444,7 +11536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 			});
-			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
+			// Still held only if the message was not queued (a session change raced its preparation).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			if (!queued && options?.throwOnDrop) {
 				outcome.sessionClaimed = false;
@@ -11497,7 +11589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 			});
-			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
+			// Still held only if the message was not queued (a session change raced its preparation).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			if (!queued && options?.throwOnDrop) {
 				outcome.sessionClaimed = false;
@@ -11838,7 +11930,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#bash.flushPending();
 			this.#eval.flushPending();
 			this.#flushExcludedRows();
-			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
+			// This turn carries the assignment: IRC boundary messages parked for it fold in ahead of the message.
 			this.#ircAwaitingAssignment = false;
 			this.#foldIdleDeliveriesIntoPrompt();
 
@@ -12368,10 +12460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Other roster changes ride the next direct prompt, so a message queued in another queue
 	 * never repeats them.
 	 */
-	#takeQueuedSessionAgentNotice(
-		text: string,
-		mode: "steer" | "followUp" | "aside" | undefined,
-	): CustomMessage | undefined {
+	#takeQueuedSessionAgentNotice(text: string, mode: "steer" | "followUp" | undefined): CustomMessage | undefined {
 		const referenced = referencedModelAgents(text);
 		if (referenced.size === 0) return undefined;
 		return this.#tools.takeSessionAgentNotice(this.#queuedAhead(mode), referenced);
@@ -12380,9 +12469,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Queued messages that reach the model before one queued now in `mode`: batches
 	 * already being delivered, the steering queue, and for a follow-up the follow-up
-	 * queue. Asides fold in on their own schedule, so nothing counts as ahead of them.
+	 * queue.
 	 */
-	#queuedAhead(mode: "steer" | "followUp" | "aside" | undefined): AgentMessage[] {
+	#queuedAhead(mode: "steer" | "followUp" | undefined): AgentMessage[] {
 		if (mode !== "steer" && mode !== "followUp") return [];
 		const ahead = this.agent.peekUndeliveredQueuedMessages();
 		ahead.push(...this.agent.peekSteeringQueue());
@@ -12555,7 +12644,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queueDrainPauseDepth--;
 			if (this.#queueDrainPauseDepth === 0) {
 				this.#scheduleIdleQueueDrain();
-				this.#resumeStrandedIrcAsides();
+				this.#resumeStrandedBoundaryMessages();
 			}
 		}
 	}
@@ -12563,7 +12652,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #queueUserMessage(
 		text: string,
 		images: ImageContent[] | undefined,
-		mode: "steer" | "followUp" | "aside",
+		mode: "steer" | "followUp",
 		options?: {
 			timestamp?: number;
 			attribution?: MessageAttribution;
@@ -12627,10 +12716,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
 		const preprocessed = options?.preprocessed;
 		const cwd = this.sessionManager.getCwd();
-		// Captured before any await below so the aside branch can detect a
-		// newSession()/switchSession() that completed while image normalization
-		// was in flight and drop a record that would otherwise land in a
-		// different session's queue.
+		// Captured before any await below so a newSession()/switchSession() that
+		// completes while image normalization is in flight can drop this message
+		// instead of landing it in a different session's queue.
 		const sessionGeneration = this.#sessionGeneration;
 		const input =
 			options?.preparedInput ??
@@ -12663,14 +12751,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const prependMessages = projectFileMentionMessages.length
 			? [...existingPrependMessages, ...projectFileMentionMessages]
 			: existingPrependMessages;
-		// A queued user message (RPC/SDK steer or follow-up, or a typed message
-		// while streaming) is a deliberate resume; re-enable advisor auto-resume that
-		// a user interrupt suppressed. An aside is non-interrupting by design — it must
-		// not re-enable auto-resume a user interrupt deliberately suppressed, so it stays
-		// user-driven (folds into context via #resumeStrandedIrcAsides's post-interrupt
-		// branch) until the next deliberate steer/follow-up/prompt, matching the
-		// sendCustomMessage aside path (queueAside), which never touches this flag.
-		if (mode !== "aside") this.#advisors.autoResumeSuppressed = false;
 		// The pre-dispatch re-check in prompt() arrives with normalization already done.
 		const imagesWithKeptVideos = preprocessed ? images : await this.#ensureKeptVideoFiles(images);
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(
@@ -12683,6 +12763,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedImages = preprocessed
 			? preprocessed.images
 			: await this.#normalizeImagesForModel(imagesWithKeptVideos);
+		if (this.#unsubscribeAgent === undefined && this.isSessionTransitioning && !this.#sessionGenerationSettled)
+			return false;
 		const content: UserContentBlock[] = [{ type: "text", text: input.display }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
@@ -12691,7 +12773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content.push(...options.audios);
 		}
 		if (
-			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
+			(this.#sessionGeneration !== sessionGeneration && (await this.#sessionGenerationChanged(sessionGeneration))) ||
 			(options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration)
 		) {
 			return false;
@@ -12709,32 +12791,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.requireActiveRun && (this.#abortInProgress || !this.#clientRunIsLive())) {
 			return false;
 		}
-		if (mode === "aside") {
-			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
-			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];
-			const userMessage: AgentMessage = {
-				role: "user",
-				content,
-				...(richText && { richText }),
-				attribution,
-				...(options?.remoteSender ? { remoteSender: options.remoteSender } : {}),
-				...(options?.remoteSenderIdentityId ? { remoteSenderIdentityId: options.remoteSenderIdentityId } : {}),
-				...(options?.remoteSenderIsOwner !== undefined ? { remoteSenderIsOwner: options.remoteSenderIsOwner } : {}),
-				timestamp: timestamp ?? Date.now(),
-			};
-			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
-			this.#queuedMessageRawText.set(userMessage, rawText);
-			records.push(userMessage);
-			this.#irc.queueAside(records);
-			options?.onPromptAccepted?.();
-			options?.onPromptAdmitted?.();
-			// The awaits above (image normalization) can span the run's
-			// settle, so the run may already be idle by the time the record lands in the aside
-			// queue with no loop left to drain it. Resuming here is a no-op while streaming and
-			// wakes/folds correctly once idle (see #resumeStrandedIrcAsides).
-			this.#resumeStrandedIrcAsides();
-			return true;
-		}
 		// The session-agent notice rides in prependMessages (from prompt() or
 		// #expandQueuedMentions), so it arrives alongside the user message in the same turn (#14093).
 		const queued = this.#pushQueuedUserMessage(
@@ -12749,6 +12805,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.remoteSenderIdentityId,
 			options?.remoteSenderIsOwner,
 		);
+		// Only a user message successfully enqueued after every preprocessing,
+		// generation and liveness check may resume work after an interrupt.
+		if (attribution === "user") this.#advisors.autoResumeSuppressed = false;
 		options?.onPromptAccepted?.();
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -13283,10 +13342,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return [message, ...preparedMessages];
 	}
 
-	/** Queue a custom message without starting a turn; returns false if a session change drops an aside. */
+	/** Queue a custom message without starting a turn. */
 	async #queueCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		deliverAs: "steer" | "followUp" | "aside",
+		deliverAs: "steer" | "followUp",
 		options?: {
 			queueChipText?: string;
 			/** Content already normalized by the caller; skips re-normalizing. */
@@ -13299,7 +13358,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 		},
 	): Promise<boolean> {
-		// Captured before the normalization await below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
 		const skillSteering =
 			deliverAs === "steer" && message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
@@ -13328,20 +13386,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedAppMessage = preprocessed
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
-		if (deliverAs === "aside") {
-			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
-			// Non-interrupting: rides the same step-boundary aside poll as
-			// sendCustomMessage's streaming aside branch — not an agent-core queue
-			// entry, so no drain-retry latch and no idle-queue drain scheduling.
-			this.#irc.queueAside([...prependMessages, normalizedAppMessage]);
-			onPromptAdmitted?.();
-			// The image-normalization await above can span the run's settle, so the run may
-			// already be idle by the time the record lands in the aside queue with no loop
-			// left to drain it. Resuming here is a no-op while streaming and wakes/folds
-			// correctly once idle, matching #queueUserMessage's aside branch.
-			this.#resumeStrandedIrcAsides();
-			return true;
-		}
+		if (this.#unsubscribeAgent === undefined && this.isSessionTransitioning && !this.#sessionGenerationSettled)
+			return false;
+		if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 		this.#allowQueuedMessageDrainRetry();
 		// Keyword notices and their user message must enter the queue in one synchronous phase.
 		if (deliverAs === "followUp") {
@@ -13361,12 +13408,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Send a custom message to the session. Creates a CustomMessageEntry.
 	 *
 	 * Handles three cases:
-	 * - Streaming: queue as steer/follow-up, aside (next step boundary), or store for next turn
+	 * - Streaming: queue as steer/follow-up or store for next turn
 	 * - Not streaming + triggerTurn: appends to state/session, starts new turn unless the client cannot own it
 	 * - Not streaming + no trigger: appends to state/session, no turn; with the default delivery
 	 *   (no deliverAs) a display:true message also paints to the interactive transcript
 	 *   immediately (message_start/message_end, no turn)
-	 * - `excludeFromContext`: never starts or extends a turn (`triggerTurn` and `aside` are ignored);
+	 * - `excludeFromContext`: never starts or extends a turn (`triggerTurn` is ignored);
 	 *   while streaming, including prompt setup, it is queued like a `!!` bash row and drawn and
 	 *   saved when the run ends, the next prompt starts, or the session changes
 	 *
@@ -13380,7 +13427,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessagePayload<T>,
 		options?: {
 			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+			deliverAs?: "steer" | "followUp" | "nextTurn";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
 		},
@@ -13408,7 +13455,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessagePayload<T>,
 		options?: {
 			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+			deliverAs?: "steer" | "followUp" | "nextTurn";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
 		},
@@ -13434,7 +13481,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options:
 			| {
 					triggerTurn?: boolean;
-					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+					deliverAs?: "steer" | "followUp" | "nextTurn";
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
 			  }
@@ -13444,10 +13491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
 		// A turn-triggering message waits out context replacement; plain appends do not.
-		const contextReplacement =
-			options?.triggerTurn || options?.deliverAs === "aside"
-				? this.#maintenance.waitForContextReplacement()
-				: undefined;
+		const contextReplacement = options?.triggerTurn ? this.#maintenance.waitForContextReplacement() : undefined;
 		if (contextReplacement) {
 			const promptGeneration = this.#promptGeneration;
 			await contextReplacement;
@@ -13468,7 +13512,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		const normalizedPayload = normalizeCustomMessagePayload<T>(message);
-		const suppressQueueChip = options?.deliverAs === "nextTurn" || options?.deliverAs === "aside";
+		const suppressQueueChip = options?.deliverAs === "nextTurn";
 		const details =
 			options?.queueChipText && !suppressQueueChip
 				? ({
@@ -13490,8 +13534,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		if (this.#unsubscribeAgent === undefined && this.isSessionTransitioning && !this.#sessionGenerationSettled)
+			return false;
+		if (this.#sessionGeneration !== sessionGeneration && (await this.#sessionGenerationChanged(sessionGeneration))) {
+			return false;
+		}
 		if (normalizedAppMessage.excludeFromContext) {
-			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
+			// The model never sees this row, so it must not start or extend a turn: a steer would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
 			// a `!!` bash row and drawn and saved when the run ends or the next prompt starts; idle it is
 			// appended where the caller asked.
@@ -13511,15 +13560,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = this.agent.state.isStreaming;
 			if (options?.deliverAs === "nextTurn") {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
-				return false;
-			}
-			if (options?.deliverAs === "aside") {
-				if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
-				// Non-interrupting: the agent loop's step-boundary poll (see the setAsideMessageProvider
-				// registration in the constructor) picks this up without interrupting the current tool
-				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
-				// scheduling here.
-				this.#irc.queueAside([normalizedAppMessage]);
 				return false;
 			}
 			this.#allowQueuedMessageDrainRetry();
@@ -13546,36 +13586,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#appendCustomMessage(normalizedAppMessage);
 			return false;
-		}
-
-		if (options?.deliverAs === "aside") {
-			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
-			if (this.#advisors.autoResumeSuppressed) {
-				// A user interrupt (Esc) is still in effect. isStreaming was true when this method
-				// was entered but image normalization above outlasted the interrupt, landing here
-				// instead of the streaming branch's queueAside — starting a fresh autonomous turn
-				// would undo the user's deliberate stop. Fold into context and stay user-driven, matching
-				// #resumeStrandedIrcAsides's post-interrupt fold branch.
-				this.#recordWithoutTurn([normalizedAppMessage]);
-				return false;
-			}
-			if (this.#clientBridge?.deferAgentInitiatedTurns) {
-				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
-				return false;
-			}
-			// The generation check suspends after the isStreaming check above, so a concurrent
-			// send (two asides in one tick) can start its turn in between. Re-check and queue
-			// behind that turn like the streaming branch, instead of losing the prompt race to
-			// AgentBusyError; no await sits between this check and #beginInFlight below.
-			if (this.isStreaming) {
-				outcome.sessionClaimed = this.agent.state.isStreaming;
-				this.#irc.queueAside([normalizedAppMessage]);
-				return false;
-			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
-				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
-			});
-			return outcome.sessionClaimed;
 		}
 
 		if (options?.triggerTurn) {
@@ -13605,7 +13615,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * Omitted `deliverAs` starts a turn when idle and queues as a steer while streaming.
 	 * Explicit `steer` or `followUp` queues the input; the queue drain can start a turn when
-	 * idle. Idle `aside` starts a turn directly, since there is no live run to inject into.
+	 * idle.
 	 */
 	async sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
@@ -13632,7 +13642,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		const queueMode = options?.deliverAs;
-		if (queueMode === "followUp" || queueMode === "steer" || (queueMode === "aside" && this.isStreaming)) {
+		if (queueMode === "followUp" || queueMode === "steer") {
 			if (
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
@@ -13649,17 +13659,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return;
 		}
-		// Idle aside: fall through to the prompt flow below (starts a turn, like an omitted
-		// deliverAs) — there is no live run to inject an aside into.
-		const deliveredAsAside = queueMode === "aside";
-
 		// Use prompt() with expandPromptTemplates: false to skip command handling and template
 		// expansion. prompt() awaits manual-compaction cleanup and (on the non-streaming path)
 		// image normalization before dispatching, so a stream can start in
 		// that gap; prompt() re-checks isStreaming at each await boundary and queues via
-		// `streamingBehavior` when it does. Passing "aside" through (instead of hard-coding
-		// "steer") keeps that race from degrading a non-interrupting aside into a
-		// tool-batch-aborting steer.
+		// `streamingBehavior` when it does.
 		await this.prompt(text, {
 			attribution: options?.attribution,
 			remoteSender: options?.remoteSender,
@@ -13668,7 +13672,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prependMessages: options?.prependMessages,
 			expandPromptTemplates: false,
 			images,
-			streamingBehavior: deliveredAsAside ? "aside" : "steer",
+			streamingBehavior: "steer",
 			throwOnDrop: true,
 			onPromptQueued: options?.onPromptQueued,
 			onPromptAccepted: options?.onPromptAccepted,
@@ -13798,7 +13802,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Coalesces the agent's internal `onQueueChange` notification down to the
 	 *  externally observable transitions RPC/ACP/TUI subscribers actually care
 	 *  about, so a mutation that leaves the displayable queue unchanged (e.g. an
-	 *  agent-authored aside, or a claim/restore round-trip) never re-emits. */
+	 *  agent-authored boundary notice, or a claim/restore round-trip) never re-emits. */
 	#lastEmittedQueueSnapshot: QueueSnapshot | undefined;
 
 	#handleAgentQueueChange(): void {
@@ -14227,7 +14231,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A deferred wake may be parked while pooled; now that the fresh
 			// contract is published, let it wake (or stay parked when pooled).
-			this.#resumeStrandedIrcAsides();
+			this.#resumeStrandedBoundaryMessages();
 		});
 		this.#workPoolYieldTransition = run.catch(() => {});
 		return run;
@@ -15109,11 +15113,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#resetPromptPresetForNewSession();
 			this.#pendingNextTurnMessages = [];
 			this.#pendingExcludedRows = [];
-			// The abort above may have skipped the loop's final aside poll (issue: stranded
-			// asides survive an aborted turn by design so a resumed session can still see
+			// The abort above may have skipped the loop's final boundary poll (issue: stranded
+			// boundary messages survive an aborted turn by design so a resumed session can still see
 			// them); discard here so they cannot leak into the new session's transcript via
 			// the first ordinary prompt's IrcBridge.flushPending(). Bump #sessionGeneration in
-			// the same breath so an aside-queueing call still awaiting normalization for the
+			// the same breath so a boundary-message call still awaiting normalization for the
 			// outgoing session also drops its record instead of landing in this new one.
 			this.#irc.clearPending();
 			this.#sessionGeneration++;
@@ -15490,7 +15494,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#idleMaintenance?.refresh();
 		if (this.#queueDrainPauseDepth === 0) {
 			this.#scheduleIdleQueueDrain();
-			this.#resumeStrandedIrcAsides();
+			this.#resumeStrandedBoundaryMessages();
 		}
 		this.#scheduleRunCheck();
 	}
@@ -16803,7 +16807,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (released) return;
 			released = true;
 			this.#ircWakeHolds--;
-			this.#resumeStrandedIrcAsides();
+			this.#resumeStrandedBoundaryMessages();
 			this.#notifyWakeState();
 		};
 	}
@@ -17523,11 +17527,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		this.agent.clearAllQueues();
 		this.#holdQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
-		// Same rationale as newSession: an aborted turn can skip its final aside poll,
-		// stranding IRC/extension asides meant for the outgoing transcript. Snapshot so a
+		// Same rationale as newSession: an aborted turn can skip its final boundary poll,
+		// stranding IRC/internal messages meant for the outgoing transcript. Snapshot so a
 		// rolled-back switch (catch block below) restores them for the still-live session.
 		// #sessionGeneration bumps in the same breath (and rolls back with it) so an
-		// aside-queueing call still awaiting normalization when the switch started drops its
+		// boundary-message call still awaiting normalization when the switch started drops its
 		// record on success but stays valid if the switch is rolled back to this same session.
 		const previousIrcPending = this.#irc.clearPending();
 		const previousSessionGeneration = this.#sessionGeneration++;

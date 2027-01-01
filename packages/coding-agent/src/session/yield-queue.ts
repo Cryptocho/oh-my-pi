@@ -1,4 +1,4 @@
-import { type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, BOUNDARY_MESSAGE_COMMIT, BOUNDARY_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, logger, toError } from "@oh-my-pi/pi-utils";
 
 /** Rejection message for a queued entry whose dispatcher's `isStale` dropped it. */
@@ -319,8 +319,8 @@ export class YieldQueue {
 			if (!entries) return undefined;
 			pending = undefined;
 			built.entries = [];
-			Reflect.deleteProperty(message, ASIDE_MESSAGE_COMMIT);
-			Reflect.deleteProperty(message, ASIDE_MESSAGE_DISCARD);
+			Reflect.deleteProperty(message, BOUNDARY_MESSAGE_COMMIT);
+			Reflect.deleteProperty(message, BOUNDARY_MESSAGE_DISCARD);
 			return entries;
 		};
 		const settlement: Settlement = {
@@ -334,8 +334,8 @@ export class YieldQueue {
 			},
 		};
 		Object.defineProperties(message, {
-			[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: settlement.commit },
-			[ASIDE_MESSAGE_DISCARD]: { configurable: true, value: settlement.discard },
+			[BOUNDARY_MESSAGE_COMMIT]: { configurable: true, value: settlement.commit },
+			[BOUNDARY_MESSAGE_DISCARD]: { configurable: true, value: settlement.discard },
 		});
 		return settlement;
 	}

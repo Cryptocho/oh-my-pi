@@ -1377,7 +1377,7 @@ void main() {
     expect(client.actions.last['topicId'], 'topic-a');
   });
 
-  testWidgets('busy aside routes ordinary text to BTW, not slash commands', (
+  testWidgets('legacy aside status does not reroute ordinary messages to BTW', (
     tester,
   ) async {
     final client = await openChat(
@@ -1392,8 +1392,6 @@ void main() {
       },
       disableAnimations: true,
     );
-    client.autoCreateBtwTopic = true;
-
     final composer = find.byKey(const ValueKey('session-composer'));
     await tester.enterText(composer, '/help');
     await tester.pump();
@@ -1407,8 +1405,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pumpAndSettle();
-    expect(client.actions.last['kind'], 'btw');
-    expect(client.actions.last['question'], '顺便查一下');
+    expect(client.actions.last, {'kind': 'steer', 'text': '顺便查一下'});
   });
 
   testWidgets(
@@ -1452,7 +1449,7 @@ void main() {
   );
 
   testWidgets(
-    'busy aside sends attached phone and project files through steer',
+    'legacy aside status sends attached phone and project files through steer',
     (tester) async {
       final previousPicker = FilePickerPlatform.instance;
       FilePickerPlatform.instance = MemoryFilePicker([

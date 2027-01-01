@@ -1061,24 +1061,39 @@ describe("AgentSession advisor toggle", () => {
 		const exerciseBudget = async (prefix: string, budget: number): Promise<void> => {
 			const tool = session.getAdvisorAgent()?.state.tools?.find(candidate => candidate.name === "advise");
 			if (!(tool instanceof advisorModule.AdviseTool)) throw new Error("Expected advise tool");
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			for (let i = 1; i <= budget + 1; i++) {
 				await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "nit" });
 			}
-			const messages = session.yieldQueue.drainLazy().map(build => build());
-			const delivered = JSON.stringify(messages);
+			const delivered = JSON.stringify(session.agent.peekSteeringQueue());
 			expect(delivered).toContain(`${prefix} note ${budget}`);
 			expect(delivered).not.toContain(`${prefix} note ${budget + 1}`);
+			session.agent.clearSteeringQueue();
 		};
 
 		cfgAdvisorMaxNotesPerUpdate.set(session.settings, 2);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		expect(session.applyAdvisorConfigs([{ name: "Specific", maxNotesPerUpdate: 5 }], undefined, 3)).toBe(1);
-		await exerciseBudget("specific", 5);
+		session.agent.state.isStreaming = true;
+		try {
+			await exerciseBudget("specific", 5);
+		} finally {
+			session.agent.state.isStreaming = false;
+		}
 		expect(session.applyAdvisorConfigs([{ name: "Inheriting" }], undefined, 3)).toBe(1);
-		await exerciseBudget("inheriting", 3);
+		session.agent.state.isStreaming = true;
+		try {
+			await exerciseBudget("inheriting", 3);
+		} finally {
+			session.agent.state.isStreaming = false;
+		}
 		expect(session.applyAdvisorConfigs([{ name: "SettingsOnly" }], undefined, undefined)).toBe(1);
-		await exerciseBudget("settings", 2);
+		session.agent.state.isStreaming = true;
+		try {
+			await exerciseBudget("settings", 2);
+		} finally {
+			session.agent.state.isStreaming = false;
+		}
 	});
 
 	it("filters WATCHDOG.yml advisors by scope (main vs subagent vs all)", () => {

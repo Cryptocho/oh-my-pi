@@ -4,11 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { getMemoriesDir } from "@oh-my-pi/pi-utils";
-import { Settings } from "../src/config/settings";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { RemoteDesktopActionLedger, RemoteDesktopController } from "../src/remote/desktop-controller";
 import { createRemoteDesktopHost, type RemoteSessionUi } from "../src/remote/session-host";
-import { cfgSteeringTarget } from "../src/modes/settings";
 import type {
 	RemoteAsk,
 	RemoteActionAuthorization,
@@ -3543,6 +3541,33 @@ describe("remote session action adapter", () => {
 		}
 	});
 
+	test("projects full redacted Advisor card content in a system block", () => {
+		const secret = "REMOTE_ADVISOR_SECRET_991177";
+		const advisorMessage = {
+			role: "custom",
+			customType: "advisor",
+			content: `Review summary\n<advisory severity="nit">\nKeep the note intact: ${secret}\n</advisory>\n`,
+			display: true,
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const projection = projectRemoteMessages({
+			sessionId: "session-1",
+			messages: [advisorMessage],
+			obfuscator,
+		});
+
+		expect(projection.blocks).toHaveLength(1);
+		const block = projection.blocks[0]!;
+		expect(block).toMatchObject({ blockId: "m:0", kind: "system" });
+		const lines = block.text.split("\n");
+		expect(lines).toHaveLength(5);
+		expect(lines.slice(0, 2)).toEqual(["[advisor] Review summary", '<advisory severity="nit">']);
+		expect(lines[2]).toMatch(/^Keep the note intact: .+$/);
+		expect(lines.slice(3)).toEqual(["</advisory>", ""]);
+		expect(block.text).not.toContain(secret);
+	});
+
 	test("projects exact editable text and sender identity only on the target user block", () => {
 		const input = {
 			role: "user",
@@ -3944,44 +3969,19 @@ describe("remote live session projection", () => {
 		expect(JSON.stringify(host.getStatus())).not.toContain("/private/workspaces/Terminal Ω");
 	});
 
-	test("reports the active steering target and notifies remote subscribers when it changes", async () => {
-		const settings = Settings.isolated({});
-		const state = { compacting: false };
-		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+	test("does not expose the local steering preference in remote status", () => {
 		const session = {
-			settings,
-			get isCompacting() {
-				return state.compacting;
-			},
 			isStreaming: false,
 			isRunActive: false,
-			agent: {
-				state: { messages: [] },
-				peekSteeringQueue: () => [],
-				peekFollowUpQueue: () => [],
-				peekUndeliveredQueuedMessages: () => [],
-			},
 			sessionManager: {
 				getSessionId: () => "session-1",
 				getCwd: () => "/tmp/project",
-				getHeader: () => ({ title: "steering target" }),
-				getBranch: () => [],
-				getEntry: () => undefined,
+				getHeader: () => ({ title: "session" }),
 				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
 			},
-			obfuscator: undefined,
 			tokenRate: { rate: () => null },
 			getContextUsage: () => undefined,
 			configuredThinkingLevel: () => undefined,
-			getAvailableModels: () => [],
-			getAvailableEffortSelectors: () => [],
-			getGoalModeState: () => undefined,
-			subscribe: (listener: (event: AgentSessionEvent) => void) => {
-				sessionListener = listener;
-				return () => {
-					sessionListener = undefined;
-				};
-			},
 		} as unknown as AgentSession;
 		const host = createRemoteDesktopHost(session, {
 			getAsk: () => undefined,
@@ -3989,39 +3989,7 @@ describe("remote live session projection", () => {
 			getAgents: () => [],
 			getTodos: () => [],
 		});
-		const observed: Array<RemoteInstanceStatus["steeringTarget"]> = [];
-		const unsubscribe = host.subscribe(() => observed.push(host.getStatus().steeringTarget));
-
-		expect(host.getStatus().steeringTarget).toBe("steer");
-		cfgSteeringTarget.override(session, "aside");
-		await Promise.resolve();
-		expect(host.getStatus().steeringTarget).toBe("aside");
-		expect(observed).toEqual(["aside"]);
-		state.compacting = true;
-		sessionListener?.({ type: "auto_compaction_start", reason: "threshold", action: "context-full" });
-		expect(host.getStatus().steeringTarget).toBe("steer");
-		expect(observed).toEqual(["aside", "steer"]);
-		state.compacting = false;
-		sessionListener?.({
-			type: "auto_compaction_end",
-			action: "context-full",
-			result: undefined,
-			aborted: false,
-			willRetry: false,
-		});
-		expect(host.getStatus().steeringTarget).toBe("aside");
-		expect(observed).toEqual(["aside", "steer", "aside"]);
-		unsubscribe();
-		cfgSteeringTarget.override(session, "steer");
-		await Promise.resolve();
-		expect(observed).toEqual(["aside", "steer", "aside"]);
-
-		const reenabled: Array<RemoteInstanceStatus["steeringTarget"]> = [];
-		const unsubscribeAgain = host.subscribe(() => reenabled.push(host.getStatus().steeringTarget));
-		cfgSteeringTarget.override(session, "aside");
-		await Promise.resolve();
-		expect(reenabled).toEqual(["aside"]);
-		unsubscribeAgain();
+		expect("steeringTarget" in host.getStatus()).toBe(false);
 	});
 
 	test("retains persisted block IDs for simple assistant messages", () => {

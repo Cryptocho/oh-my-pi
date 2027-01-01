@@ -17,7 +17,6 @@ import { readColdTransiently } from "../session/cold-store";
 import type { CustomMessageEntry, SessionEntry, SessionTreeNode } from "../session/session-entries";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { sessionSpend, sessionTokenSpend, sessionUsageTokens } from "../session/session-spend";
-import { cfgSteeringTarget } from "../modes/settings";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { DEFAULT_PROMPT_PRESET, hasPromptPreset, isPromptPresetName, listPromptPresets } from "../prompt-presets";
 import { SessionManager } from "../session/session-manager";
@@ -403,7 +402,6 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	let lastRuntimeMessages = session.messages;
 	const transients = new Map<string, { event: RemoteTransientEvent; timer: ReturnType<typeof setTimeout> }>();
 	const listeners = new Set<() => void>();
-	let unlistenSteeringTarget: (() => void) | undefined;
 	const redact = (text: string): string => session.obfuscator?.obfuscate(text) ?? text;
 	const clearCachedMessageProjections = (): void => {
 		cachedMessageProjections.clear();
@@ -1366,7 +1364,6 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			project: redact(path.basename(cwd) || cwd),
 			title: redact(header?.title || path.basename(cwd) || "Untitled session"),
 			state,
-			steeringTarget: session.isCompacting ? "steer" : session.settings ? cfgSteeringTarget.get(session) : "steer",
 			...(session.model ? { model: redact(formatModelStringWithRouting(session.model)) } : {}),
 			...(effort ? { effort: redact(effort) } : {}),
 			...(session.runStartedAt !== undefined ? { elapsedMs: Math.max(0, Date.now() - session.runStartedAt) } : {}),
@@ -2001,9 +1998,6 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		},
 		subscribe: listener => {
 			listeners.add(listener);
-			if (listeners.size === 1 && session.settings) {
-				unlistenSteeringTarget = cfgSteeringTarget.listen(session.settings, notify);
-			}
 			const unSession = session.subscribe(event => {
 				observeStreamEvent(event);
 				pruneRemoteInputs();
@@ -2019,10 +2013,6 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				unSession();
 				unUi?.();
 				unBtw?.();
-				if (listeners.size === 0) {
-					unlistenSteeringTarget?.();
-					unlistenSteeringTarget = undefined;
-				}
 			};
 		},
 		applyAction: async (action, actor, authorization, onAccepted) => {

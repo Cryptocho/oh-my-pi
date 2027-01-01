@@ -2,7 +2,6 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { ADVISOR_SEVERITIES } from "../session/transcript/messages";
 import { ADVISOR_REVIEW_MODES, ADVISOR_SYNC_BACKLOG_MODES } from "./advisor-config-types";
 import { register } from "../config/registry";
 import { ADVISOR_DEFAULT_BUDGET_PER_UPDATE } from "./emission-guard";
@@ -35,50 +34,6 @@ export const cfgAdvisorSyncBacklog = register({
 		label: "Advisor Sync Backlog",
 		description:
 			"Pause until the review backlog falls below the threshold. Off skips mid-run waits, not the review before Main publishes its answer. Numeric waits cap at 30 seconds; strict has no deadline. Abort, failure, and disposal release waits.",
-		condition: "advisorEnabled",
-	},
-});
-
-export const cfgAdvisorImmuneTurns = register({
-	id: "advisor.immuneTurns",
-	protocolDefault: ["rpc", "acp"],
-	type: "number",
-	default: 3,
-	ui: {
-		tab: "model",
-		group: "Advisor",
-		label: "Advisor Immune Turns",
-		description:
-			"After an advisor interrupt, suppress further concern-driven wake-ups for this many primary turns. Blockers and Main's review before publication are exempt.",
-		options: [
-			{ value: "0", label: "0 steps", description: "No cooldown." },
-			{ value: "1", label: "1 step" },
-			{ value: "2", label: "2 steps" },
-			{ value: "3", label: "3 steps", description: "Default." },
-			{ value: "4", label: "4 steps" },
-			{ value: "5", label: "5 steps" },
-		],
-		condition: "advisorEnabled",
-	},
-});
-
-export const cfgAdvisorContinueSeverity = register({
-	id: "advisor.continueSeverity",
-	protocolDefault: ["rpc", "acp"],
-	type: "enum",
-	values: ADVISOR_SEVERITIES,
-	default: "concern",
-	ui: {
-		tab: "model",
-		group: "Advisor",
-		label: "Advisor Continue Severity",
-		description:
-			"Minimum severity that sends Main's unpublished answer back for revision or wakes a finished agent. Lower-severity notes stay as a transcript card for the next prompt.",
-		options: [
-			{ value: "nit", label: "Nit", description: "Every note continues the run." },
-			{ value: "concern", label: "Concern", description: "Concerns and blockers continue the run. Default." },
-			{ value: "blocker", label: "Blocker", description: "Only blockers continue the run." },
-		],
 		condition: "advisorEnabled",
 	},
 });

@@ -37,12 +37,7 @@ export interface AdviseDetails {
  */
 const ADVISOR_GUIDANCE = "weigh, don't blindly obey";
 
-/**
- * Render a batch of advisor notes as the agent-facing message body: one
- * `<advisory>` element per note, severity as an attribute. Shared by the
- * non-interrupting YieldQueue dispatcher and the interrupting steer path so both
- * build byte-identical content.
- */
+/** Render notes as the agent-facing message body: one `<advisory>` per note. */
 export function formatAdvisorBatchContent(notes: readonly AdvisorNote[], opts?: { currentTurn?: number }): string {
 	return notes
 		.map(n => {
@@ -55,85 +50,6 @@ export function formatAdvisorBatchContent(notes: readonly AdvisorNote[], opts?: 
 			return `<advisory${who}${severity}${age} guidance="${ADVISOR_GUIDANCE}">\n${escapeXmlText(n.note)}\n</advisory>`;
 		})
 		.join("\n");
-}
-
-/**
- * Whether advice at this severity should interrupt the running agent (delivered
- * via the steering channel, aborting in-flight tools) rather than ride the
- * non-interrupting aside queue that lands at the next step boundary. `concern`
- * and `blocker` interrupt; a plain `nit` queues.
- */
-export function isInterruptingSeverity(severity: AdvisorSeverity | undefined): boolean {
-	return severity === "concern" || severity === "blocker";
-}
-
-/** Whether `severity` is at least `minimum` (an omitted severity is a plain `nit`). */
-export function meetsAdvisorSeverity(severity: AdvisorSeverity | undefined, minimum: AdvisorSeverity): boolean {
-	return advisorSeverityRank(severity) >= advisorSeverityRank(minimum);
-}
-
-/** How an advisor note is routed to the primary. */
-export type AdvisorDeliveryChannel = "aside" | "steer" | "preserve";
-/** Half-open turn-count fence for the post-interrupt cooldown. */
-export function isAdvisorInterruptImmuneTurnActive(opts: {
-	completedTurns: number;
-	immuneTurnStart: number | undefined;
-	immuneTurns: number;
-}): boolean {
-	if (opts.immuneTurnStart === undefined || opts.immuneTurns <= 0) return false;
-	return opts.completedTurns < opts.immuneTurnStart + opts.immuneTurns;
-}
-
-/**
- * Decide how one advisor note reaches the primary agent.
- *
- * - A `preserveOnly` caller records every note that arrives while the primary
- *   is idle as a visible card and never starts a new primary turn.
- * - A non-interrupting `nit` rides the non-interrupting aside queue while
- *   streaming, or is preserved as a visible card when idle after a terminal answer.
- * - An interrupting `concern`/`blocker` is normally steered into the agent: into
- *   the live turn while one is streaming, or (when idle) a triggered turn so the
- *   advice is acted on immediately.
- * - If the primary is idle on a terminal text answer with no queued work, a note
- *   below `continueSeverity` (`advisor.continueSeverity`) is preserved as a
- *   visible card instead of waking the primary to restate completion (#4840).
- *   A note at or above it — any severity, a `nit` included — triggers a
- *   continuation so the primary acknowledges it before the run is considered
- *   done (#5628), subject to the stop/abort and cooldown gates below; a gated
- *   note is preserved rather than parked as an aside the idle primary would
- *   never see.
- * - After a deliberate user interrupt (`autoResumeSuppressed`) the advisor must
- *   not auto-resume the stopped run. While the agent is idle — or still tearing
- *   the interrupted turn down (`aborting`) — the note is preserved as a visible
- *   card instead of restarting the run. But once a turn is actively streaming
- *   again (a resume the user already drove), steering the note in does NOT
- *   auto-resume anything, so it is delivered live. Parking it during an active
- *   run instead strands it (it never reaches the running agent) and the withheld
- *   notes dump as one burst at the next user prompt — the bug this guards.
- * - During the post-interrupt immune-turn window, further non-blocker notes are
- *   downgraded to asides (preserved when idle on a terminal answer). A `blocker`
- *   is exempt: it means the agent handed off broken or unexercised work, so it
- *   still steers a triggered turn even right after a prior interrupt (#5628).
- */
-export function resolveAdvisorDeliveryChannel(opts: {
-	severity: AdvisorSeverity | undefined;
-	/** Lowest severity that may wake a primary idle on a terminal answer. */
-	continueSeverity: AdvisorSeverity;
-	autoResumeSuppressed: boolean;
-	streaming: boolean;
-	aborting: boolean;
-	terminalAnswerNoQueuedWork?: boolean;
-	interruptImmuneTurnActive?: boolean;
-	preserveOnly?: boolean;
-}): AdvisorDeliveryChannel {
-	if (opts.preserveOnly && !opts.streaming) return "preserve";
-	const terminalIdle = opts.terminalAnswerNoQueuedWork === true && !opts.streaming && !opts.aborting;
-	if (terminalIdle) {
-		if (!meetsAdvisorSeverity(opts.severity, opts.continueSeverity)) return "preserve";
-	} else if (!isInterruptingSeverity(opts.severity)) return "aside";
-	if (opts.autoResumeSuppressed && (opts.aborting || !opts.streaming)) return "preserve";
-	if (opts.interruptImmuneTurnActive && opts.severity !== "blocker") return terminalIdle ? "preserve" : "aside";
-	return "steer";
 }
 
 /**
@@ -202,23 +118,12 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 	readonly description = adviseDescription;
 	readonly parameters = adviseSchema;
 	readonly intent = "omit" as const;
-	/**
-	 * Single admission authority for every emission. The tool owns no parallel
-	 * dedupe/budget state: the guard's {@link AdvisorAdmission} decides whether
-	 * a note routes, holds pending, or is suppressed — and names any displaced
-	 * pending note.
-	 */
+	/** Single admission authority for every emission; the guard handles dedupe and budgets. */
 	readonly #guard: AdvisorEmissionGuard;
 	#traceId: string | undefined;
 	/** Primary-turn count the in-flight update reviews (stamped on emitted notes
-	 *  so merged batches can report how stale each review was at delivery). */
+	 *  so a delayed review can report its age at delivery). */
 	#coveredTurn: number | undefined;
-	/** Notes admitted but withheld while the primary was mid-turn, in arrival
-	 *  order. Flushed deterministically at the completed-update transition or an
-	 *  explicit {@link flushDeferredNotes}, so delivery does not depend on the
-	 *  advisor model choosing to re-raise (it may not — the deferred
-	 *  acknowledgment tells it the note is queued). Only these still-pending
-	 *  notes can be displaced by the guard; routed notes are never retracted. */
 
 	/**
 	 * @param onAdvice Route an admitted note to the primary (channel selection +
@@ -248,17 +153,14 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 
 	/**
 	 * Start one advisor update and reset its per-update emission budget.
-	 * Delivery safety belongs to the host: ordinary WIP findings can ride its
-	 * aside channel while an urgent blocker is delivered at once.
+	 * Delivery safety belongs to the host: ordinary advice steers without
+	 * interrupting, while blockers interrupt before delivery.
 	 */
-	beginUpdate(_inProgress: boolean, coveredTurn?: number, traceId?: string): void {
+	beginUpdate(coveredTurn?: number, traceId?: string): void {
 		this.#coveredTurn = coveredTurn;
 		this.#traceId = traceId;
 		this.#guard.beginUpdate();
 	}
-
-	/** Compatibility hook for host terminal-boundary callers; there is no internal backlog. */
-	flushDeferredNotes(): void {}
 
 	/** Clear admission state when the advisor starts a fresh conversation. */
 	resetDeliveredNotes(): void {
@@ -276,7 +178,7 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 		// A cancelled review emits nothing: its output describes superseded work.
 		if (signal?.aborted) return this.#reject(args, "cancelled");
 		const rank = advisorSeverityRank(args.severity);
-		const decision = this.#guard.admit(args.note, { rank, pending: false });
+		const decision = this.#guard.admit(args.note, { rank });
 		if (!decision.accepted) return this.#suppressed(args, decision.reason);
 		const token = this.#guard.admissionToken(args.note, rank);
 		let released = false;

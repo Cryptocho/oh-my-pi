@@ -22,12 +22,12 @@ export interface IrcBridgeHost {
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
 interface PendingIrc {
 	interrupts: AgentMessage[];
-	asides: AgentMessage[];
+	boundaryMessages: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
 }
 
-/** Owns incoming IRC queues and the session's non-interrupting aside queue. */
+/** Owns incoming IRC queues and records awaiting a step-boundary injection. */
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
 	readonly #parentSteers = new WeakSet<AgentMessage>();
@@ -38,10 +38,12 @@ export class IrcBridge {
 	 *  they inject at the next step boundary like any record but never cut a `wait` short.
 	 *  A broadcast leg from the recipient's ancestor does interrupt and is not kept here. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
+	/** Queue ownership for records temporarily drained into a boundary provider. */
+	readonly #drainedQueue = new WeakMap<AgentMessage, "interrupts" | "boundaryMessages">();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
-	#asides: AgentMessage[] = [];
+	#boundaryMessages: AgentMessage[] = [];
 	/** Wake-intended records parked while a pooled yield contract owns the worker or a
 	 *  driven run holds wakes (`AgentSession.holdIrcWakes`). Turns must not flush these
 	 *  (no observer would reply to the sender); they resume into a monitored wake once
@@ -74,18 +76,13 @@ export class IrcBridge {
 		return this.#interrupts.some(record => !this.#quietRecords.has(record));
 	}
 
-	/** Whether an aside is ready for step-boundary injection (not a parked wake). */
-	hasAsides(): boolean {
-		return this.#asides.length > 0;
-	}
-
 	/**
 	 * Whether a queued record wakes a turn once the session idles. Parked deferred wakes do
 	 * not: they wait for a turn of their own after the driven run or pooled contract that
 	 * parked them.
 	 */
 	hasWakeable(): boolean {
-		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#idleWakes.length > 0;
+		return this.#interrupts.length > 0 || this.#boundaryMessages.length > 0 || this.#idleWakes.length > 0;
 	}
 
 	/** Whether any undelivered IRC record remains queued. */
@@ -95,7 +92,7 @@ export class IrcBridge {
 
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
 	hasQueuedFrom(from: string): boolean {
-		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>
+		return [this.#interrupts, this.#boundaryMessages, this.#deferredWakes, this.#idleWakes].some(queue =>
 			queue.some(
 				record =>
 					record.role === "custom" &&
@@ -109,7 +106,7 @@ export class IrcBridge {
 	/** Distinct senders with an IRC message still queued for a turn yet to run (see {@link hasQueuedFrom}). */
 	queuedSenders(): string[] {
 		const senders = new Set<string>();
-		for (const queue of [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes]) {
+		for (const queue of [this.#interrupts, this.#boundaryMessages, this.#deferredWakes, this.#idleWakes]) {
 			for (const record of queue) {
 				if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) continue;
 				const from = record.details.from;
@@ -132,24 +129,30 @@ export class IrcBridge {
 		void pending.finally(() => this.#pendingReplies.delete(pending));
 	}
 
-	/** Takes queued IRC records in interrupt-before-aside order; `keepPeerMessages` leaves a
+	/** Takes queued IRC records in interrupt-before-boundary order; `keepPeerMessages` leaves a
 	 *  subagent's non-parent messages queued for their own wake turn. */
 	drainPending(options?: { keepPeerMessages?: boolean }): AgentMessage[] {
 		if (options?.keepPeerMessages) {
 			const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
-			const records = [...this.#interrupts, ...this.#asides].filter(record => !isPeer(record));
+			const interrupts = this.#interrupts.filter(record => !isPeer(record));
+			const boundaryMessages = this.#boundaryMessages.filter(record => !isPeer(record));
+			const records = [...interrupts, ...boundaryMessages];
 			this.#interrupts = this.#interrupts.filter(isPeer);
-			this.#asides = this.#asides.filter(isPeer);
+			this.#boundaryMessages = this.#boundaryMessages.filter(isPeer);
+			for (const record of interrupts) this.#drainedQueue.set(record, "interrupts");
+			for (const record of boundaryMessages) this.#drainedQueue.set(record, "boundaryMessages");
 			return records;
 		}
-		const records = [...this.#interrupts, ...this.#asides];
+		const records = [...this.#interrupts, ...this.#boundaryMessages];
+		for (const record of this.#interrupts) this.#drainedQueue.set(record, "interrupts");
+		for (const record of this.#boundaryMessages) this.#drainedQueue.set(record, "boundaryMessages");
 		this.#interrupts = [];
-		this.#asides = [];
+		this.#boundaryMessages = [];
 		return records;
 	}
 
 	/** Snapshots and discards every queued IRC record — used when a session-boundary transition
-	 *  (new/switch) begins, since an aborted turn skips its final aside poll and would otherwise
+	 *  (new/switch) begins, since an aborted turn skips its final boundary poll and would otherwise
 	 *  leak the outgoing transcript's peer content into the next session via the first
 	 *  ordinary prompt's `flushPending()`. Deferred wakes ride along: without them a later
 	 *  contract clear could wake the new transcript with a peer message belonging to the
@@ -158,12 +161,12 @@ export class IrcBridge {
 	clearPending(): PendingIrc {
 		const snapshot = {
 			interrupts: this.#interrupts,
-			asides: this.#asides,
+			boundaryMessages: this.#boundaryMessages,
 			deferredWakes: this.#deferredWakes,
 			idleWakes: this.#idleWakes,
 		};
 		this.#interrupts = [];
-		this.#asides = [];
+		this.#boundaryMessages = [];
 		this.#deferredWakes = [];
 		this.#idleWakes = [];
 		return snapshot;
@@ -176,20 +179,32 @@ export class IrcBridge {
 	 *  they arrived first. */
 	restorePending(snapshot: PendingIrc): void {
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
-		this.#asides = [...snapshot.asides, ...this.#asides];
+		this.#boundaryMessages = [...snapshot.boundaryMessages, ...this.#boundaryMessages];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
 		this.#idleWakes = [...snapshot.idleWakes, ...this.#idleWakes];
 	}
 
-	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
-	 *  session transition, and other queued aside deliveries. */
-	queueAside(records: AgentMessage[]): void {
-		this.#asides.push(...records);
+	/** Queues records for the next step-boundary injection. */
+	queueBoundary(records: AgentMessage[]): void {
+		this.#boundaryMessages.push(...records);
 	}
 
-	/** Parks wake-intended records while a pooled contract owns the worker. Unlike
-	 *  asides, these are invisible to turn injection (`flushPending`, the loop
-	 *  aside poll) and resume into a monitored wake once the contract clears. */
+	/** Restores drained records to their original queues, ahead of messages that arrived meanwhile. */
+	restoreDrained(records: AgentMessage[]): void {
+		if (records.length === 0) return;
+		const interrupts: AgentMessage[] = [];
+		const boundaryMessages: AgentMessage[] = [];
+		for (const record of records) {
+			if (this.#drainedQueue.get(record) === "interrupts") interrupts.push(record);
+			else boundaryMessages.push(record);
+		}
+		this.#interrupts = [...interrupts, ...this.#interrupts];
+		this.#boundaryMessages = [...boundaryMessages, ...this.#boundaryMessages];
+	}
+
+	/** Parks wake-intended records while a pooled contract owns the worker. These
+	 *  are invisible to boundary injection (`flushPending`, the loop poll) and
+	 *  resume into a monitored wake once the contract clears. */
 	queueDeferredWake(records: AgentMessage[]): void {
 		this.#deferredWakes.push(...records);
 	}
@@ -253,7 +268,7 @@ export class IrcBridge {
 		const peerMessage = parentId !== undefined && (msg.broadcast === true || (!fromParent && !fromDescendant));
 		// An idle subagent runs a monitored wake turn whose output is relayed
 		// back to the sender (task executor `relayWakeTurnOutput`); the main
-		// agent, mid-turn asides, relays, broadcast legs and progress notes have no such relay.
+		// agent, in-turn boundary messages, relays, broadcast legs and progress notes have no such relay.
 		const relayOnStop =
 			!streaming &&
 			msg.to !== MAIN_AGENT_ID &&

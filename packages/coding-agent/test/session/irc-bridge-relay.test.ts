@@ -49,11 +49,11 @@ it.each([
 describe("IrcBridge with a streaming recipient", () => {
 	it("queues peer and broadcast legs past a stop boundary; only a parent's direct message steers", async () => {
 		const { bridge, steered } = makeBridge(true);
-		bridge.queueAside([
+		bridge.queueBoundary([
 			{
 				role: "custom",
 				customType: "note",
-				content: "aside",
+				content: "boundary note",
 				display: false,
 				details: { from: "Peer" },
 				timestamp: 1,

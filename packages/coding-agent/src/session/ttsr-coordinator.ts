@@ -40,7 +40,7 @@ type TtsrContinueSkipReason =
 	| "should-continue-false"
 	| "post-restore-unavailable";
 
-/** How long a finishing run waits for in-flight judgments; later verdicts still arrive as asides. */
+/** How long a finishing run waits for in-flight judgments; later verdicts stay queued for a boundary. */
 const JUDGED_SETTLE_TIMEOUT_MS = 5_000;
 /**
  * Minimum time between two partial checks of one streaming tool call. A check
@@ -335,8 +335,8 @@ export class TtsrCoordinator {
 
 	/**
 	 * Waits (bounded) for in-flight judged-rule checks. The session runs this
-	 * before the agent yields, so warnings about the final output join the run
-	 * as asides instead of reopening an idle session.
+	 * before the agent yields, so warnings about the final output can join the
+	 * run before it goes idle.
 	 */
 	async settleJudgments(): Promise<void> {
 		if (this.#pendingJudgments.size === 0) return;

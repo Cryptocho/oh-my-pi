@@ -261,7 +261,7 @@ import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "./view-model/chrome/shared";
 import { isKnownSkillCommand } from "./skill-command";
-import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
+import { BtwController } from "./controllers/btw-controller";
 import type {
 	AgentHubOpenOptions,
 	AssistantView,
@@ -2678,11 +2678,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
 
 		this.#eventBusUnsubscribers.push(
-			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
-			// abandoned without `agent_end` must not carry into this one.
-			this.session.subscribeRunState(state => {
-				if (state === "running") this.#btwController.beginWorkingRun();
-			}),
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
@@ -2690,11 +2685,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
-					// A side topic hands unjudged messages back when its main run closes.
-					if (!this.session.isRunActive)
-						this.#btwController.endWorkingSpan(
-							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
-						);
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
@@ -6703,10 +6693,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
 		return this.#btwController.submitFollowUp(question, images);
-	}
-
-	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
-		return this.#btwController.askWhileWorking(message);
 	}
 
 	canBranchBtw(): boolean {

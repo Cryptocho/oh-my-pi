@@ -199,7 +199,7 @@ export const KEYBINDINGS = {
 	},
 	"app.btw.fold": {
 		defaultKeys: "alt+s",
-		description: "Minimize or expand the latest aside or /btw note",
+		description: "Minimize or expand the latest /btw note",
 	},
 	"app.clipboard.pasteImage": {
 		defaultKeys: getDefaultPasteImageKeys(),

@@ -5343,8 +5343,8 @@ async function createAgentSessionScoped(
 			deadline: options.deadline,
 			transformContext,
 			transformProviderContext,
-			// `/btw` and asides read the main conversation's cached prompt: its reminders, and its images as sent. What
-			// they add to the images stays theirs.
+			// `/btw` reads the main conversation's cached prompt: its reminders and images as sent. Any
+			// images it adds stay in its own turn.
 			transformSideProviderContext: (context, transformModel, signal) =>
 				createTransformProviderContext(mainReminder, sentImages.fork())(context, transformModel, signal),
 			steeringMode: cfgSteeringMode.get(settings),

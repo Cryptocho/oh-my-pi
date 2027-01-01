@@ -78,12 +78,12 @@ function onFirstReconcile<T>(target: AgentSession, start: () => Promise<T>): Pro
 
 describe("overlapping session switches", () => {
 	it.each(["01", "10", "012", "021", "102", "120", "201", "210"])(
-		"leaves the original session live holding an aside sent before overlapping refused switches, once (refusals %s)",
+		"leaves the original session live holding a steer sent before overlapping refused switches, once (refusals %s)",
 		async refusals => {
 			const order = [...refusals].map(Number);
 			const target = createSession();
 			const originalSessionId = target.sessionManager.getSessionId();
-			// The aside's image normalization is held, so it is still being admitted while the switches start.
+			// The message's image normalization is held, so it is still being admitted while the switches start.
 			const normalizing = Promise.withResolvers<void>();
 			const normalized = Promise.withResolvers<void>();
 			onDispose(() => normalized.resolve());
@@ -95,7 +95,7 @@ describe("overlapping session switches", () => {
 			const image = { type: "image" as const, data: PIXEL_PNG, mimeType: "image/png" };
 			const content = [{ type: "text" as const, text: BODY }, image];
 			const message = { customType: "test-plugin", content, display: false };
-			const delivery = target.sendCustomMessage(message, { deliverAs: "aside" });
+			const delivery = target.sendCustomMessage(message, { deliverAs: "steer" });
 			await normalizing.promise;
 			const switches: RefusedSwitch[] = [];
 			for (const index of order.keys()) switches.push(await startRefusedSwitch(target, `switch-${index}`));
@@ -103,10 +103,10 @@ describe("overlapping session switches", () => {
 			for (const index of order) switches[index]!.refuse();
 			expect(await Promise.all(switches.map(pending => pending.done))).toEqual(order.map(() => false));
 			normalized.resolve();
-			// The aside's admission must finish; it ran into a spin on the session generation instead.
+			// The steer's admission must finish; it ran into a spin on the session generation instead.
 			expect(await settlesWithin(delivery, 5_000)).toBe(true);
 			await target.waitForIdle();
-			// An idle aside joins the next turn: run one so the transcript shows where it went.
+			// The idle steer was appended: run one turn so the transcript shows where it went.
 			await target.prompt("go on");
 			await target.waitForIdle();
 			expect(target.sessionManager.getSessionId()).toBe(originalSessionId);

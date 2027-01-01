@@ -108,9 +108,9 @@ import type {
 	AgentToolCall,
 	AgentToolResult,
 	AgentTurnEndContext,
-	AsideMessage,
 	BeforeToolCallResult,
-	CommittableAsideMessage,
+	BoundaryMessage,
+	CommittableBoundaryMessage,
 	EarlierToolCall,
 	SoftToolRequirement,
 	SteeringInterruptSource,
@@ -118,7 +118,7 @@ import type {
 	StreamFn,
 	ToolApprovalDecision,
 } from "./types";
-import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, isSoftToolRequirement } from "./types";
+import { BOUNDARY_MESSAGE_COMMIT, BOUNDARY_MESSAGE_DISCARD, isSoftToolRequirement } from "./types";
 
 /**
  * What one call does, as later calls of its batch see it ({@link EarlierToolCall.effect}): the tool's declared
@@ -181,9 +181,6 @@ const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
  * spin the loop. Reset whenever the requirement id changes or clears.
  */
 const MAX_SOFT_TOOL_ESCALATIONS = 3;
-
-/** A terminal candidate gets at most this many correction retries after review rejection. */
-const MAX_FINAL_REVIEW_RETRIES = 3;
 
 function finalReviewEnabled(finalReview: AgentFinalReview | undefined): boolean {
 	if (!finalReview) return false;
@@ -1032,7 +1029,7 @@ export function agentLoop(
 				messages: [...context.messages, ...prompts],
 			};
 			for (const prompt of prompts) {
-				(prompt as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+				(prompt as CommittableBoundaryMessage)[BOUNDARY_MESSAGE_COMMIT]?.();
 			}
 
 			stream.push({ type: "agent_start" });
@@ -1602,13 +1599,13 @@ function injectExecutionAdditionalContext(
 }
 
 /**
- * Resolve aside entries at the moment the loop is about to inject them. Each entry
+ * Resolve boundary entries at the moment the loop is about to inject them. Each entry
  * is either a ready {@link AgentMessage} or a sync thunk evaluated here so the
  * producer can make the final inject-or-drop decision (return null) against
  * up-to-the-injection state — e.g. dropping late diagnostics a newer edit
  * superseded. Kept sync so it can never stall the loop.
  */
-function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
+function resolveBoundaryMessages(entries: BoundaryMessage[] | undefined): AgentMessage[] {
 	if (!entries || entries.length === 0) return [];
 	const out: AgentMessage[] = [];
 	try {
@@ -1617,18 +1614,18 @@ function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
 			if (message) out.push(message);
 		}
 	} catch (error) {
-		discardAsides(out, toError(error));
+		discardBoundaryMessages(out, toError(error));
 		throw error;
 	}
 	return out;
 }
 
-function discardAsides(messages: readonly AgentMessage[], error: Error): void {
+function discardBoundaryMessages(messages: readonly AgentMessage[], error: Error): void {
 	for (const message of messages) {
 		try {
-			(message as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
+			(message as CommittableBoundaryMessage)[BOUNDARY_MESSAGE_DISCARD]?.(error);
 		} catch (discardError) {
-			logger.error("Aside discard hook threw", { error: discardError });
+			logger.error("Boundary-message discard hook threw", { error: discardError });
 		}
 	}
 }
@@ -1640,15 +1637,15 @@ async function drainFinalBoundaryMessages(
 ): Promise<AgentMessage[]> {
 	if (!signal?.aborted) await config.onBeforeYield?.();
 	const steering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
-	const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
+	const boundaryMessages = signal?.aborted ? [] : resolveBoundaryMessages(await config.getBoundaryMessages?.("stop"));
 	let followUps: AgentMessage[];
 	try {
 		followUps = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
 	} catch (error) {
-		discardAsides(asides, toError(error));
+		discardBoundaryMessages(boundaryMessages, toError(error));
 		throw error;
 	}
-	return [...steering, ...asides, ...followUps];
+	return [...steering, ...boundaryMessages, ...followUps];
 }
 
 async function runLoopBody(
@@ -1683,8 +1680,6 @@ async function runLoopBody(
 	let preserveSoftRequirementState = false;
 
 	let pendingMessages: AgentMessage[] = [];
-	let finalReviewRetries = 0;
-	let pendingFinalReviewFeedback: AgentMessage[] | undefined;
 	let skipNextBeforeYield = false;
 	// From the run's start or a dequeue of input to the request carrying it: the next request's
 	// preparation timing starts there, since that input shows in the transcript only once it opens.
@@ -1826,13 +1821,11 @@ async function runLoopBody(
 				const turnMessages = messagesToEmit;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
-					// Fresh queued input supersedes private guidance for an older candidate.
-					pendingFinalReviewFeedback = undefined;
 					for (const message of pendingMessages) {
 						currentContext.messages.push(message);
 						newMessages.push(message);
 						turnMessages.push(message);
-						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+						(message as CommittableBoundaryMessage)[BOUNDARY_MESSAGE_COMMIT]?.();
 					}
 					pendingMessages = [];
 					// New input is progress.
@@ -1842,20 +1835,6 @@ async function runLoopBody(
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
 				const finalReviewForCall = finalReviewEnabled(config.finalReview) ? config.finalReview : undefined;
-				const feedbackForCall = pendingFinalReviewFeedback;
-				const onFinalReviewFeedbackDispatched =
-					feedbackForCall === undefined
-						? undefined
-						: () => {
-								if (pendingFinalReviewFeedback === feedbackForCall) pendingFinalReviewFeedback = undefined;
-								try {
-									config.finalReview?.onFeedback?.(feedbackForCall);
-								} catch (error) {
-									logger.warn("Final-review feedback delivery callback failed", {
-										errorName: error instanceof Error ? error.name : typeof error,
-									});
-								}
-							};
 				const emitTurnInputs = () => {
 					emitInputMessages(
 						stream,
@@ -1899,13 +1878,7 @@ async function runLoopBody(
 					}
 
 					while (true) {
-						preparedProviderCall = await prepareProviderCall(
-							currentContext,
-							config,
-							signal,
-							prep.laps,
-							pendingFinalReviewFeedback,
-						);
+						preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
 						const modelChangedDuringPreparation = await config.syncContextBeforeModelCall?.(
 							currentContext,
 							signal,
@@ -2026,7 +1999,6 @@ async function runLoopBody(
 							);
 						},
 						finalReviewForCall,
-						onFinalReviewFeedbackDispatched,
 						() => {
 							assistantStartPublished = true;
 						},
@@ -2295,7 +2267,6 @@ async function runLoopBody(
 					// A tool that began executing is progress.
 					if (executionResult.executionStarted) {
 						cutToolCallContinuations = 0;
-						finalReviewRetries = 0;
 					}
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
 
@@ -2367,7 +2338,7 @@ async function runLoopBody(
 					// Non-terminal stop: the provider ended the response but not the turn
 					// (e.g. Codex `end_turn: false` on a commentary-only progress update).
 					// Re-sample with the assistant message replayed so the model keeps
-					// working; the next round folds steering/asides in like any other
+					// working; the next round folds steering and boundary messages in like any other
 					// mid-work turn.
 					pausedTurnContinuations++;
 					hasMoreToolCalls = true;
@@ -2384,7 +2355,7 @@ async function runLoopBody(
 				}
 				if (terminalCandidate) {
 					let candidateDiscarded = false;
-					const removeCandidate = (retryingWithFeedback: boolean) => {
+					const removeCandidate = () => {
 						const contextIndex = currentContext.messages.lastIndexOf(message);
 						const newIndex = newMessages.lastIndexOf(message);
 						const removed = contextIndex >= 0 || newIndex >= 0;
@@ -2404,7 +2375,7 @@ async function runLoopBody(
 							}
 						}
 						try {
-							finalReviewForCall.onDiscard?.(message, retryingWithFeedback);
+							finalReviewForCall.onDiscard?.(message);
 						} catch (error) {
 							logger.warn("Final candidate discard callback failed", {
 								errorName: error instanceof Error ? error.name : typeof error,
@@ -2418,24 +2389,26 @@ async function runLoopBody(
 						try {
 							boundaryMessages = await drainFinalBoundaryMessages(config, signal);
 						} catch (error) {
-							removeCandidate(false);
+							removeCandidate();
 							throw error;
 						}
-						removeCandidate(false);
-						pendingFinalReviewFeedback = undefined;
+						removeCandidate();
 						pendingMessages = [...liveBoundaryMessages, ...boundaryMessages];
-						finalReviewRetries = 0;
 						hasMoreToolCalls = true;
 						continue;
 					}
-					let feedback: AgentMessage[] | undefined;
 					if (!signal?.aborted && finalReviewEnabled(finalReviewForCall)) {
 						try {
-							feedback = await finalReviewForCall.review(
-								currentContext.messages.filter(contextMessage => contextMessage !== message),
-								message,
-								signal,
+							const reviewMessages = currentContext.messages.filter(
+								contextMessage => contextMessage !== message,
 							);
+							// The provider already accepted these messages into the in-flight response,
+							// but they are not in currentContext yet. Include them as review evidence
+							// without adding them to the next provider request here.
+							for (const accepted of liveAccepted) {
+								if (!reviewMessages.includes(accepted)) reviewMessages.push(accepted);
+							}
+							await finalReviewForCall.review(reviewMessages, message, signal);
 						} catch (error) {
 							// A supervisor's own failure must not block the main run.
 							logger.warn("Final candidate review failed; publishing candidate", {
@@ -2445,41 +2418,23 @@ async function runLoopBody(
 					}
 
 					// Poll the same terminal queues immediately before committing the
-					// candidate. Fresh user guidance or a ready aside supersedes it.
+					// candidate. Fresh steering or a boundary message supersedes it.
 					let boundaryMessages: AgentMessage[];
 					try {
 						boundaryMessages = await drainFinalBoundaryMessages(config, signal);
 					} catch (error) {
-						removeCandidate(false);
+						removeCandidate();
 						throw error;
 					}
 					const deferredLiveAfterReview = liveDeferred.splice(0);
 					if (signal?.aborted || boundaryMessages.length > 0 || deferredLiveAfterReview.length > 0) {
 						const liveBoundaryMessages = [...liveAccepted.splice(0), ...deferredLiveAfterReview];
-						removeCandidate(false);
-						pendingFinalReviewFeedback = undefined;
+						removeCandidate();
 						pendingMessages = [...liveBoundaryMessages, ...boundaryMessages];
-						if (pendingMessages.length > 0) finalReviewRetries = 0;
-						hasMoreToolCalls = true;
-						continue;
-					}
-					if (feedback && feedback.length > 0) {
-						finalReviewRetries++;
-						if (finalReviewRetries > MAX_FINAL_REVIEW_RETRIES) {
-							removeCandidate(false);
-							pendingFinalReviewFeedback = undefined;
-							throw new AgentLoopError(
-								`Final response was withheld after ${MAX_FINAL_REVIEW_RETRIES} review correction retries.`,
-							);
-						}
-						removeCandidate(true);
-						pendingFinalReviewFeedback = feedback;
 						hasMoreToolCalls = true;
 						continue;
 					}
 
-					finalReviewRetries = 0;
-					pendingFinalReviewFeedback = undefined;
 					skipNextBeforeYield = true;
 					emitCoalescedAssistantCompletion(stream, message, assistantStartPublished);
 				}
@@ -2525,14 +2480,16 @@ async function runLoopBody(
 					steeringLaps.lap("steeringMs");
 					if (steering.length > 0) deliveryLaps = steeringLaps;
 					if (hasMoreToolCalls) {
-						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
-						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"));
-						steeringLaps.lap("asidesMs");
-						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
+						// Mid-work: fold boundary messages into the next turn alongside steering.
+						const boundaryMessages = signal?.aborted
+							? []
+							: resolveBoundaryMessages(await config.getBoundaryMessages?.("work"));
+						steeringLaps.lap("boundaryMessagesMs");
+						pendingMessages = boundaryMessages.length > 0 ? [...steering, ...boundaryMessages] : steering;
 					} else {
 						// Stop boundary: only steering (live user input) forces another turn here. Leave
-						// asides for the outer drain below so a passive aside can't trigger an extra model
-						// turn ahead of a queued follow-up — the outer drain batches asides + follow-ups together.
+						// boundary messages for the outer drain below so they can't trigger an extra model
+						// turn ahead of a queued follow-up — the outer drain batches both together.
 						pendingMessages = steering;
 					}
 				}
@@ -2543,7 +2500,7 @@ async function runLoopBody(
 				return;
 			}
 
-			// Agent would stop here. Drain non-interrupting asides + follow-up messages.
+			// Agent would stop here. Drain boundary + follow-up messages.
 			const yieldLaps = new Laps();
 			if (skipNextBeforeYield) skipNextBeforeYield = false;
 			else await config.onBeforeYield?.();
@@ -2559,19 +2516,21 @@ async function runLoopBody(
 			// this poll it would strand in the queue until the next manual prompt.
 			const lateSteering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
 			yieldLaps.lap("steeringMs");
-			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
-			yieldLaps.lap("asidesMs");
+			const boundaryMessages = signal?.aborted
+				? []
+				: resolveBoundaryMessages(await config.getBoundaryMessages?.("stop"));
+			yieldLaps.lap("boundaryMessagesMs");
 			let followUpMessages: AgentMessage[];
 			try {
 				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
 			} catch (error) {
-				discardAsides(asideMessages, toError(error));
+				discardBoundaryMessages(boundaryMessages, toError(error));
 				throw error;
 			}
 			yieldLaps.lap("followUpMs");
-			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
+			if (lateSteering.length > 0 || boundaryMessages.length > 0 || followUpMessages.length > 0) {
 				// Set as pending so the inner loop processes them before stopping.
-				pendingMessages = [...lateSteering, ...asideMessages, ...followUpMessages];
+				pendingMessages = [...lateSteering, ...boundaryMessages, ...followUpMessages];
 				if (lateSteering.length > 0 || followUpMessages.length > 0) deliveryLaps = yieldLaps;
 				continue;
 			}
@@ -2582,7 +2541,10 @@ async function runLoopBody(
 
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 	} finally {
-		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
+		discardBoundaryMessages(
+			pendingMessages,
+			new Error("Boundary message was not committed before the agent loop ended"),
+		);
 		if (!preserveSoftRequirementState) {
 			softRequirementState.id = undefined;
 			softRequirementState.forcedToolChoice = undefined;
@@ -2723,12 +2685,11 @@ async function prepareProviderCall(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	laps?: Laps,
-	additionalMessages: readonly AgentMessage[] = [],
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
 	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
 	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
-	let messages = additionalMessages.length > 0 ? [...context.messages, ...additionalMessages] : context.messages;
+	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
 	}
@@ -2820,7 +2781,6 @@ async function streamAssistantResponse(
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 	finalReview?: AgentFinalReview,
-	onFinalReviewFeedbackDispatched?: () => void,
 	onAssistantStartPublished?: () => void,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
@@ -2975,6 +2935,7 @@ async function streamAssistantResponse(
 		});
 	};
 
+	let modelCallDispatched = false;
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
 			if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
@@ -2985,8 +2946,8 @@ async function streamAssistantResponse(
 			if (cancelledMessages?.length) throw new ModelInputCancelledError(cancelledMessages);
 			providerCall.liveSteering = openLiveSteering(config, signal, providerCall);
 			onProviderStart?.();
+			modelCallDispatched = true;
 			config.onModelCallDispatch?.(llmContext);
-			onFinalReviewFeedbackDispatched?.();
 			const { tokenThroughputTokenizer, ...providerConfig } = config;
 			let response = await streamFunction(model, llmContext, {
 				...providerConfig,
@@ -3588,6 +3549,16 @@ async function streamAssistantResponse(
 			baseUrl: model.baseUrl,
 		});
 		throw err;
+	} finally {
+		if (modelCallDispatched) {
+			try {
+				config.onModelCallComplete?.();
+			} catch (error) {
+				logger.warn("Model-call completion callback failed", {
+					errorName: error instanceof Error ? error.name : typeof error,
+				});
+			}
+		}
 	}
 }
 
@@ -4209,7 +4180,6 @@ async function executeToolCalls(
 		hasSteeringMessages,
 		hasIrcInterrupts,
 		hasBackgroundCompletions,
-		hasQueuedAsides,
 		interruptMode = "immediate",
 		getToolContext,
 
@@ -4235,7 +4205,7 @@ async function executeToolCalls(
 	// `interruptMode: "wait"` only spares side-effecting work from steering:
 	// interruptible waits are always cut short, since a pure wait has nothing
 	// to finish and would otherwise sit out its full window with a message
-	// already queued. Peer IRC ignores it (see `checkAsideInterrupts`).
+	// already queued. Peer IRC ignores it (see `checkExternalInterrupts`).
 	const softInterrupts = interruptMode !== "wait";
 	const steeringAbortController = new AbortController();
 	const ircAbortController = new AbortController();
@@ -4254,7 +4224,7 @@ async function executeToolCalls(
 	const interruptibleSignal: AbortSignal = signal
 		? AbortSignal.any([signal, steeringAbortController.signal, ircAbortController.signal])
 		: AbortSignal.any([steeringAbortController.signal, ircAbortController.signal]);
-	const interruptState: { triggered: boolean; source?: AsideInterruptSource } = { triggered: false };
+	const interruptState: { triggered: boolean; source?: BatchInterruptSource } = { triggered: false };
 
 	// Streamed messages were prepared (validation + `beforeToolCall`) before
 	// `message_end`, so hook revisions are already part of the message; anything
@@ -4345,20 +4315,19 @@ async function executeToolCalls(
 		signal?.aborted === true ||
 		(record.signal.aborted && !(record.handlesToolInterrupt && record.signal.reason === TOOL_INTERRUPT_ABORT_REASON));
 
-	const checkAsideInterrupts = async (): Promise<void> => {
-		// Asides only fire once: an interrupt already recorded on interruptState
-		// must not re-abort, and (unlike steering) never re-consumes a queue.
+	const checkExternalInterrupts = async (): Promise<void> => {
+		// An external interrupt already recorded on interruptState must not
+		// re-abort, and (unlike steering) never re-consumes a queue.
 		// A record that left the cooperative signal down (a completion, or a
 		// steer in "wait" mode) is the exception: keep polling until a peer IRC
 		// escalates.
 		if (signal?.aborted) return;
 		if (interruptState.triggered && steeringSoftController.signal.aborted) return;
-		// Peer IRC, queued asides and background completions (finished jobs,
+		// Peer IRC and background completions (finished jobs,
 		// exited supervised processes) hard-abort interruptible waits only;
 		// foreground tools keep running (no partial side effects).
-		let source: AsideInterruptSource | undefined;
+		let source: BatchInterruptSource | undefined;
 		if (hasIrcInterrupts && (await hasIrcInterrupts())) source = "irc";
-		else if (!interruptState.triggered && hasQueuedAsides && (await hasQueuedAsides())) source = "aside";
 		else if (!interruptState.triggered && hasBackgroundCompletions && (await hasBackgroundCompletions()))
 			source = "background";
 		if (!source) return;
@@ -4367,10 +4336,10 @@ async function executeToolCalls(
 			interruptState.source = source;
 			ircAbortController.abort(TOOL_INTERRUPT_ABORT_REASON);
 		}
-		// Only an urgent aside raises the cooperative signal that makes
+		// Only an urgent peer raises the cooperative signal that makes
 		// backgroundable foreground work (auto-background bash/eval) detach
 		// itself. A peer waiting on an IRC is blocked on this batch; a finished
-		// background job is not — its notice is an aside that injects at the
+		// background job is not — its notice injects at the
 		// batch boundary either way. Detaching ordinary foreground work for it
 		// also cascades: the freshly detached job's own completion re-triggers
 		// this check for the next command, so millisecond-long commands chain
@@ -4420,7 +4389,7 @@ async function executeToolCalls(
 			// A steer in "wait" mode leaves foreground tools running; a peer IRC still escalates.
 			if (softInterrupts) return;
 		}
-		await checkAsideInterrupts();
+		await checkExternalInterrupts();
 	};
 
 	// Index of the first record whose result message has not been emitted yet.
@@ -4706,7 +4675,7 @@ async function executeToolCalls(
 		const perToolAborted = record.signal.aborted;
 		const abortedDuringExecution = perToolAborted && isError && !completedToolExecution;
 		if (record.interruptible && interrupted && abortedDuringExecution && !signal?.aborted) {
-			// Queued steering/asides abort only interruptible tools. An external
+			// Queued steering and external notices abort only interruptible tools. An external
 			// user abort takes priority even if a queued interrupt fixed the
 			// combined signal's reason first; keep the actual cancellation error.
 			record.skipped = true;
@@ -4761,11 +4730,10 @@ async function executeToolCalls(
 	// promptly. In "wait" mode steering needs the watch only for a batch holding
 	// an interruptible wait, but peer IRC escalates in either mode;
 	// checkSteering is idempotent (no-op once triggered).
-	const hasAsidePeek =
-		hasIrcInterrupts !== undefined || hasBackgroundCompletions !== undefined || hasQueuedAsides !== undefined;
+	const hasExternalInterruptPeek = hasIrcInterrupts !== undefined || hasBackgroundCompletions !== undefined;
 	const watchSteeringWhileRunning =
 		(softInterrupts || hasIrcInterrupts !== undefined || records.some(record => record.interruptible)) &&
-		(hasSteeringMessages !== undefined || hasAsidePeek);
+		(hasSteeringMessages !== undefined || hasExternalInterruptPeek);
 	// Live-taken steering is already pending: interrupt before any call starts
 	// so interruptible tools skip or drain the queued wake without blocking.
 	if (liveSteering.length > 0) await checkSteering();
@@ -4827,9 +4795,9 @@ async function executeToolCalls(
 	// queues with no wake callback. Keep the timer fallback when either peek is
 	// present; system steering uses the event-driven path above and does not poll.
 	const steeringWatchTimer =
-		watchSteeringWhileRunning && (!eventDrivenSteeringWatch || hasAsidePeek)
+		watchSteeringWhileRunning && (!eventDrivenSteeringWatch || hasExternalInterruptPeek)
 			? setInterval(
-					() => void (eventDrivenSteeringWatch ? checkAsideInterrupts() : checkSteering()),
+					() => void (eventDrivenSteeringWatch ? checkExternalInterrupts() : checkSteering()),
 					STEERING_INTERRUPT_POLL_MS,
 				)
 			: undefined;
@@ -5041,11 +5009,11 @@ function createToolSignalAbortedResult(signal: AbortSignal): AgentToolResult<unk
 	};
 }
 
-/** Origin of a mid-batch interrupt: queued steering, a peer IRC, a queued aside, or a background completion notice. */
-type AsideInterruptSource = SteeringInterruptSource | "irc" | "aside" | "background";
+/** Origin of a mid-batch interrupt: queued steering, a peer IRC, or a background completion notice. */
+type BatchInterruptSource = SteeringInterruptSource | "irc" | "background";
 
 function createSkippedToolResult(
-	source: AsideInterruptSource | undefined,
+	source: BatchInterruptSource | undefined,
 	executionStarted: boolean,
 ): AgentToolResult<SyntheticToolResultDetails | InterruptedToolResultDetails> {
 	let reason = "pending steering message";
@@ -5062,9 +5030,6 @@ function createSkippedToolResult(
 	} else if (source === "irc") {
 		reason = "pending peer interrupt";
 		blocker = "interrupt";
-	} else if (source === "aside") {
-		reason = "a queued aside message";
-		blocker = "aside";
 	} else if (source === "background") {
 		reason = "a queued background completion (job or supervised process)";
 		blocker = "completion notice";

@@ -52,7 +52,7 @@ describe("settings layout", () => {
 	});
 
 	it.each([
-		["advisor dependents behind advisor.enabled", ["advisor.syncBacklog", "advisor.immuneTurns"], cfgAdvisorEnabled],
+		["advisor dependents behind advisor.enabled", ["advisor.syncBacklog"], cfgAdvisorEnabled],
 		// Usage-aware fallback is an opt-in advanced policy: its tuning shows once it is on.
 		[
 			"usage reserve tuning behind retry.usageAwareFallback",
@@ -67,6 +67,26 @@ describe("settings layout", () => {
 		for (const def of defs) expect(def.condition?.()).toBe(false);
 		gate.set(Settings.instance, true);
 		for (const def of defs) expect(def.condition?.()).toBe(true);
+	});
+
+	it("does not expose obsolete Advisor delivery or steering-target settings", () => {
+		const ids = new Set(all().map(setting => setting.id));
+		expect(ids.has("advisor.immuneTurns")).toBe(false);
+		expect(ids.has("advisor.continueSeverity")).toBe(false);
+		expect(ids.has("steeringTarget")).toBe(false);
+	});
+
+	it("keeps Advisor enablement and independent review controls", () => {
+		const ids = new Set(all().map(setting => setting.id));
+		for (const id of [
+			"advisor.enabled",
+			"advisor.syncBacklog",
+			"advisor.reviewMode",
+			"advisor.reviewInterval",
+			"advisor.maxNotesPerUpdate",
+		]) {
+			expect(ids.has(id)).toBe(true);
+		}
 	});
 
 	it("offers every composer shape in the composer.shape menu", () => {

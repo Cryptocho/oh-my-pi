@@ -419,7 +419,7 @@ describe("AgentSession manual retry", () => {
 		});
 	});
 
-	it("lets an idle aside start a turn after the user resumes an interrupted run with retry", async () => {
+	it("lets an idle custom steer start a turn after the user resumes an interrupted run with retry", async () => {
 		const firstRunStarted = Promise.withResolvers<void>();
 		let probeRuns = 0;
 		const probeTool = bareTool("probe", async (_toolCallId, _params, signal) => {
@@ -436,7 +436,7 @@ describe("AgentSession manual retry", () => {
 		const mock = createMockModel({
 			handler: context => {
 				const transcript = JSON.stringify(context.messages);
-				if (transcript.includes("LATE_ASIDE")) return { content: ["handled late aside"] };
+				if (transcript.includes("LATE_STEER")) return { content: ["handled late steer"] };
 				if (context.messages.at(-1)?.role === "user") {
 					return { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
 				}
@@ -458,16 +458,16 @@ describe("AgentSession manual retry", () => {
 		expect(probeRuns).toBe(2);
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "done after retry" });
 
-		// The resumed run finished; a late aside must wake the agent, not stay folded
+		// The resumed run finished; a late custom steer must wake the agent, not stay folded
 		// as if the earlier interrupt were still in effect.
 		const dispatched = await session.sendCustomMessage(
-			{ customType: "ext-aside", content: "LATE_ASIDE", display: false, attribution: "agent" },
-			{ deliverAs: "aside" },
+			{ customType: "ext-message", content: "LATE_STEER", display: false, attribution: "agent" },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		await session.waitForIdle();
 
 		expect(dispatched).toBe(true);
-		expect(mock.calls.filter(call => JSON.stringify(call.context.messages).includes("LATE_ASIDE"))).toHaveLength(1);
-		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "handled late aside" });
+		expect(mock.calls.filter(call => JSON.stringify(call.context.messages).includes("LATE_STEER"))).toHaveLength(1);
+		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "handled late steer" });
 	});
 });

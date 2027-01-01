@@ -511,10 +511,8 @@ export interface PromptOptions {
 	images?: ImageContent[];
 	/** Audio recording attachments. */
 	audios?: AudioContent[];
-	/** Queue behavior while streaming. `"aside"` is non-interrupting — it does not steer/follow-up
-	 *  an in-flight tool batch, injecting at the next step boundary instead (see
-	 *  AgentSession.sendUserMessage's `deliverAs: "aside"`). */
-	streamingBehavior?: "steer" | "followUp" | "aside";
+	/** Queue behavior while streaming. */
+	streamingBehavior?: "steer" | "followUp";
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
 	/** Context messages to store immediately before this submitted message. */
@@ -539,7 +537,7 @@ export interface PromptOptions {
 	 * Called synchronously once this prompt is admitted: idle, at the start of
 	 * #promptWithMessage's own turn setup (before preflight, image
 	 * normalization, or provider dispatch); while streaming, once the message
-	 * is pushed onto its steer/follow-up/aside queue (after image
+	 * is pushed onto its steer/follow-up queue (after image
 	 * normalization and vision-description preprocessing for that prompt); or
 	 * is routed to a builtin command, before its handler runs. Admission is
 	 * not proof that a model call will occur. A prompt dropped, cancelled, or
@@ -558,7 +556,7 @@ export interface PromptOptions {
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
 	 * pushed (its hidden companions, then the prompt), so a caller can tell them
 	 * from other queued work. Not called when the prompt starts its own turn or
-	 * is queued as an aside.
+	 * is queued for delivery.
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
@@ -649,7 +647,7 @@ export interface SteerOptions {
 /** Options for AgentSession.sendUserMessage(). */
 export interface SendUserMessageOptions {
 	/** Queue behavior; omitted starts a turn when idle and steers while streaming. */
-	deliverAs?: "steer" | "followUp" | "aside";
+	deliverAs?: "steer" | "followUp";
 	/** Context messages to store immediately before this submitted message. */
 	prependMessages?: AgentMessage[];
 	/** Explicit billing/initiator attribution. */

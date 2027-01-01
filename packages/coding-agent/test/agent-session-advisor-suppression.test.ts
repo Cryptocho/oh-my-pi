@@ -14,7 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
@@ -131,6 +131,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			agent: new Agent({
 				getApiKey: () => "test-key",
 				initialState: { model: MODEL, systemPrompt: ["Test"], tools: opts.tools ?? [] },
+				convertToLlm,
 				streamFn: mock.stream,
 			}),
 			sessionManager,
@@ -237,7 +238,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(promptText).not.toContain("Refreshed project context.");
 	});
 
-	it("preserves a final-yield blocker without starting a hidden post-yield turn", async () => {
+	it("steers a final-yield blocker through the real next request", async () => {
 		const { session, mock, advisorMock } = await createSession({
 			mock: { responses: [yieldResponse("FINAL RESULT"), { content: ["must not run"], stopReason: "stop" }] },
 			advisor: {
@@ -250,39 +251,37 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		await session.prompt("yield the final result");
 		expect(await session.waitForAdvisorCatchup(1000)).toBe(true);
+		await session.waitForIdle();
 
-		expect(advisorMock?.calls).toHaveLength(1);
-		expect(mock.calls).toHaveLength(1);
+		expect(advisorMock?.calls).toHaveLength(2);
+		expect(mock.calls).toHaveLength(2);
 		const cards = session.agent.state.messages.filter(isAdvisorCard);
 		expect(cards).toHaveLength(1);
 		expect(cards[0].content).toContain("Final yield needs correction");
+		const correctionContext = mock.calls[1]?.context.messages ?? [];
+		expect(JSON.stringify(correctionContext)).toContain("Final yield needs correction");
+		expect(
+			correctionContext.some(
+				message =>
+					message.role === "user" &&
+					message.attribution === "agent" &&
+					JSON.stringify(message.content).includes("Final yield needs correction"),
+			),
+		).toBe(true);
 	});
 
 	const lateAdviceCases: Array<{
 		name: string;
 		severity?: Severity;
-		continueSeverity?: Severity;
 		prepare?: (session: AgentSession) => void;
 		calls: number;
 		cards: number;
 	}> = [
+		{ name: "steers a nit after a terminal answer", severity: "nit", calls: 2, cards: 1 },
+		{ name: "steers a concern after a terminal answer", severity: "concern", calls: 2, cards: 1 },
+		{ name: "interrupts a blocker after a terminal answer", severity: "blocker", calls: 2, cards: 1 },
 		{
-			name: "preserves a concern below continueSeverity",
-			severity: "concern",
-			continueSeverity: "blocker",
-			calls: 1,
-			cards: 1,
-		},
-		{ name: "steers a concern at the default continueSeverity", severity: "concern", calls: 2, cards: 1 },
-		{
-			name: "steers a blocker at continueSeverity",
-			severity: "blocker",
-			continueSeverity: "blocker",
-			calls: 2,
-			cards: 1,
-		},
-		{
-			name: "preserves another note after an existing advisor card",
+			name: "steers another note when an advisor card is already present",
 			prepare: session => {
 				session.agent.state.messages.push({
 					role: "custom",
@@ -290,11 +289,11 @@ describe("AgentSession advisor auto-resume suppression", () => {
 					timestamp: Date.now(),
 				});
 			},
-			calls: 1,
+			calls: 2,
 			cards: 2,
 		},
 		{
-			name: "preserves a note after terminal text with provider metadata blocks",
+			name: "steers after terminal text with provider metadata blocks",
 			prepare: session => {
 				const answer = session.agent.state.messages.at(-1);
 				if (answer?.role !== "assistant") throw new Error("Expected terminal assistant answer");
@@ -303,28 +302,25 @@ describe("AgentSession advisor auto-resume suppression", () => {
 					{ type: "fallback", from: { model: "first" }, to: { model: "second" } },
 				);
 			},
-			calls: 1,
+			calls: 2,
 			cards: 1,
 		},
 	];
 
-	it.each(lateAdviceCases)(
-		"late advice after a terminal answer: $name",
-		async ({ severity, continueSeverity, prepare, calls, cards }) => {
-			const settings = continueSeverity ? { "advisor.continueSeverity": continueSeverity } : {};
-			const { session, mock, persisted } = await completedAdvisorSession(severity, settings);
-			await session.prompt("answer with exactly one line");
-			await session.waitForIdle();
-			prepare?.(session);
-			expect(session.setAdvisorEnabled(true)).toBe(true);
-			await session.getAdvisorAgent()!.prompt("inspect the completed turn");
-			await session.waitForIdle();
+	it.each(lateAdviceCases)("advice after a terminal answer: $name", async ({ severity, prepare, calls, cards }) => {
+		const { session, mock, persisted } = await completedAdvisorSession(severity);
+		await session.prompt("answer with exactly one line");
+		await session.waitForIdle();
+		prepare?.(session);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.getAdvisorAgent()!.prompt("inspect the completed turn");
+		await session.waitForIdle();
 
-			expect(mock.calls).toHaveLength(calls);
-			expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(cards);
-			expect(persisted().at(-1)).toContain("Fixture verdict confirmed");
-		},
-	);
+		expect(mock.calls).toHaveLength(calls);
+		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(cards);
+		expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("Fixture verdict confirmed");
+		expect(persisted().at(-1)).toContain("Fixture verdict confirmed");
+	});
 
 	it("preserves an advisor concern steered before the user interrupt, without auto-resuming", async () => {
 		const parked = await startParked();
@@ -364,6 +360,36 @@ describe("AgentSession advisor auto-resume suppression", () => {
 
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
 		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("preserves real late Advisor advice after a user stop without starting another primary request", async () => {
+		const started = Promise.withResolvers<void>();
+		const { session, mock, persisted } = await createSession({
+			mock: {
+				responses: [
+					() => {
+						started.resolve();
+						return { content: ["working"], delayMs: 60_000 };
+					},
+					{ content: ["must not auto-resume"] },
+				],
+			},
+			advisor: {
+				responses: [{ content: [adviseCall("late advice after stop", "nit")] }],
+				handler: SILENT,
+			},
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const running = session.prompt("do the thing").catch(() => {});
+		await started.promise;
+		await userInterrupt({ session, running });
+
+		await session.getAdvisorAgent()!.prompt("review after the user stopped");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(1);
+		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
+		expect(persisted().join("\n")).toContain("late advice after stop");
 	});
 
 	it("reclaims a stranded advisor steer on settle while suppressed, instead of auto-resuming the stopped run", async () => {
@@ -415,7 +441,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
-	it("discards an unpublished answer and private feedback on user stop without restarting the run", async () => {
+	it("discards an unpublished answer and buffered advice on user stop without restarting the run", async () => {
 		const reviewParked = Promise.withResolvers<void>();
 		const releaseReview = Promise.withResolvers<void>();
 		// The advise-only turn would end the review, so a sibling tool that waits for the advise
@@ -535,7 +561,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(JSON.stringify(harness.session.agent.state.messages)).not.toContain("FINAL ANSWER");
 	});
 
-	it("wakes a turn for an IRC aside stranded across a user interrupt", async () => {
+	it("wakes a turn for an IRC message stranded across a user interrupt", async () => {
 		const parked = await startParked({ content: ["replying to peer"] });
 		await ircPing(parked.session, "m1");
 
@@ -562,14 +588,14 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(providerCalls).toBe(1);
 	});
 
-	it("flushes an accepted IRC aside on dispose instead of dropping it", async () => {
+	it("flushes an accepted IRC message on dispose instead of dropping it", async () => {
 		const { session } = await startParked();
 		await ircPing(session, "m1");
 		session.beginDispose();
 		expect(customMessages(session, "irc:incoming")).not.toHaveLength(0);
 	});
 
-	it("responds to a stranded IRC aside while keeping a blocked follow-up queued", async () => {
+	it("responds to a stranded IRC message while keeping a blocked follow-up queued", async () => {
 		const parked = await startParked({ content: ["replying to peer"] });
 		const { session, mock } = parked;
 		await session.prompt("then add the test", { streamingBehavior: "followUp" });
@@ -590,7 +616,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		const followUp = session.agent.peekFollowUpQueue().at(-1);
 		if (!followUp) throw new Error("follow-up not queued");
 		await ircPing(session, "m3");
-		// The wake turn starts with the blocked follow-up parked aside; the editor takes it back then.
+		// The wake turn starts with the blocked follow-up held out of delivery; the editor takes it back then.
 		const withdrawn: boolean[] = [];
 		const unsubscribe = session.subscribe(event => {
 			if (event.type === "agent_start" && withdrawn.length === 0 && session.agent.peekFollowUpQueue().length === 0) {
@@ -621,7 +647,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		await userInterrupt(parked);
 		unsubscribe();
 
-		if (!withdrawal) throw new Error("IRC wake did not start with its follow-ups held aside");
+		if (!withdrawal) throw new Error("IRC wake did not start with its follow-ups held out of delivery");
 		expect((await withdrawal).map(message => message.text)).toEqual(["first follow-up", "second follow-up"]);
 		expect(userTexts(session.agent.peekFollowUpQueue())).not.toContain("first follow-up");
 		expect(userTexts(session.agent.peekFollowUpQueue())).not.toContain("second follow-up");

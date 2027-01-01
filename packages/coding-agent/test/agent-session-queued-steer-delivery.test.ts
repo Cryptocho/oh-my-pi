@@ -489,8 +489,8 @@ describe("AgentSession queued steer delivery", () => {
 	const imageDeliveries: Array<[string, (session: AgentSession) => Promise<unknown>]> = [
 		["a queued one-at-a-time follow-up", s => s.followUp(IMAGE_PROMPT, [PATH_PASTED_IMAGE])],
 		[
-			"an aside sent mid-stream",
-			s => s.prompt(IMAGE_PROMPT, { images: [PATH_PASTED_IMAGE], streamingBehavior: "aside" }),
+			"a steer sent mid-stream",
+			s => s.prompt(IMAGE_PROMPT, { images: [PATH_PASTED_IMAGE], streamingBehavior: "steer" }),
 		],
 	];
 	for (const [name, submit] of imageDeliveries) {
@@ -526,12 +526,12 @@ describe("AgentSession queued steer delivery", () => {
 	it("resumes a queued steer left behind a non-advisor custom transcript tail", async () => {
 		const { session } = createSession(["first answer", "resumed"]);
 		await session.prompt("first");
-		// A non-advisor custom (e.g. a flushed irc:incoming aside) is the literal transcript tail.
+		// A non-advisor custom (e.g. a flushed irc:incoming record) is the literal transcript tail.
 		// A queued steer must resume regardless of tail role — Agent.continue injects it via the
 		// initial steering poll — so the old advisor-only look-back can no longer strand it.
-		const aside = hidden("irc:incoming", "peer pinged you", Date.now(), { attribution: "agent", display: true });
-		session.agent.emitExternalEvent({ type: "message_start", message: aside });
-		session.agent.emitExternalEvent({ type: "message_end", message: aside });
+		const ircRecord = hidden("irc:incoming", "peer pinged you", Date.now(), { attribution: "agent", display: true });
+		session.agent.emitExternalEvent({ type: "message_start", message: ircRecord });
+		session.agent.emitExternalEvent({ type: "message_end", message: ircRecord });
 
 		const delivered = nextUserMessage(session, "resume me");
 		await session.steer("resume me");

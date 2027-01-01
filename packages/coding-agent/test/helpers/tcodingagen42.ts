@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TempDir } from "@oh-my-pi/pi-utils";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
@@ -38,6 +39,7 @@ export function createAdvisedSession(
 		agent: new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model: primary, systemPrompt: [], tools },
+			convertToLlm,
 			streamFn: primary.stream,
 		}),
 		sessionManager: SessionManager.inMemory(dir.path()),

@@ -24,6 +24,7 @@ import '../remote/models.dart';
 import '../remote/remote_client.dart';
 import '../remote/session_controller.dart';
 import '../save_image.dart';
+import 'advisor_card.dart';
 import 'ask_card.dart';
 import 'remote_status.dart';
 import 'session_subagents.dart';
@@ -185,7 +186,7 @@ class _SessionPageState extends State<SessionPage> {
   String? _shownHistoryError;
   RemoteSnapshot? _seenSnapshot;
   String? _firstBlock;
-  final _openRuns = <String>{};
+  final _expandedBlocks = <String>{};
   bool _userDragging = false;
   bool _userScrolling = false;
   bool _followLatest = true;
@@ -345,10 +346,10 @@ class _SessionPageState extends State<SessionPage> {
     });
   }
 
-  void _toggleToolRun(String id) {
+  void _toggleBlock(String id) {
     setState(() {
       // Expanding is a reading action. Don't scroll past its start.
-      if (_openRuns.add(id)) {
+      if (_expandedBlocks.add(id)) {
         _followLatest = false;
         // Short results that still fit don't trigger a metrics notification.
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -359,7 +360,7 @@ class _SessionPageState extends State<SessionPage> {
           }
         });
       } else {
-        _openRuns.remove(id);
+        _expandedBlocks.remove(id);
       }
     });
   }
@@ -407,7 +408,7 @@ class _SessionPageState extends State<SessionPage> {
       _todosExpanded = false;
       _subagentsExpanded = false;
       _firstBlock = null;
-      _openRuns.clear();
+      _expandedBlocks.clear();
       _followLatest = true;
       _attachmentGeneration++;
       _attachmentCache.clear();
@@ -865,26 +866,12 @@ class _SessionPageState extends State<SessionPage> {
     final phoneFiles = List<_PhoneAttachment>.of(_phoneFiles);
     final projectFiles = List<String>.of(_projectFiles);
     final quickBtwQuestion = _quickBtwQuestion(submittedValue.text);
-    final asideQuestion =
-        quickBtwQuestion == null &&
-            phoneFiles.isEmpty &&
-            projectFiles.isEmpty &&
-            kind == 'steer' &&
-            _session.status?.state == InstanceState.working &&
-            _session.status?.steeringTarget == 'aside' &&
-            !text.startsWith('/') &&
-            (text.isNotEmpty || images.isNotEmpty)
-        ? text.isNotEmpty
-              ? text
-              : _imageOnlyBtwQuestion(images.length)
-        : null;
-    final btwQuestion = quickBtwQuestion ?? asideQuestion;
-    if (btwQuestion != null) {
+    if (quickBtwQuestion != null) {
       if (phoneFiles.isNotEmpty || projectFiles.isNotEmpty) {
         _message('顺便问暂不支持手机文件或项目文件；草稿已保留。');
         return;
       }
-      await _openQuickBtw(btwQuestion, images, submittedValue);
+      await _openQuickBtw(quickBtwQuestion, images, submittedValue);
       return;
     }
     final messageText = [
@@ -2780,7 +2767,7 @@ class _SessionPageState extends State<SessionPage> {
         continue;
       }
       final id = all[start].blockId;
-      final open = _openRuns.contains(id);
+      final open = _expandedBlocks.contains(id);
       final foldable = all
           .getRange(start, i - 3)
           .where(
@@ -2794,7 +2781,7 @@ class _SessionPageState extends State<SessionPage> {
           count: i - start,
           hidden: foldable.length,
           expanded: open,
-          onTap: () => _toggleToolRun(id),
+          onTap: () => _toggleBlock(id),
         );
         if (!open) {
           blocks.addAll(
@@ -2822,6 +2809,8 @@ class _SessionPageState extends State<SessionPage> {
       onAttachmentDecodeError: _evictAttachment,
       loadingText: _session.isBlockTextLoading(blocks[index].blockId),
       onRetryText: () => _session.retryBlockText(blocks[index].blockId),
+      expanded: _expandedBlocks.contains(blocks[index].blockId),
+      onToggle: () => _toggleBlock(blocks[index].blockId),
       fold: folds[index],
     );
     return Stack(
@@ -3086,6 +3075,8 @@ class _ChatMessage extends StatelessWidget {
     required this.onAttachmentDecodeError,
     required this.loadingText,
     required this.onRetryText,
+    required this.expanded,
+    required this.onToggle,
     required this.fold,
   });
 
@@ -3099,6 +3090,8 @@ class _ChatMessage extends StatelessWidget {
   final ValueChanged<String> onAttachmentDecodeError;
   final bool loadingText;
   final VoidCallback onRetryText;
+  final bool expanded;
+  final VoidCallback onToggle;
   final ToolFold? fold;
 
   String? _userDisplayName(RemoteBlock? message) {
@@ -3118,6 +3111,8 @@ class _ChatMessage extends StatelessWidget {
     final isUser = block.kind == 'user';
     final isTool = block.kind == 'tool';
     final system = block.kind == 'system';
+    const advisorPrefix = '[advisor] ';
+    final advisor = system && block.text.startsWith(advisorPrefix);
     final diff = block.kind == 'diff';
     final attachments = [
       for (final file in block.attachments ?? const <RemoteAttachment>[])
@@ -3164,7 +3159,17 @@ class _ChatMessage extends StatelessWidget {
               fontSize: 13,
             ),
           ),
-        if (block.text.isNotEmpty)
+        if (advisor) ...[
+          if (block.textBytes == null)
+            AdvisorCard(
+              text: block.text.substring(advisorPrefix.length),
+              expanded: expanded,
+              onToggle: onToggle,
+              onLongPress: () => onRewind(block),
+              contextMenuBuilder: (_, state) =>
+                  _selectableToolbar(state, () => onRewind(block)),
+            ),
+        ] else if (block.text.isNotEmpty)
           if (diff)
             _CodePanel(
               source: block.text,
@@ -3220,7 +3225,9 @@ class _ChatMessage extends StatelessWidget {
             : Alignment.centerLeft,
         child: ConstrainedBox(
           constraints: BoxConstraints(
-            maxWidth: (MediaQuery.sizeOf(context).width * .84).clamp(0, 560),
+            maxWidth: advisor
+                ? 560
+                : (MediaQuery.sizeOf(context).width * .84).clamp(0, 560),
           ),
           child: Semantics(
             container: true,
