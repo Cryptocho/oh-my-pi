@@ -1,9 +1,11 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, test } from "bun:test";
 import { decodeMouse } from "@oh-my-pi/pi-tui/driver/input/mouse";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { BtwHistoryRecord } from "../../../../src/session/btw-history-model";
 import { BtwHistoryPanel } from "../../../../src/ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../../../src/ui/overlays/panels/btw-history-panel-model";
+import { keyEvent } from "../../../helpers/input-harness";
 import { type Driver, type Mounted, panelSuite } from "./harness";
 
 process.env.TZ = "UTC";
@@ -188,4 +190,24 @@ panelSuite({
 		if (!build) throw new Error(`unknown case ${caseName}`);
 		return build();
 	},
+});
+
+test("q stays available to the BTW follow-up draft instead of triggering the quote action", () => {
+	let quotes = 0;
+	const model = new BtwHistoryModel({
+		records: [records[0]!],
+		onClose: () => {},
+		onCopy: () => {},
+		onCancel: () => {},
+		canQuote: () => true,
+		onQuote: () => quotes++,
+		canFollowUp: () => true,
+		onFollowUp: async () => true,
+		terminalRows: () => 24,
+	});
+
+	expect(model.openFollowUp(records[0]!.id)).toBe(true);
+	expect(model.key(keyEvent("q"))).toBe(true);
+	expect(model.composer?.draft.text).toBe("q");
+	expect(quotes).toBe(0);
 });

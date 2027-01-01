@@ -244,6 +244,7 @@ function Actions(props: { readonly model: BtwHistoryModel; readonly record: BtwH
 		<row key="actions" role="omp.actions" align="center" gap="sm">
 			{running && <Button label="Stop answer" act="stop" shortcut={hides ? "x" : cancelKey} />}
 			{model.canInject(record) && <Button label="Inject into main" act="inject" shortcut={model.injectKey} />}
+			{model.canQuote(record) && <Button label="Quote to Main" act="quote" shortcut="q" />}
 			{model.canBranch(record) && <Button label="Branch to chat" act="branch" shortcut="b" />}
 			{model.canCopy(record) && [
 				<Button label={copied ? "Copy again" : "Copy answer"} act="copy-answer" shortcut="c" />,

@@ -12,7 +12,7 @@ export type BtwNoteAction =
 	| "btw-copy"
 	| "btw-copy-conversation"
 	| "btw-inject"
-	| "btw-steer"
+	| "btw-quote"
 	| "btw-branch"
 	| "btw-stop"
 	| "btw-history";
@@ -23,8 +23,8 @@ export interface BtwNoteHost {
 	menu(record: BtwHistoryRecord, folded: boolean): readonly TspMenuEntry[];
 	/** How turn `turnIndex`'s `<inject>` block shows apart from its prose; undefined: as plain text. */
 	injectState(record: BtwHistoryRecord, turnIndex: number): BtwInjectState | undefined;
-	/** Whether "Steer with this" can send the topic's conversation to the main session now. */
-	canSteer(record: BtwHistoryRecord): boolean;
+	/** Whether the topic can be explicitly quoted to the main session now. */
+	canQuote(record: BtwHistoryRecord): boolean;
 	/** A click on the note's head, its folded line or its tools, or a chosen menu entry. */
 	run(record: BtwHistoryRecord, action: BtwNoteAction): void;
 }

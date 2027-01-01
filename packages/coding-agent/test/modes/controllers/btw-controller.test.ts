@@ -11,6 +11,7 @@ import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { renderBtwSteerPrompt } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -165,6 +166,7 @@ interface AskOptions {
 	native?: boolean;
 	question?: string;
 	images?: ImageContent[];
+	title?: string;
 }
 
 /** Asks one side question on a fresh controller and lets its answer settle. */
@@ -174,7 +176,7 @@ async function ask(options: AskOptions = {}) {
 	const ctx = makeCtx(session, options.settings);
 	if (options.native) setNative(ctx.shell, true);
 	const controller = track(new BtwController(ctx));
-	await controller.start(options.question ?? "Question?", options.images);
+	await controller.start(options.question ?? "Question?", options.images, options.title);
 	await drain();
 	return { ctx, controller, turn, session };
 }
@@ -487,39 +489,109 @@ describe("BtwController", () => {
 		expect(note.text()).toContain("More?");
 	});
 
-	it("in Tern steers the main chat with a note's whole conversation, once per answer", async () => {
-		const prompt = vi.fn(async (_text: string, options?: { onPromptAdmitted?: () => void }) => {
+	it("in Tern quotes a note's full conversation to Main once per answer, with attachments and while Main is busy", async () => {
+		let answerIndex = 0;
+		const turn = vi.fn(async () => reply(["Because.", "Then."][answerIndex++]!));
+		const prompt = vi.fn(async (_content: unknown, options?: { onPromptAdmitted?: () => void }) => {
 			options?.onPromptAdmitted?.();
 			return true;
 		});
-		const session = fakeSession(answering("Because."), { prompt });
-		const { ctx, controller } = await ask({ native: true, session, question: "Why?" });
+		const session = fakeSession(turn, { prompt });
+		const fullQuestion = `${"Detailed first question. ".repeat(40)}${imageQuestion} End marker.`;
+		const { ctx, controller } = await ask({
+			native: true,
+			session,
+			question: fullQuestion,
+			images: [screenshot],
+			title: "/short",
+		});
 		const note = noteIn(ctx.shell);
-		expect(note.clicks("btw-steer")).toEqual(["omp.btw.aside.tool"]);
-		expect(note.menu).toContain("btw-steer");
-		note.press("btw-steer");
-		note.press("btw-steer");
+		expect(prompt).not.toHaveBeenCalled();
+		expect(note.clicks("btw-quote")).toEqual(["omp.btw.aside.tool"]);
+		expect(note.menu).toContain("btw-quote");
+		note.press("btw-quote");
+		note.press("btw-quote");
 		await drain();
 		expect(prompt).toHaveBeenCalledTimes(1);
-		expect(prompt.mock.calls[0]?.[0]).toContain("Q: Why?\n\nA: Because.");
+		const firstDisplayQuestion = `${"Detailed first question. ".repeat(40)}Explain 📷 #1 please End marker.`;
+		expect(prompt.mock.calls[0]?.[0]).toEqual([
+			{
+				type: "text",
+				text: renderBtwSteerPrompt(`Q: ${firstDisplayQuestion}\n\nA: Because.`),
+			},
+			screenshot,
+		]);
 		// Sent as a `btw → main` steer, never as a user prompt that could expand as a command or template.
 		expect(prompt.mock.calls[0]?.[1]).toMatchObject({
 			customType: BTW_INJECT_MESSAGE_TYPE,
 			streamingBehavior: "steer",
 		});
-		expect(note.menu).not.toContain("btw-steer");
-		expect(note.clicks("btw-steer")).toEqual([]);
+		expect(note.menu).not.toContain("btw-quote");
+		expect(note.clicks("btw-quote")).toEqual([]);
 
-		// Following up in the same note brings new context, which may steer again with every turn.
+		// Following up in the same note brings new context; the one quote action remains available per turn.
 		note.press("btw-reply");
 		expect(controller.isFocused()).toBe(true);
 		expect(await controller.submitFollowUp("And then?")).toBe(true);
 		await drain();
 		expect(notesIn(ctx.shell)).toHaveLength(1);
-		note.press("btw-steer");
+		Object.assign(session, { isStreaming: true });
+		await controller.start("");
+		const history = historySheet(ctx.shell);
+		expect(history.model.canQuote(history.model.selected())).toBe(true);
+		expect(history.press("q")).toBe(true);
 		await drain();
 		expect(prompt).toHaveBeenCalledTimes(2);
-		expect(prompt.mock.calls[1]?.[0]).toContain("Q: Why?\n\nA: Because.\n\nQ: And then?\n\nA: Because.");
+		const secondContent = prompt.mock.calls[1]?.[0];
+		expect(Array.isArray(secondContent)).toBe(true);
+		if (!Array.isArray(secondContent)) throw new Error("Expected the quote to include BTW images");
+		expect(secondContent[0]).toMatchObject({
+			type: "text",
+			text: renderBtwSteerPrompt(`Q: ${firstDisplayQuestion}\n\nA: Because.\n\nQ: And then?\n\nA: Then.`),
+		});
+		expect(secondContent[1]).toEqual(screenshot);
+		expect(prompt.mock.calls[1]?.[1]).toMatchObject({
+			customType: BTW_INJECT_MESSAGE_TYPE,
+			streamingBehavior: "steer",
+		});
+	});
+
+	it("refreshes the native Quote to Main button while sending, after a refusal, and after a failure", async () => {
+		const firstPrompt = Promise.withResolvers<boolean>();
+		let call = 0;
+		const prompt = vi.fn(async (_content: unknown, options?: { onPromptAdmitted?: () => void }) => {
+			call++;
+			if (call === 1) return firstPrompt.promise;
+			if (call === 2) throw new Error("dispatch failed");
+			options?.onPromptAdmitted?.();
+			return true;
+		});
+		const ctx = makeCtx(fakeSession(answering("Because."), { prompt }));
+		await using ui = await nativeShell(ctx.shell);
+		const controller = track(new BtwController(ctx));
+		await controller.start("Why?");
+		await drain();
+		await controller.start("");
+
+		expect(ui.node("button", "quote").p).toMatchObject({ text: "Quote to Main", keys: ["q"] });
+		ui.click("button", "quote");
+		await drain();
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(() => ui.node("button", "quote")).toThrow();
+
+		firstPrompt.resolve(true);
+		await drain();
+		expect(ui.node("button", "quote").p.text).toBe("Quote to Main");
+
+		ui.click("button", "quote");
+		await drain();
+		expect(ctx.showError.mock.calls.at(-1)?.[0]).toContain("Cannot quote /btw to Main: dispatch failed");
+		expect(ui.node("button", "quote").p.text).toBe("Quote to Main");
+
+		ui.click("button", "quote");
+		await drain();
+		expect(prompt).toHaveBeenCalledTimes(3);
+		expect(() => ui.node("button", "quote")).toThrow();
 	});
 
 	it("in Tern branches a completed answer from its note's menu, leaving plain b to the composer", async () => {

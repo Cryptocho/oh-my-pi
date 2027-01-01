@@ -76,7 +76,7 @@ const NOTE_ACTIONS: ReadonlySet<string> = new Set<BtwNoteAction>([
 	"btw-copy",
 	"btw-copy-conversation",
 	"btw-inject",
-	"btw-steer",
+	"btw-quote",
 	"btw-branch",
 	"btw-stop",
 	"btw-history",
@@ -121,7 +121,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 						click="btw-focus"
 						tools={[
 							!active && !line.running && tool("reply", "corner-down-right", "Follow up in this note"),
-							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
+							props.host.canQuote(record) && tool("quote", "message", "Quote conversation to Main"),
 							getBtwCopyText(record) !== undefined && tool("copy", "copy", "Copy answer"),
 						]}
 					/>,

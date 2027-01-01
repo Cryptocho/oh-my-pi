@@ -72,7 +72,7 @@ panelSuite({
 				...(env.menuExtra ? [{ id: "btw-copy", label: `Copy ${record.id}` }] : []),
 			],
 			injectState: () => env.inject,
-			canSteer: () => false,
+			canQuote: () => false,
 			run: (record, action) => env.runs.push(`${record.id}:${action}`),
 		};
 		const record = signal(caseName === "open" ? NOTE_BASE : NOTE_RUNNING);
@@ -127,7 +127,12 @@ test("streaming a follow-up keeps both turns' pictures", () => {
 		images: [picture(2)],
 		followUps: [{ ...NOTE_RUNNING, images: [picture(3)] }],
 	});
-	const host: BtwNoteHost = { menu: () => [], injectState: () => undefined, canSteer: () => false, run: () => {} };
+	const host: BtwNoteHost = {
+		menu: () => [],
+		injectState: () => undefined,
+		canQuote: () => false,
+		run: () => {},
+	};
 	createRoot(dispose => {
 		try {
 			const nodes = resolveChildren(() => (

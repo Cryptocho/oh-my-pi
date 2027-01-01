@@ -41,6 +41,8 @@ export interface BtwHistoryOptions {
 	readonly onClose: () => void;
 	readonly onCopy: (record: BtwHistoryRecord) => void;
 	readonly onCancel: (record: BtwHistoryRecord) => void;
+	readonly canQuote?: (record: BtwHistoryRecord) => boolean;
+	readonly onQuote?: (record: BtwHistoryRecord) => void;
 	readonly canFollowUp?: (record: BtwHistoryRecord) => boolean;
 	/** Promote the answer into a branch; false hides Branch. */
 	readonly canBranch?: (record: BtwHistoryRecord) => boolean;
@@ -148,6 +150,7 @@ const KEY_ACTIONS = new Map([
 	["enter", "follow-up"],
 	["c", "copy-answer"],
 	["b", "branch"],
+	["q", "quote"],
 ]);
 
 export class BtwHistoryModel implements DictationTarget {
@@ -279,6 +282,10 @@ export class BtwHistoryModel implements DictationTarget {
 
 	canCopy(record: BtwHistoryRecord | undefined): boolean {
 		return record !== undefined && getBtwCopyText(record) !== undefined;
+	}
+
+	canQuote(record: BtwHistoryRecord | undefined): boolean {
+		return record !== undefined && this.options.onQuote !== undefined && this.options.canQuote?.(record) === true;
 	}
 
 	/** The turn's `<inject>` block to show apart, if any. */
@@ -565,6 +572,7 @@ export class BtwHistoryModel implements DictationTarget {
 			return true;
 		}
 		const act = KEY_ACTIONS.get(id) ?? (this.options.inject && id === this.injectKey ? "inject" : undefined);
+		if (act === "quote" && !this.canQuote(record)) return false;
 		if (act) {
 			this.action(act);
 			return true;
@@ -600,6 +608,9 @@ export class BtwHistoryModel implements DictationTarget {
 				return;
 			case "copy-answer":
 				if (record && this.canCopy(record)) this.options.onCopy(record);
+				break;
+			case "quote":
+				if (record && this.canQuote(record)) this.options.onQuote?.(record);
 				break;
 			case "branch":
 				if (record && this.canBranch(record)) this.options.onBranch?.(record);

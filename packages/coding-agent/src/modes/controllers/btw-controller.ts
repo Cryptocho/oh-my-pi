@@ -129,7 +129,7 @@ export class BtwController {
 	readonly #noteHost: BtwNoteHost = {
 		menu: (record, folded) => this.#noteMenu(record, folded),
 		injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
-		canSteer: record => this.#canSteer(record),
+		canQuote: record => this.#canQuote(record),
 		run: (record, action) => this.#runNoteAction(record, action),
 	};
 	readonly #writes = new Set<Promise<boolean>>();
@@ -145,8 +145,8 @@ export class BtwController {
 	 * comes back here instead of the editor. An idle send keeps its entry until its turn settles.
 	 */
 	readonly #droppedSends = new Map<string, (prompt: DroppedPrompt) => void>();
-	/** "Steer with this" per latest turn (`getBtwTurnKey`): absent until sent, so a new follow-up may steer again. */
-	readonly #steers = new Map<string, "sending" | "sent">();
+	/** Quote status per latest turn; a new follow-up gets a new key and may be quoted again. */
+	readonly #quotes = new Map<string, "sending" | "sent">();
 	/** The newest /btw note: the one the fold key acts on. */
 	readonly #latestEntry = signal<BtwNoteView | undefined>(undefined);
 
@@ -233,7 +233,7 @@ export class BtwController {
 
 	#branchUnavailableReason(): string | undefined {
 		if (this.#branchInFlight) return "a branch is already in progress";
-		if ([...this.#injects.values(), ...this.#steers.values()].includes("sending"))
+		if ([...this.#injects.values(), ...this.#quotes.values()].includes("sending"))
 			return "a /btw prompt is still sending";
 		if (this.#transitionCount > 0) return "a session operation is in progress";
 		const request = this.#activeRequest;
@@ -422,43 +422,48 @@ export class BtwController {
 		await this.#sendToMain(text, key, settle);
 	}
 
-	/** Whether "Steer with this" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
-	#canSteer(record: BtwHistoryRecord): boolean {
+	/** Whether the topic's conversation may be quoted to Main now: answered, settled, and not sent for this turn yet. */
+	#canQuote(record: BtwHistoryRecord): boolean {
 		return (
 			!this.#busy() &&
 			!this.ctx.focusedAgentId &&
 			!isRunning(record) &&
-			!this.#steers.has(getBtwTurnKey(record)) &&
+			!this.#quotes.has(getBtwTurnKey(record)) &&
 			this.#conversation(record) !== undefined
 		);
 	}
 
 	/** The topic's questions and answers as its note shows them. */
 	#conversation(record: BtwHistoryRecord): string | undefined {
-		return formatBtwConversation(record, (turn, index) =>
-			index === 0 && record.title ? record.title : btwQuestionText(turn),
-		);
+		return formatBtwConversation(record, turn => btwQuestionText(turn));
 	}
 
-	/** Steers the main session with the topic's whole conversation, once per latest turn; a failed send may be retried. */
-	async #steer(record: BtwHistoryRecord): Promise<void> {
+	/** Quotes the topic's whole conversation through the existing Main steer path, once per latest turn. */
+	async #quote(record: BtwHistoryRecord): Promise<void> {
 		const conversation = this.#conversation(record);
 		if (!conversation) return;
 		const key = getBtwTurnKey(record);
 		const refresh = (): void => {
 			const note = this.#notes.get(record.id);
 			if (note) note.revision.set(note.revision.peek() + 1);
+			this.#refreshHistory();
 		};
-		this.#steers.set(key, "sending");
+		this.#quotes.set(key, "sending");
 		refresh();
-		await this.#sendToMain(renderBtwSteerPrompt(conversation), `steer:${key}`, (sent, reason) => {
-			if (sent) this.#steers.set(key, "sent");
-			else this.#steers.delete(key);
-			refresh();
-			if (sent) this.ctx.showStatus("Steered the main chat with the /btw conversation", feedback.receipt);
-			else if (reason) this.#error(`Cannot steer with /btw: ${reason}`);
-			else this.#hint("/btw conversation not sent");
-		});
+		const images = getBtwTurns(record).flatMap(turn => turn.images ?? []);
+		await this.#sendToMain(
+			renderBtwSteerPrompt(conversation),
+			`quote:${key}`,
+			(sent, reason) => {
+				if (sent) this.#quotes.set(key, "sent");
+				else this.#quotes.delete(key);
+				refresh();
+				if (sent) this.ctx.showStatus("Quoted the /btw conversation to Main", feedback.receipt);
+				else if (reason) this.#error(`Cannot quote /btw to Main: ${reason}`);
+				else this.#hint("/btw conversation not sent");
+			},
+			images,
+		);
 	}
 
 	/**
@@ -466,7 +471,12 @@ export class BtwController {
 	 * was admitted or refused before reaching the transcript or steer queue. A later failure stays sent so it is
 	 * never sent twice.
 	 */
-	async #sendToMain(text: string, key: string, settle: (sent: boolean, reason?: string) => void): Promise<void> {
+	async #sendToMain(
+		text: string,
+		key: string,
+		settle: (sent: boolean, reason?: string) => void,
+		images?: readonly ImageContent[],
+	): Promise<void> {
 		const session = this.ctx.session;
 		let admitted = false;
 		let queued = false;
@@ -495,7 +505,7 @@ export class BtwController {
 			await session.promptCustomMessage(
 				{
 					customType: BTW_INJECT_MESSAGE_TYPE,
-					content: text,
+					content: images?.length ? [{ type: "text", text }, ...images] : text,
 					display: true,
 					attribution: "user",
 				},
@@ -797,6 +807,11 @@ export class BtwController {
 			onCancel: record => {
 				if (isActive(record)) this.handleCancel();
 			},
+			canQuote: record => historySessionId === this.#sessionManager.getSessionId() && this.#canQuote(record),
+			onQuote: record => {
+				if (historySessionId === this.#sessionManager.getSessionId() && this.#canQuote(record))
+					void this.#quote(record);
+			},
 			canBranch: record => isActive(record) && this.canBranch(),
 			onBranch: record => {
 				if (isActive(record)) void this.handleBranch();
@@ -1062,7 +1077,8 @@ export class BtwController {
 		const status = getBtwLatestTurn(record).status;
 		if (status !== "running" && this.#focus.peek() !== record.id)
 			entries.push({ id: "btw-reply", label: "Follow up", icon: "corner-down-right" });
-		if (this.#canSteer(record)) entries.push({ id: "btw-steer", label: "Steer with this", icon: "send" });
+		if (this.#canQuote(record))
+			entries.push({ id: "btw-quote", label: "Quote conversation to Main", icon: "message" });
 		if (this.#canSend(record)) entries.push({ id: "btw-inject", label: BTW_INJECT_LABEL });
 		if (getBtwCopyText(record) !== undefined) entries.push({ id: "btw-copy", label: "Copy answer", icon: "copy" });
 		if (this.#conversation(record) !== undefined)
@@ -1120,8 +1136,8 @@ export class BtwController {
 			case "btw-inject":
 				if (this.#canSend(record)) void this.#inject(record);
 				return;
-			case "btw-steer":
-				if (this.#canSteer(record)) void this.#steer(record);
+			case "btw-quote":
+				if (this.#canQuote(record)) void this.#quote(record);
 				return;
 			case "btw-branch":
 				void this.handleBranch();
