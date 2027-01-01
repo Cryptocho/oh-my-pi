@@ -2,10 +2,17 @@ import * as fs from "node:fs/promises";
 import * as syncFs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { formatModelStringWithRouting } from "../config/model-resolver";
+import {
+	connectManagedTerminal,
+	MANAGED_TERMINAL_ENV_KEYS,
+	probeManagedTerminalStatus,
+	type ManagedTerminalProbeResult,
+} from "./attach-terminal";
 import { AUTO_THINKING } from "../thinking/levels";
 
 const INSTANCE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -29,9 +36,9 @@ export interface ManagedLaunchRequest {
 }
 
 export interface ManagedInstanceHandle {
-	/** Random ID of the private tmux session and its live OMP process. */
+	/** Random ID of the private instance directory and its live OMP process. */
 	readonly instanceId: string;
-	/** ID acknowledged by the Remote relay; different from the local tmux selector ID. */
+	/** ID acknowledged by the Remote relay; different from the local managed instance ID. */
 	readonly remoteInstanceId: string;
 	/** The session ID reported by the real child after InteractiveMode initialization. */
 	readonly sessionId: string;
@@ -67,6 +74,7 @@ interface InstanceMetadata {
 	version: 1;
 	instanceId: string;
 	sessionId: string;
+	terminalTransport?: "socket-v1";
 	projectDir: string;
 	projectIdentity: { dev: number; ino: number };
 	model?: string;
@@ -102,8 +110,13 @@ const STARTUP_FAILURE_MESSAGES: Readonly<Record<ManagedStartupFailureCode, strin
 interface BackendOptions {
 	/** Internal test seam. Production callers use the private per-user runtime directory. */
 	rootDir?: string;
-	tmuxPath?: string;
 	startupTimeoutMs?: number;
+}
+
+interface ManagedProcess {
+	child: Bun.Subprocess;
+	exited: boolean;
+	done: Promise<number>;
 }
 
 function qualifiedModelId(model: Model): string {
@@ -133,99 +146,102 @@ export function getManagedLaunchOptions(models: readonly Model[]): ManagedLaunch
 function runtimeRoot(options: BackendOptions): string {
 	if (options.rootDir) return path.resolve(options.rootDir);
 	const runtimeBase = process.env.XDG_RUNTIME_DIR || os.tmpdir();
-	return path.join(runtimeBase, ROOT_NAME);
+	return path.join(path.resolve(runtimeBase), ROOT_NAME);
+}
+
+function assertPrivateDirectory(stat: {
+	isDirectory(): boolean;
+	isSymbolicLink(): boolean;
+	uid: number;
+	mode: number;
+}): void {
+	if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Managed instance path is not a directory.");
+	const uid = process.getuid?.();
+	if (uid !== undefined && stat.uid !== uid) throw new Error("Managed instance path is owned by another user.");
+}
+
+async function ensurePrivateDirectory(directory: string): Promise<void> {
+	const stat = await fs.lstat(directory);
+	assertPrivateDirectory(stat);
+	if ((stat.mode & 0o077) !== 0) await fs.chmod(directory, 0o700);
 }
 
 async function ensurePrivateRoot(rootDir: string): Promise<void> {
 	await fs.mkdir(rootDir, { recursive: true, mode: 0o700 });
-	const stat = await fs.lstat(rootDir);
-	if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Managed instance directory is not a directory.");
-	const uid = process.getuid?.();
-	if (uid !== undefined && stat.uid !== uid) throw new Error("Managed instance directory is owned by another user.");
-	if ((stat.mode & 0o077) !== 0) await fs.chmod(rootDir, 0o700);
+	await ensurePrivateDirectory(rootDir);
 }
 
-async function ensurePrivateSocket(rootDir: string): Promise<void> {
-	const socketPath = path.join(rootDir, "tmux.sock");
-	const stat = await fs.lstat(socketPath);
-	if (!stat.isSocket()) throw new Error("The managed tmux endpoint is not a Unix socket.");
-	const uid = process.getuid?.();
-	if (uid !== undefined && stat.uid !== uid) throw new Error("The managed tmux socket is owned by another user.");
-	if ((stat.mode & 0o077) !== 0) await fs.chmod(socketPath, 0o600);
+function ensurePrivateDirectorySync(directory: string): void {
+	const stat = syncFs.lstatSync(directory);
+	assertPrivateDirectory(stat);
+	if ((stat.mode & 0o077) !== 0) syncFs.chmodSync(directory, 0o700);
 }
 
-function assertUnixTmux(): void {
+function assertUnixManagedRuntime(): void {
 	if (process.platform === "win32" || process.getuid === undefined) {
-		throw new Error("Managed instances require a Unix system with tmux.");
+		throw new Error("Managed instances require Unix-domain sockets.");
 	}
 }
 
 /** Fail during local privilege setup, not after a phone request arrives. */
 export function assertManagedAttachAvailable(): void {
-	assertUnixTmux();
-	const tmuxPath = Bun.which("tmux");
-	if (!tmuxPath) throw new Error("Managed OMP instances require tmux; install it before enabling the launcher.");
-	const available = Bun.spawnSync([tmuxPath, "-V"], { env: Bun.env, stdout: "ignore", stderr: "pipe" });
-	if (available.exitCode !== 0) {
-		const detail = available.stderr.toString("utf8").trim();
-		throw new Error(`Managed OMP instances require tmux${detail ? `: ${detail}` : "."}`);
-	}
+	assertUnixManagedRuntime();
 }
 
-function tmuxArgs(rootDir: string, args: string[]): string[] {
-	return ["-S", path.join(rootDir, "tmux.sock"), "-f", "/dev/null", ...args];
+function socketPathAt(rootDir: string, instanceId: string): string {
+	if (!INSTANCE_ID_RE.test(instanceId)) throw new Error("Invalid managed instance ID.");
+	return path.join(terminalSocketRoot(rootDir), `${instanceId}.sock`);
 }
 
-function tmux(
-	rootDir: string,
-	args: string[],
-	options: { tmuxPath?: string; stdio?: "pipe" | "inherit" } = {},
-): { status: number | null; stdout: string; stderr: string; error?: Error } {
-	const executable = options.tmuxPath ?? Bun.which("tmux");
-	if (!executable) return { status: null, stdout: "", stderr: "", error: new Error("tmux was not found on PATH.") };
-	const stdio = options.stdio ?? "pipe";
-	const result = Bun.spawnSync([executable, ...tmuxArgs(rootDir, args)], {
-		env: Bun.env,
-		stdin: stdio === "inherit" ? "inherit" : "ignore",
-		stdout: stdio,
-		stderr: stdio,
-	});
-	return {
-		status: result.exitCode,
-		stdout: result.stdout?.toString("utf8") ?? "",
-		stderr: result.stderr?.toString("utf8") ?? "",
+function terminalSocketRoot(rootDir: string): string {
+	const runtimeKey = createHash("sha256").update(path.resolve(rootDir)).digest("hex").slice(0, 16);
+	const uid = process.getuid?.() ?? "user";
+	return path.join("/tmp", `omp-t-${uid}-${runtimeKey}`);
+}
+
+/** Return the local terminal endpoint for one managed process. */
+export function managedSocketPath(instanceId: string): string {
+	return socketPathAt(runtimeRoot({}), instanceId);
+}
+
+function trackManagedProcess(child: Bun.Subprocess): ManagedProcess {
+	const processRecord: ManagedProcess = {
+		child,
+		exited: false,
+		done: child.exited,
 	};
+	void processRecord.done.then(() => {
+		processRecord.exited = true;
+	});
+	return processRecord;
 }
 
-async function tmuxAsync(rootDir: string, args: string[], options: BackendOptions): Promise<ReturnType<typeof tmux>> {
-	const executable = options.tmuxPath ?? Bun.which("tmux");
-	if (!executable) return { status: null, stdout: "", stderr: "", error: new Error("tmux was not found on PATH.") };
+async function terminalStatus(rootDir: string, instanceId: string): Promise<ManagedTerminalProbeResult> {
 	try {
-		const child = Bun.spawn([executable, ...tmuxArgs(rootDir, args)], {
-			env: Bun.env,
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [stdout, stderr, status] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-			child.exited,
-		]);
-		return { status, stdout, stderr };
-	} catch (error) {
-		return { status: null, stdout: "", stderr: "", error: error instanceof Error ? error : new Error(String(error)) };
+		await ensurePrivateDirectory(terminalSocketRoot(rootDir));
+		return await probeManagedTerminalStatus(socketPathAt(rootDir, instanceId));
+	} catch {
+		return "unknown";
 	}
 }
 
-function throwTmuxFailure(result: ReturnType<typeof tmux>, action: string): never {
-	if (result.error) throw new Error(`Could not ${action}: ${result.error.message}`, { cause: result.error });
-	throw new Error(`Could not ${action}${result.stderr.trim() ? `: ${result.stderr.trim()}` : "."}`);
+async function removeManagedSocket(rootDir: string, instanceId: string): Promise<void> {
+	const socketPath = socketPathAt(rootDir, instanceId);
+	try {
+		const stat = await fs.lstat(socketPath);
+		const uid = process.getuid?.();
+		if (!stat.isSocket() || (uid !== undefined && stat.uid !== uid)) {
+			throw new Error("Managed terminal endpoint is not an owned Unix socket.");
+		}
+		await fs.unlink(socketPath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
 }
 
-async function hasSession(rootDir: string, id: string, options: BackendOptions): Promise<boolean> {
-	const result = tmux(rootDir, ["has-session", "-t", `omp-${id}`], { tmuxPath: options.tmuxPath });
-	return result.status === 0;
+async function removeManagedInstance(rootDir: string, instanceId: string): Promise<void> {
+	await removeManagedSocket(rootDir, instanceId);
+	await fs.rm(path.join(rootDir, instanceId), { recursive: true, force: true });
 }
 
 function writeCancelClaimSync(instanceDir: string): boolean {
@@ -253,7 +269,8 @@ async function readMetadata(instanceDir: string): Promise<InstanceMetadata | und
 			typeof metadata.projectDir !== "string" ||
 			typeof metadata.projectIdentity?.dev !== "number" ||
 			typeof metadata.projectIdentity?.ino !== "number" ||
-			typeof metadata.createdAt !== "string"
+			typeof metadata.createdAt !== "string" ||
+			(metadata.terminalTransport !== undefined && metadata.terminalTransport !== "socket-v1")
 		) {
 			return undefined;
 		}
@@ -278,18 +295,14 @@ async function readRegistration(instanceDir: string): Promise<Registration | "ca
 	}
 }
 
-function quoteShellWord(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
 /** Construct only the executable/internal-command argv; request fields stay in the private descriptor file. */
-function internalChildCommand(instanceId: string): string {
+function internalChildArgv(instanceId: string): string[] {
 	const executable = process.execPath;
 	const argv = [executable];
 	const entry = process.argv[1];
 	if (entry && /\.(?:[cm]?[jt]sx?)$/i.test(entry)) argv.push(path.resolve(entry));
 	argv.push("attach", "--__managed-child", instanceId);
-	return `exec ${argv.map(quoteShellWord).join(" ")}`;
+	return argv;
 }
 
 function claimRegisteredSync(instanceDir: string, sessionId: string, remoteInstanceId: string): void {
@@ -332,9 +345,16 @@ export function registerManagedInstanceReady(instanceId: string, sessionId: stri
 	}
 	const rootDir = runtimeRoot({});
 	const instanceDir = path.join(rootDir, instanceId);
+	ensurePrivateDirectorySync(rootDir);
+	ensurePrivateDirectorySync(instanceDir);
 	const metadata = syncFs.readFileSync(path.join(instanceDir, METADATA_FILE), "utf8");
 	const parsed = JSON.parse(metadata) as InstanceMetadata;
-	if (parsed.instanceId !== instanceId || parsed.version !== 1 || parsed.sessionId !== sessionId) {
+	if (
+		parsed.instanceId !== instanceId ||
+		parsed.version !== 1 ||
+		parsed.sessionId !== sessionId ||
+		parsed.terminalTransport !== "socket-v1"
+	) {
 		throw new Error("Managed instance metadata did not match.");
 	}
 	claimRegisteredSync(instanceDir, sessionId, remoteInstanceId);
@@ -381,10 +401,18 @@ async function managedStartupFailure(instanceDir: string): Promise<string | unde
 /** Update the live-session facts displayed by the attach picker. */
 export function updateManagedInstanceState(instanceId: string, state: ManagedInstanceState): void {
 	if (!INSTANCE_ID_RE.test(instanceId)) throw new Error("Invalid managed instance ID.");
-	const instanceDir = path.join(runtimeRoot({}), instanceId);
+	const rootDir = runtimeRoot({});
+	const instanceDir = path.join(rootDir, instanceId);
+	ensurePrivateDirectorySync(rootDir);
+	ensurePrivateDirectorySync(instanceDir);
 	const metadataPath = path.join(instanceDir, METADATA_FILE);
 	const metadata = JSON.parse(syncFs.readFileSync(metadataPath, "utf8")) as InstanceMetadata;
-	if (metadata.version !== 1 || metadata.instanceId !== instanceId || !SESSION_ID_RE.test(metadata.sessionId)) {
+	if (
+		metadata.version !== 1 ||
+		metadata.instanceId !== instanceId ||
+		!SESSION_ID_RE.test(metadata.sessionId) ||
+		metadata.terminalTransport !== "socket-v1"
+	) {
 		throw new Error("Managed instance metadata did not match.");
 	}
 	metadata.title = state.title?.trim() || undefined;
@@ -415,9 +443,18 @@ export async function managedChildLaunch(instanceId: string): Promise<{
 	effort?: string;
 }> {
 	if (!INSTANCE_ID_RE.test(instanceId)) throw new Error("Invalid managed instance ID.");
-	const instanceDir = path.join(runtimeRoot({}), instanceId);
+	const rootDir = runtimeRoot({});
+	const instanceDir = path.join(rootDir, instanceId);
+	await ensurePrivateDirectory(rootDir);
+	await ensurePrivateDirectory(instanceDir);
+	await ensurePrivateDirectory(terminalSocketRoot(rootDir));
 	const metadata = await readMetadata(instanceDir);
-	if (!metadata || metadata.instanceId !== instanceId || !SESSION_ID_RE.test(metadata.sessionId)) {
+	if (
+		!metadata ||
+		metadata.instanceId !== instanceId ||
+		!SESSION_ID_RE.test(metadata.sessionId) ||
+		metadata.terminalTransport !== "socket-v1"
+	) {
 		throw new Error("Managed instance metadata was not found.");
 	}
 	const claim = await readRegistration(instanceDir);
@@ -432,7 +469,7 @@ export async function managedChildLaunch(instanceId: string): Promise<{
 	};
 }
 
-/** Start the real interactive OMP mode inside the private tmux pane. */
+/** Start the real interactive OMP mode as a detached, headless process. */
 export async function runManagedInstanceChild(instanceId: string): Promise<void> {
 	try {
 		const launch = await managedChildLaunch(instanceId);
@@ -448,6 +485,8 @@ export async function runManagedInstanceChild(instanceId: string): Promise<void>
 		const parsed = parseArgs(rawArgs);
 		await runRootCommand(parsed, {
 			managedInstance: {
+				instanceId,
+				socketPath: managedSocketPath(instanceId),
 				projectIdentity: launch.projectIdentity,
 				onReady: async (sessionId, state, remoteInstanceId) => {
 					updateManagedInstanceState(instanceId, state);
@@ -466,6 +505,7 @@ async function waitForRegistration(
 	rootDir: string,
 	instanceDir: string,
 	instanceId: string,
+	processRecord: ManagedProcess,
 	signal: AbortSignal | undefined,
 	options: BackendOptions,
 ): Promise<Registration> {
@@ -476,7 +516,8 @@ async function waitForRegistration(
 		const registration = await readRegistration(instanceDir);
 		if (registration === "cancelled") throw new Error("Managed instance creation was cancelled before registration.");
 		if (registration) {
-			if (!(await hasSession(rootDir, instanceId, options))) {
+			const status = await terminalStatus(rootDir, instanceId);
+			if (status === "dead" || processRecord.exited) {
 				throw new Error("Managed instance exited before registration could be confirmed.");
 			}
 			return registration;
@@ -486,31 +527,55 @@ async function waitForRegistration(
 			if (!cancelled) {
 				const racedRegistration = await readRegistration(instanceDir);
 				if (racedRegistration && racedRegistration !== "cancelled") {
-					if (await hasSession(rootDir, instanceId, options)) return racedRegistration;
+					const status = await terminalStatus(rootDir, instanceId);
+					if (status !== "dead" && !processRecord.exited) return racedRegistration;
 				}
 			}
 			throw signal.reason instanceof Error ? signal.reason : new Error("Managed instance creation was cancelled.");
 		}
-		if (!(await hasSession(rootDir, instanceId, options))) {
+		if (processRecord.exited) {
 			throw new Error("Managed OMP process exited before it registered.");
 		}
 		if (Date.now() >= deadline) throw new Error("Timed out waiting for the managed OMP process to register.");
-		await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+		await Bun.sleep(POLL_INTERVAL_MS);
 	}
 }
 
-async function stopSession(rootDir: string, instanceId: string, options: BackendOptions): Promise<void> {
-	const stopped = tmux(rootDir, ["kill-session", "-t", `omp-${instanceId}`], { tmuxPath: options.tmuxPath });
-	if (stopped.status !== 0 && (await hasSession(rootDir, instanceId, options))) {
-		throwTmuxFailure(stopped, "stop the managed instance");
+async function stopOwnedProcess(processRecord: ManagedProcess): Promise<void> {
+	if (processRecord.exited) return;
+	try {
+		processRecord.child.kill("SIGTERM");
+	} catch {
+		// The process may have exited between the state check and signal delivery.
 	}
+	await Promise.race([processRecord.done, Bun.sleep(1_000)]);
+	if (!processRecord.exited) {
+		try {
+			processRecord.child.kill("SIGKILL");
+		} catch {
+			// The process may have exited between the state check and signal delivery.
+		}
+		await processRecord.done;
+	}
+}
+
+function childEnvironment(): NodeJS.ProcessEnv {
+	const env = { ...process.env };
+	const localeKeys = new Set(["LANG", "LC_ALL", "LC_CTYPE"]);
+	for (const name of MANAGED_TERMINAL_ENV_KEYS) {
+		if (!localeKeys.has(name)) delete env[name];
+	}
+	delete env.TMUX_PANE;
+	delete env.TERM_SESSION_ID;
+	delete env.PI_TERMINAL_OWNER_PID;
+	return env;
 }
 
 export async function createManagedInstance(
 	request: ManagedLaunchRequest,
 	options: BackendOptions = {},
 ): Promise<ManagedInstanceHandle> {
-	assertUnixTmux();
+	assertUnixManagedRuntime();
 	if (request.signal?.aborted) {
 		throw request.signal.reason instanceof Error
 			? request.signal.reason
@@ -532,6 +597,7 @@ export async function createManagedInstance(
 
 	const rootDir = runtimeRoot(options);
 	await ensurePrivateRoot(rootDir);
+	await ensurePrivateRoot(terminalSocketRoot(rootDir));
 	const instanceId = crypto.randomUUID();
 	const instanceDir = path.join(rootDir, instanceId);
 	await fs.mkdir(instanceDir, { mode: 0o700 });
@@ -539,55 +605,59 @@ export async function createManagedInstance(
 		version: 1,
 		instanceId,
 		sessionId: Bun.randomUUIDv7(),
+		terminalTransport: "socket-v1",
 		projectDir,
 		projectIdentity: request.projectIdentity,
 		model: request.model,
 		effort: request.effort,
 		createdAt: new Date().toISOString(),
 	};
-	await fs.writeFile(path.join(instanceDir, METADATA_FILE), JSON.stringify(metadata), { mode: 0o600, flag: "wx" });
+	let processRecord: ManagedProcess | undefined;
 
 	const cancel = (): void => {
 		try {
-			const cancelled = writeCancelClaimSync(instanceDir);
-			if (cancelled) void stopSession(rootDir, instanceId, options).catch(() => {});
+			writeCancelClaimSync(instanceDir);
 		} catch {
 			// The wait path reports filesystem errors; never let an abort listener throw into its caller.
 		}
 	};
 	request.signal?.addEventListener("abort", cancel, { once: true });
-	let launched = false;
 	try {
+		await ensurePrivateDirectory(instanceDir);
+		await fs.writeFile(path.join(instanceDir, METADATA_FILE), JSON.stringify(metadata), { mode: 0o600, flag: "wx" });
 		if (request.signal?.aborted) {
 			cancel();
 			throw request.signal.reason instanceof Error
 				? request.signal.reason
 				: new Error("Managed instance creation was cancelled.");
 		}
-		const started = await tmuxAsync(
+		const child = Bun.spawn(internalChildArgv(instanceId), {
+			cwd: path.parse(projectDir).root,
+			env: childEnvironment(),
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+			detached: true,
+		});
+		const launchedProcess = trackManagedProcess(child);
+		processRecord = launchedProcess;
+		child.unref();
+		const registration = await waitForRegistration(
 			rootDir,
-			[
-				"new-session",
-				"-d",
-				"-s",
-				`omp-${instanceId}`,
-				"-c",
-				path.parse(projectDir).root,
-				internalChildCommand(instanceId),
-			],
+			instanceDir,
+			instanceId,
+			launchedProcess,
+			request.signal,
 			options,
 		);
-		if (started.status !== 0) throwTmuxFailure(started, "start the managed OMP process");
-		launched = true;
-		await ensurePrivateSocket(rootDir);
-
-		const registration = await waitForRegistration(rootDir, instanceDir, instanceId, request.signal, options);
+		void launchedProcess.done.then(() => removeManagedInstance(rootDir, instanceId)).catch(() => {});
 		return {
 			instanceId,
 			remoteInstanceId: registration.remoteInstanceId,
 			sessionId: registration.sessionId,
 			async waitUntilRegistered() {
-				if (!(await hasSession(rootDir, instanceId, options))) {
+				const status = await terminalStatus(rootDir, instanceId);
+				if (status === "dead" || launchedProcess.exited) {
 					throw new Error("The managed OMP process is no longer running.");
 				}
 			},
@@ -595,8 +665,8 @@ export async function createManagedInstance(
 	} catch (error) {
 		const registered = await readRegistration(instanceDir);
 		if (registered !== "cancelled") cancel();
-		if (launched) await stopSession(rootDir, instanceId, options).catch(() => {});
-		await fs.rm(instanceDir, { recursive: true, force: true }).catch(() => {});
+		if (processRecord) await stopOwnedProcess(processRecord).catch(() => {});
+		await removeManagedInstance(rootDir, instanceId).catch(() => {});
 		throw error;
 	} finally {
 		request.signal?.removeEventListener("abort", cancel);
@@ -604,7 +674,7 @@ export async function createManagedInstance(
 }
 
 export async function listManagedInstances(options: BackendOptions = {}): Promise<ManagedInstanceSummary[]> {
-	assertUnixTmux();
+	assertUnixManagedRuntime();
 	const rootDir = runtimeRoot(options);
 	try {
 		await ensurePrivateRoot(rootDir);
@@ -616,20 +686,23 @@ export async function listManagedInstances(options: BackendOptions = {}): Promis
 	for (const name of await fs.readdir(rootDir)) {
 		if (!INSTANCE_ID_RE.test(name)) continue;
 		const instanceDir = path.join(rootDir, name);
+		try {
+			await ensurePrivateDirectory(instanceDir);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			throw error;
+		}
 		const metadata = await readMetadata(instanceDir);
 		if (!metadata || metadata.instanceId !== name) continue;
+		if (metadata.terminalTransport !== "socket-v1") continue;
 		const registration = await readRegistration(instanceDir);
-		const live = await hasSession(rootDir, name, options);
-		if (registration === "cancelled" || (!live && registration !== undefined)) {
-			await fs.rm(instanceDir, { recursive: true, force: true }).catch(() => {});
+		const status = await terminalStatus(rootDir, name);
+		const startupFailure = await managedStartupFailure(instanceDir);
+		if (status === "dead" && (registration !== undefined || startupFailure !== undefined)) {
+			await removeManagedInstance(rootDir, name).catch(() => {});
 			continue;
 		}
-		if (!registration || !live) {
-			if (Date.now() - Date.parse(metadata.createdAt) > STARTUP_TIMEOUT_MS) {
-				await fs.rm(instanceDir, { recursive: true, force: true }).catch(() => {});
-			}
-			continue;
-		}
+		if (!registration || registration === "cancelled" || status !== "alive") continue;
 		instances.push({
 			instanceId: name,
 			sessionId: registration.sessionId,
@@ -654,61 +727,9 @@ async function resolveInstanceId(selector: string, options: BackendOptions): Pro
 }
 
 /** Attach only to an already-running managed session; this never creates a shell or a session. */
-export async function attachManagedInstance(
-	selector: string,
-	options: BackendOptions & { stdio?: "pipe" | "inherit" } = {},
-): Promise<void> {
-	assertUnixTmux();
+export async function attachManagedInstance(selector: string, options: BackendOptions = {}): Promise<void> {
+	assertUnixManagedRuntime();
 	const rootDir = runtimeRoot(options);
 	const instanceId = await resolveInstanceId(selector, options);
-	const attached = tmux(rootDir, ["attach-session", "-t", `omp-${instanceId}`], {
-		tmuxPath: options.tmuxPath,
-		stdio: options.stdio ?? "inherit",
-	});
-	if (attached.status !== 0) throwTmuxFailure(attached, "attach to the managed instance");
-}
-
-/** Detach the current client only when it is inside this backend's private tmux server. */
-export function detachManagedClient(options: BackendOptions = {}): void {
-	assertUnixTmux();
-	const tmuxEnv = process.env.TMUX;
-	const pane = process.env.TMUX_PANE;
-	const comma = tmuxEnv?.indexOf(",") ?? -1;
-	const socket = comma > 0 ? tmuxEnv!.slice(0, comma) : undefined;
-	const rootDir = runtimeRoot(options);
-	const expectedSocket = path.join(rootDir, "tmux.sock");
-	if (!socket || socket !== expectedSocket || !pane || !/^%\d+$/.test(pane)) {
-		throw new Error("/detach is available only inside an attached managed instance.");
-	}
-	const sessionResult = tmux(rootDir, ["display-message", "-p", "-t", pane, "-F", "#{session_name}"], {
-		tmuxPath: options.tmuxPath,
-	});
-	if (sessionResult.status !== 0) throwTmuxFailure(sessionResult, "find the managed session");
-	const sessionName = sessionResult.stdout.trim();
-	if (!/^omp-[0-9a-f-]+$/i.test(sessionName)) {
-		throw new Error("/detach is available only inside an attached managed instance.");
-	}
-	const clients = tmux(rootDir, ["list-clients", "-t", sessionName, "-F", "#{client_tty}"], {
-		tmuxPath: options.tmuxPath,
-	});
-	if (clients.status !== 0) throwTmuxFailure(clients, "find the attached terminal");
-	const clientTtys = clients.stdout
-		.split(/\r?\n/)
-		.map(line => line.trim())
-		.filter(Boolean);
-	if (clientTtys.length !== 1) {
-		throw new Error(
-			clientTtys.length === 0
-				? "No attached terminal was found for this managed session."
-				: "Multiple terminals are attached; /detach cannot safely choose one.",
-		);
-	}
-	const result = tmux(rootDir, ["detach-client", "-t", clientTtys[0]!], { tmuxPath: options.tmuxPath });
-	if (result.status !== 0) throwTmuxFailure(result, "detach from the managed instance");
-}
-
-export function stopManagedInstance(instanceId: string, options: BackendOptions = {}): Promise<void> {
-	assertUnixTmux();
-	if (!INSTANCE_ID_RE.test(instanceId)) throw new Error("Invalid managed instance ID.");
-	return stopSession(runtimeRoot(options), instanceId, options);
+	await connectManagedTerminal(socketPathAt(rootDir, instanceId));
 }

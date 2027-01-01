@@ -14,7 +14,6 @@ import { formatCoarseDuration } from "../modes/view-model/chrome/format";
 import type { PauseWorkStatus } from "../modes/view-model/overlays/pause-screen";
 import { presentFullscreen } from "../ui/apps/fullscreen";
 import { PAUSE_SHEET, PauseScreen } from "../ui/overlays/panels/pause-screen";
-import { detachManagedClient } from "../remote/attach-manager";
 
 /** Advisors with review work they can still run (not parked, yielded, or quota-paused). */
 function advisorUnsettledCount(session: AgentSessionHandle): number {
@@ -183,10 +182,8 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Detach this terminal and leave the managed OMP instance running",
 		handleTui: (_command, runtime) => {
 			clearSubmittedText(runtime);
-			try {
-				detachManagedClient();
-			} catch (error) {
-				runtime.ctx.showError(errorMessage(error));
+			if (!runtime.ctx.detachManagedTerminal()) {
+				runtime.ctx.showError("No managed local terminal is attached.");
 			}
 		},
 	},

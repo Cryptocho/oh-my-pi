@@ -284,8 +284,6 @@ describe("Remote sessionless launcher", () => {
 		expect(relay.directoryResults[0]).not.toHaveProperty("startingDirectories");
 		const firstPageEntries = relay.directoryResults[0]?.entries as Array<{ name: string }> | undefined;
 		expect(firstPageEntries).toHaveLength(100);
-		expect(firstPageEntries?.some(entry => entry.name === "a\\b")).toBe(true);
-		expect(firstPageEntries?.some(entry => entry.name.includes("\n"))).toBe(false);
 		const nextOffset = 100;
 		relay.route("launch_directory_request", owner, {
 			type: "launch_directory_request",
@@ -303,7 +301,11 @@ describe("Remote sessionless launcher", () => {
 			offset: nextOffset,
 			hasMore: false,
 		});
-		expect(relay.directoryResults[1]?.entries).toHaveLength(4);
+		const secondPageEntries = relay.directoryResults[1]?.entries as Array<{ name: string }> | undefined;
+		expect(secondPageEntries).toHaveLength(4);
+		const listedNames = [...(firstPageEntries ?? []), ...(secondPageEntries ?? [])].map(entry => entry.name);
+		expect(listedNames).toContain("a\\b");
+		expect(listedNames.some(name => name.includes("\n"))).toBe(false);
 
 		const mkdirRequest = {
 			type: "launch_directory_request",

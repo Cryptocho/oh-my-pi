@@ -13,6 +13,7 @@
  */
 import { truncateLineBytes } from "../tools/streaming-output";
 import { APP_NAME, isTerminalHeadless, sanitizeText } from "@oh-my-pi/pi-utils";
+import { activeTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
 import {
 	setTerminalTitleState,
 	setTerminalTitleStateShownByTerminal,
@@ -175,7 +176,7 @@ function formatJobReport(job: ProgramStatusJob): string {
 
 function report(): void {
 	if (runtime.disposed || !runtime.enabled) return;
-	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+	if ((!process.stdout.isTTY && activeTerminalDriver() === null) || isTerminalHeadless()) return;
 	const next = formatReport(shownStatus());
 	if (next !== runtime.reported) {
 		writeTerminalSequence(next);

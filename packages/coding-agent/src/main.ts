@@ -108,6 +108,7 @@ import type { RemoteGoalActionContext } from "./remote/session-host";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import type { ManagedInstanceState } from "./remote/attach-manager";
+import { listenManagedTerminal, type ManagedTerminalListener } from "./remote/attach-terminal";
 import {
 	createAuthStorageSettingsSync,
 	describeAuthBrokerStartupError,
@@ -686,6 +687,8 @@ async function runInteractiveMode(
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
 	managedInstance?: {
+		instanceId: string;
+		socketPath: string;
 		onReady: (sessionId: string, state: ManagedInstanceState, remoteInstanceId: string) => Promise<void> | void;
 		onUpdate: (state: ManagedInstanceState) => Promise<void> | void;
 	},
@@ -695,6 +698,7 @@ async function runInteractiveMode(
 	// Interactive-only graph boundary; login dialogs and overlays load on first real use.
 	const { InteractiveMode: InteractiveModeConstructor } = await import("./modes/interactive-mode");
 	let mode: InteractiveMode;
+	let terminalListener: ManagedTerminalListener | undefined;
 	try {
 		// The interactive mode adopts a started frame; a frame still starting would be started twice.
 		await startupLease?.ready;
@@ -728,8 +732,12 @@ async function runInteractiveMode(
 			setupWizardEnabled: cfgStartupSetupWizard.get(settings),
 			force: forceSetupWizard,
 		};
+		// A managed child cannot display setup before it has a terminal. Still
+		// select the pending scenes so the local-setup preflight below can reject
+		// the launch instead of marking onboarding as skipped by a non-TTY.
+		const setupSelectionOptions = managedInstance ? { ...setupOptions, isTTY: true } : setupOptions;
 		const setupScenes = setupWizard
-			? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)
+			? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupSelectionOptions)
 			: [];
 		// Every newer scene declined to run here: record the version as seen, or every launch
 		// would load the wizard only to skip it again.
@@ -770,7 +778,9 @@ async function runInteractiveMode(
 		// armed here, once per process: `init` runs again after `stop`, and the
 		// modes that `omp render` and tests build are not the terminal's process.
 		const terminalFds = [0, 1, 2].filter(fd => tty.isatty(fd));
-		if (process.platform !== "win32" && process.ppid > 1 && terminalFds.length > 0) {
+		// Managed runtimes deliberately have no process terminal; the managed
+		// socket and Remote keep them alive while detached.
+		if (managedInstance === undefined && process.platform !== "win32" && process.ppid > 1 && terminalFds.length > 0) {
 			startParentWatchdog(process.ppid, {
 				terminal: { fds: terminalFds, hangupGraceMs: ORPHAN_HANGUP_GRACE_MS },
 			});
@@ -799,6 +809,11 @@ async function runInteractiveMode(
 			mode.renderInitialMessages({ preserveExistingChat: true }),
 		);
 		if (managedInstance) {
+			const listener = await listenManagedTerminal(managedInstance.socketPath, terminal =>
+				mode.attachManagedTerminal(terminal),
+			);
+			terminalListener = listener;
+			postmortem.register("managed-terminal-listener", () => listener.close(), { exitOnly: true });
 			const sessionId = session.sessionManager.getSessionId();
 			const snapshot = (): ManagedInstanceState => ({
 				title: session.sessionManager.getSessionName(),
@@ -879,6 +894,11 @@ async function runInteractiveMode(
 		}
 	} catch (error) {
 		mode.stop();
+		await terminalListener?.close().catch(closeError => {
+			logger.warn("Managed terminal listener could not close after startup failure", {
+				error: errorMessage(closeError),
+			});
+		});
 		throw error;
 	}
 
@@ -1700,6 +1720,8 @@ export interface RunRootCommandDependencies {
 	forceSetupWizard?: boolean;
 	/** Managed launcher identity and readiness hook; kept local to this child process. */
 	managedInstance?: {
+		instanceId: string;
+		socketPath: string;
 		projectIdentity: { dev: number; ino: number };
 		onReady: (sessionId: string, state: ManagedInstanceState, remoteInstanceId: string) => Promise<void> | void;
 		onUpdate: (state: ManagedInstanceState) => Promise<void> | void;
@@ -1777,15 +1799,18 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 		// Classified before opening storage so database connections pick the right busy timeout.
 		const isProtocolMode = isRpcMode(mode) || mode === "acp";
 		// Protocol modes own stdin; reading it as a prompt would consume JSON-RPC frames.
-		const pipedInput = isProtocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
+		const managedRuntime = deps.managedInstance !== undefined;
+		const pipedInput =
+			isProtocolMode || managedRuntime ? undefined : await logger.time("readPipedInput", readPipedInput);
 		// Without a terminal on stdin the TUI cannot run: such a launch is always headless.
 		const autoPrint =
+			!managedRuntime &&
 			(pipedInput !== undefined || process.stdin.isTTY !== true) &&
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
-		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
+		const isInteractive = managedRuntime || (!parsedArgs.print && !autoPrint && parsedArgs.mode === undefined);
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
-		if (isInteractive) claimTerminal();
+		if (isInteractive && !managedRuntime) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);

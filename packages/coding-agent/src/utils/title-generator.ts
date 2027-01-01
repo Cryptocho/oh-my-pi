@@ -30,13 +30,17 @@ import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
-import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { activeTerminalDriver, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { reportProgramResume } from "./program-resume";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatTitleUserMessage } from "../tiny/message-preproc";
 
 const TITLE_SYSTEM_PROMPT = prompt.render(titleSystemPrompt);
 const TITLE_MARKER_INSTRUCTION = prompt.render(titleMarkerInstruction);
+
+function hasTerminalOutput(): boolean {
+	return activeTerminalDriver() !== null || process.stdout.isTTY === true;
+}
 
 /** The example replies (`<title>…</title>`) the default title prompt shows, lowercased. */
 const TITLE_SYSTEM_EXAMPLE_TITLES = new Set(
@@ -688,7 +692,7 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
  */
 function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): void {
 	if (terminalTitleRuntime.disposed) return;
-	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+	if (!hasTerminalOutput() || isTerminalHeadless()) return;
 	const next = sanitizeTerminalTitlePart(title) ?? DEFAULT_TERMINAL_TITLE;
 	if (next === lastTerminalTitle && !windowsConsoleTitleDrifted(next)) return;
 	if (!setWindowsConsoleTitle(next)) {
@@ -792,8 +796,12 @@ export function setTerminalSessionSource(source: TerminalSessionSource | undefin
 export function reportTernSession(): void {
 	// OSC 7577 works in any supporting terminal (Tern, Rex, ...), gated by OSC7577_TOKEN.
 	reportProgramResume();
-	if (terminalTitleRuntime.disposed || $env.TERM_PROGRAM?.toLowerCase() !== "tern") return;
-	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+	if (
+		terminalTitleRuntime.disposed ||
+		(activeTerminalDriver()?.identity.id !== "tern" && $env.TERM_PROGRAM?.toLowerCase() !== "tern")
+	)
+		return;
+	if (!hasTerminalOutput() || isTerminalHeadless()) return;
 	const file = sessionSource?.file();
 	const resolvedFile = file ? path.resolve(file) : undefined;
 	if (resolvedFile !== reportedSessionFile) {
@@ -1017,7 +1025,7 @@ function startTerminalTitleSpinner(): void {
 		terminalTitleRuntime.timer ||
 		terminalTitleRuntime.nativeTitleFailed ||
 		terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC ||
-		!process.stdout.isTTY
+		!hasTerminalOutput()
 	)
 		return;
 
@@ -1208,7 +1216,7 @@ export function disposeTerminalTitleState(): void {
  * Save the current terminal title on terminals that support xterm window ops.
  */
 export function pushTerminalTitle(): void {
-	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+	if (!hasTerminalOutput() || isTerminalHeadless()) return;
 	writeTerminalSequence("\x1b[22;2t");
 }
 
@@ -1223,7 +1231,7 @@ export function pushTerminalTitle(): void {
  * restored a Windows console title natively.
  */
 export function popTerminalTitle(): void {
-	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+	if (!hasTerminalOutput() || isTerminalHeadless()) return;
 	if (terminalTitleRuntime.nativeTitleRestored) {
 		terminalTitleRuntime.nativeTitleRestored = false;
 		return;

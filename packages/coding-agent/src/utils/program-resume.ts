@@ -18,7 +18,7 @@
  *   timestamp.
  */
 import * as path from "node:path";
-import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { activeTerminalDriver, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { restartArgv } from "../cli/flag-tables";
 import { resolveRestartCmd } from "../subprocess/worker-client";
@@ -158,7 +158,7 @@ export function formatResumeClear(token: string, options?: { pid?: number; time?
 function writeClearNow(): void {
 	const token = getProgramResumeToken();
 	if (!runtime.active || !token) return;
-	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+	if ((!process.stdout.isTTY && activeTerminalDriver() === null) || isTerminalHeadless()) return;
 	const seq = formatResumeClear(token);
 	runtime.active = false;
 	runtime.reportedKey = undefined;
@@ -185,7 +185,7 @@ export function initProgramResume(source: ProgramResumeSource): void {
 export function reportProgramResume(): void {
 	const token = getProgramResumeToken();
 	if (runtime.disposed || !token || !runtime.source) return;
-	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+	if ((!process.stdout.isTTY && activeTerminalDriver() === null) || isTerminalHeadless()) return;
 	const sessionFile = runtime.source.sessionFile();
 	const cwd = path.resolve(runtime.source.cwd());
 	const argv = buildResumeArgv(sessionFile, cwd, {

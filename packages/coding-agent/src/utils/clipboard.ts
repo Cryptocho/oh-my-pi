@@ -78,7 +78,8 @@ function hasDisplay(): boolean {
  * session (possibly another user's) can own, so SSH never reads the system clipboard.
  */
 export function isClipboardTerminalLocal(env: NodeJS.ProcessEnv = process.env): boolean {
-	return !isSsh(env);
+	const driver = activeTerminalDriver();
+	return driver ? !driver.identity.ssh : !isSsh(env);
 }
 
 /**
@@ -162,7 +163,8 @@ function copyThroughTerminal(
 	text: string,
 	options?: { passthrough?: boolean; html?: string; richText?: string },
 ): void {
-	if (!process.stdout.isTTY) return;
+	const activeDriver = activeTerminalDriver();
+	if (!activeDriver && !process.stdout.isTTY) return;
 	let osc = `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
 	if (options?.html !== undefined || options?.richText !== undefined) {
 		osc += "\x1b]5522;type=write\x07";
@@ -180,7 +182,7 @@ function copyThroughTerminal(
 		}
 		osc += "\x1b]5522;type=wdata\x07";
 	}
-	const driver = options?.passthrough ? activeTerminalDriver() : null;
+	const driver = options?.passthrough ? activeDriver : null;
 	const wrapped = driver?.passthrough(osc) ?? osc;
 	// tmux may accept OSC 52 into its paste buffer even when passthrough is disabled.
 	writeTerminalSequence(wrapped !== osc && driver?.capabilities.multiplexer === "tmux" ? osc + wrapped : wrapped);

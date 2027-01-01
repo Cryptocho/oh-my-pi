@@ -293,7 +293,7 @@ export class AppFrame {
 	 */
 	async start(options: AppFrameStartOptions): Promise<void> {
 		// Before the host starts: keys typed while it probes the terminal are delivered to the focused node.
-		this.shell.setHome(this.composer.field);
+		this.shell.setHome(this.editorArea.peek() ?? this.composer.field);
 		// Terminals that read our files (kitty `t=f`) get images as paths into the blob store.
 		setBlobFiles(terminalBlobFiles(new BlobStore(getBlobsDir())));
 		await this.shell.start({

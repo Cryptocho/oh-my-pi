@@ -93,6 +93,7 @@ import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
 import { RemoteDesktopRuntime } from "../remote/runtime";
+import type { ManagedTerminal } from "../remote/attach-terminal";
 import {
 	collectStoredAccounts,
 	collectUnreportedAccounts,
@@ -1584,6 +1585,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	#remoteRuntimeStarted = false;
 	#remoteRuntimeStartPromise: Promise<void> | undefined;
 	#managedInstance: boolean;
+	#managedTerminal: ManagedTerminal | undefined;
+	#managedTerminalRelease: (() => Promise<void>) | undefined;
+	#managedTerminalCleanup: Promise<void> | undefined;
+	#managedTerminalGeneration = 0;
+	#programStatusInitialized = false;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	get subagentEventBus(): EventBus | undefined {
 		return this.#subagentEventBus;
@@ -1602,7 +1608,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session = session;
 		this.sessionManager = session.sessionManager;
 		this.settings = session.settings;
-		this.#ownsStartedUi = frame?.shell.host !== undefined;
+		this.#ownsStartedUi = !managedInstance && frame?.shell.host !== undefined;
 		this.#frame =
 			frame ??
 			new AppFrame({
@@ -2058,14 +2064,164 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Run `fn` as an effect owned by this mode (disposed at stop). */
 	#effect(fn: () => void): void {
+		this.#addEffect(fn, this.#eventBusUnsubscribers);
+	}
+
+	#addEffect(fn: () => void, cleanups: (() => void)[]): void {
 		createRoot(dispose => {
 			effect(fn);
-			this.#eventBusUnsubscribers.push(dispose);
+			cleanups.push(dispose);
 		});
 	}
 
-	async #startShell(clearHistory: boolean): Promise<void> {
-		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
+	#claimTerminalChrome(startupRun?: boolean): void {
+		pushTerminalTitle();
+		this.#ownsTerminalChrome = true;
+		initTerminalTitleState();
+		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
+		setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
+		setTerminalTitlePrefix(cfgTuiTitlePrefix.get(this.settings));
+		setTerminalTitleSpinnerInterval(cfgMotionResolved.get(this.settings).titleSpinnerInterval);
+		if (!this.#programStatusInitialized) {
+			initProgramStatus({ startupRun });
+			this.#programStatusInitialized = true;
+		}
+		setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
+		initProgramResume({
+			sessionFile: () => (this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined),
+			cwd: () => this.sessionManager.getCwd(),
+		});
+		setTerminalSessionSource({
+			file: () => this.sessionManager.getSessionFile(),
+			cwd: () => this.sessionManager.getCwd(),
+		});
+		setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
+	}
+
+	#releaseTerminalChrome(final = false): void {
+		if (!this.#ownsTerminalChrome) {
+			if (final && this.#programStatusInitialized) {
+				disposeProgramStatus();
+				this.#programStatusInitialized = false;
+			}
+			return;
+		}
+		this.#ownsTerminalChrome = false;
+		disposeProgramResume();
+		disposeTerminalTitleState();
+		if (final) {
+			disposeProgramStatus();
+			this.#programStatusInitialized = false;
+		} else {
+			setProgramStatusEnabled(false);
+		}
+		popTerminalTitle();
+	}
+
+	async #startShell(clearHistory: boolean, driver?: ManagedTerminal["driver"]): Promise<void> {
+		await this.#frame.start({
+			clearHistory,
+			resizeScrollback: cfgTuiResizeScrollback.get(this.settings),
+			...(driver ? { driver } : {}),
+		});
+	}
+
+	/** Attach one local terminal to this already-running managed mode. */
+	async attachManagedTerminal(terminal: ManagedTerminal): Promise<void> {
+		if (!this.#managedInstance) throw new Error("This OMP instance does not support managed terminal attachment.");
+		const previousCleanup = this.#managedTerminalCleanup;
+		if (previousCleanup) {
+			await previousCleanup.catch(() => {});
+			if (this.#managedTerminalCleanup === previousCleanup) this.#managedTerminalCleanup = undefined;
+		}
+		if (terminal.signal.aborted) return;
+		if (this.#managedTerminal) throw new Error("A local terminal is already attached to this OMP instance.");
+
+		const generation = ++this.#managedTerminalGeneration;
+		const connectionUnsubscribers: (() => void)[] = [];
+		this.#managedTerminal = terminal;
+		let cleanupPromise: Promise<void> | undefined;
+		const release = (acknowledge = true): Promise<void> => {
+			if (cleanupPromise) return cleanupPromise;
+			const ownsConnection = this.#managedTerminal === terminal && this.#managedTerminalGeneration === generation;
+			if (ownsConnection) {
+				this.#managedTerminalGeneration++;
+				this.#managedTerminal = undefined;
+				if (this.#managedTerminalRelease === release) {
+					this.#managedTerminalRelease = undefined;
+				}
+			}
+			cleanupPromise = (async () => {
+				terminal.signal.removeEventListener("abort", onAbort);
+				for (const unsubscribe of connectionUnsubscribers.splice(0)) {
+					try {
+						unsubscribe();
+					} catch (error) {
+						logger.warn("Managed terminal listener cleanup failed", { error: errorMessage(error) });
+					}
+				}
+				try {
+					if (ownsConnection) {
+						try {
+							this.#releaseTerminalChrome();
+						} catch (error) {
+							logger.warn("Managed terminal chrome cleanup failed", { error: errorMessage(error) });
+						}
+						this.#ownsStartedUi = false;
+						await this.shell.stop();
+					}
+				} finally {
+					if (acknowledge) terminal.detach();
+				}
+			})();
+			if (ownsConnection) this.#managedTerminalCleanup = cleanupPromise;
+			return cleanupPromise;
+		};
+		this.#managedTerminalRelease = release;
+		const onAbort = (): void => {
+			void release().catch(error =>
+				logger.warn("Managed terminal hand-back failed", { error: errorMessage(error) }),
+			);
+		};
+		terminal.signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			await this.#startShell(false, terminal.driver);
+			if (
+				terminal.signal.aborted ||
+				this.#managedTerminal !== terminal ||
+				this.#managedTerminalGeneration !== generation
+			) {
+				await release();
+				return;
+			}
+			this.#ownsStartedUi = true;
+			this.#claimTerminalChrome();
+			this.#bindShellHost(connectionUnsubscribers);
+			this.#inputController.enableEnhancedPaste();
+			this.#syncVimStatus();
+		} catch (error) {
+			await release(false).catch(cleanupError => {
+				logger.warn("Managed terminal cleanup failed after attach startup error", {
+					error: errorMessage(cleanupError),
+				});
+			});
+			throw error;
+		}
+	}
+
+	/** Ask the active local terminal to detach without stopping the managed runtime. */
+	detachManagedTerminal(): boolean {
+		const terminal = this.#managedTerminal;
+		if (!this.#managedInstance || !terminal || terminal.signal.aborted) return false;
+		void this.#releaseManagedTerminal(terminal).catch(error =>
+			logger.warn("Managed terminal detach failed", { error: errorMessage(error) }),
+		);
+		return true;
+	}
+
+	#releaseManagedTerminal(terminal: ManagedTerminal): Promise<void> {
+		if (this.#managedTerminal === terminal) return this.#managedTerminalRelease?.() ?? Promise.resolve();
+		return this.#managedTerminalCleanup ?? Promise.resolve();
 	}
 
 	/** The terminal renderer's presented frames, for `/record` and the live stream (none natively). */
@@ -2094,8 +2250,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
-	#bindShellHost(): void {
-		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
+	#bindShellHost(cleanups: (() => void)[] = this.#eventBusUnsubscribers): void {
+		cleanups.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
 			if (act.startsWith(SUBAGENT_FOCUS_ACT)) void this.focusAgentSession(act.slice(SUBAGENT_FOCUS_ACT.length));
@@ -2123,41 +2279,41 @@ export class InteractiveMode implements InteractiveModeContext {
 			void setSymbolPreset("nerd");
 		};
 		upgradeGlyphs();
-		this.#eventBusUnsubscribers.push(
+		cleanups.push(
 			host.driver.onCapabilities(upgradeGlyphs),
 			host.driver.onCapabilities(updateFigureCell),
 			followTerminal(host.driver),
 			host.onFrame(frame => (this.#lastFrame = frame)),
 		);
 		// A palette change Ctrl+L's appearance query reveals recolors the replayed history too.
-		this.#effect(() => {
+		this.#addEffect(() => {
 			currentTheme();
 			if (Date.now() > this.#appearanceRefreshDeadline) return;
 			this.#appearanceRefreshDeadline = 0;
 			untrack(() => this.shell.host?.replayHistory());
-		});
+		}, cleanups);
 		this.shell.setInlineMouse(this.#mouseCapture ? "any" : "off");
 		// Tern draws the tray itself, and drops `tray` from its features while it cannot (its Agents tray
 		// turned off, a Tern too old for the tray attached): follow it as it comes and goes, so cards that
 		// settled meanwhile are rebuilt when it is back.
-		this.#effect(() => {
+		this.#addEffect(() => {
 			this.#trayShown();
 			untrack(() => this.#syncTrayHost());
-		});
+		}, cleanups);
 		// A Tern that predates the job lines (or has such a window attached) leaves `jobs` out of its features.
-		this.#effect(() => {
+		this.#addEffect(() => {
 			this.hud.jobs.hosted.set(!this.shell.native() || this.shell.host?.feature("jobs") === true);
-		});
+		}, cleanups);
 		// Tern reads and shows this session's checkout itself: nothing to read here while it does.
-		this.#effect(() => {
+		this.#addEffect(() => {
 			const homed = this.shell.native() && this.shell.host?.checkoutShown() === true;
 			untrack(() => this.statusLine.setCheckoutHomed(homed));
-		});
-		this.#probeProgramStatus();
+		}, cleanups);
+		this.#probeProgramStatus(cleanups);
 	}
 
 	/** Ask whether the terminal keeps OSC 7501 program-status records; multiplexer panes are not asked (they leak replies). */
-	#probeProgramStatus(): void {
+	#probeProgramStatus(cleanups: (() => void)[] = this.#eventBusUnsubscribers): void {
 		const driver = this.shell.host?.driver;
 		if (!driver || insideMultiplexer(Bun.env)) return;
 		const stop = this.interceptInput(event => {
@@ -2177,7 +2333,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			setProgramStatusSupported(states === undefined || (states.includes("working") && states.includes("blocked")));
 			return true;
 		});
-		this.#eventBusUnsubscribers.push(stop);
+		cleanups.push(stop);
 		driver.writeRaw("\x1b]7501;?\x1b\\");
 	}
 
@@ -2406,33 +2562,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		await logger.time("InteractiveMode.init:todos", () => this.#loadTodoList());
 
 		this.#syncFrameSettings();
-		if (!this.#ownsStartedUi) {
-			await this.#startShell(options.clearInitialTerminalHistory === true);
-			this.#ownsStartedUi = true;
-			// The keys were wired before the terminal started: it takes enhanced paste now.
-			this.#inputController.enableEnhancedPaste();
+		if (!this.#managedInstance) {
+			if (!this.#ownsStartedUi) {
+				await this.#startShell(options.clearInitialTerminalHistory === true);
+				this.#ownsStartedUi = true;
+				// The keys were wired before the terminal started: it takes enhanced paste now.
+				this.#inputController.enableEnhancedPaste();
+			}
+			this.#bindShellHost();
+			this.#claimTerminalChrome(options.startupRun);
+		} else {
+			initProgramStatus({ startupRun: options.startupRun });
+			this.#programStatusInitialized = true;
+			setProgramStatusEnabled(false);
 		}
-		this.#bindShellHost();
-		pushTerminalTitle();
-		this.#ownsTerminalChrome = true;
-		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
-		initTerminalTitleState();
-		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
-		setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
-		setTerminalTitlePrefix(cfgTuiTitlePrefix.get(this.settings));
-		setTerminalTitleSpinnerInterval(cfgMotionResolved.get(this.settings).titleSpinnerInterval);
-		initProgramStatus({ startupRun: options.startupRun });
-		setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
-		this.#probeProgramStatus();
-		initProgramResume({
-			sessionFile: () => (this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined),
-			cwd: () => this.sessionManager.getCwd(),
-		});
-		setTerminalSessionSource({
-			file: () => this.sessionManager.getSessionFile(),
-			cwd: () => this.sessionManager.getCwd(),
-		});
-		setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 		this.#applyVimModeSetting();
 		this.#syncVimStatus();
 		void this.#syncSessionPinned();
@@ -4728,15 +4871,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
 		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
-		if (this.#ownsTerminalChrome) {
-			this.#ownsTerminalChrome = false;
-			disposeProgramResume();
-			// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
-			disposeTerminalTitleState();
-			disposeProgramStatus();
-			popTerminalTitle();
-		}
+		this.#releaseTerminalChrome(true);
 		this.#closeAttempt?.abort();
+		if (this.#managedTerminal) {
+			void this.#releaseManagedTerminal(this.#managedTerminal).catch(error =>
+				logger.warn("Managed terminal hand-back failed during stop", { error: errorMessage(error) }),
+			);
+		}
 		this.syncIdleMaintenanceView(null);
 		// Pending approvals deny; it stays aborted so queued ones deny on arrival.
 		this.#dialogLifetime.abort();
@@ -5181,6 +5322,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async suspend<R>(run: () => Promise<R>): Promise<R> {
+		if (this.#managedInstance) {
+			throw new Error(
+				"Managed instances cannot suspend or hand their terminal to another program; use /detach first.",
+			);
+		}
 		const host = this.shell.host;
 		if (!host) return await run();
 		try {
