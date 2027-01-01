@@ -62,7 +62,7 @@ test.each(["local://7.log", "local://7.log:raw"])("moves a persisted %s spill no
 	expect(rows.findLast(Boolean)).toContain("local://7.log");
 });
 
-/** The `cwd` the card's `shell` node hands a native host (Tern), which draws the prefix itself. */
+/** The `cwd` passed through the card's `shell` node to the host renderer. */
 function shellNodeCwd(call: ToolCall): unknown {
 	const find = (node: UiNode): UiNode | undefined =>
 		node.kind === "shell" ? node : node.children().reduce<UiNode | undefined>((hit, c) => hit ?? find(c), undefined);

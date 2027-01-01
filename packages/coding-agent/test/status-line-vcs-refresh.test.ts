@@ -62,18 +62,6 @@ describe("status line VCS refresh", () => {
 		expect(text).toContain("+2");
 	});
 
-	it("reads nothing while the terminal shows the checkout itself", async () => {
-		const statusSummary = statuses({ staged: 1, unstaged: 0, untracked: 0 });
-		const { line } = gitLine("/repo/homed", "homed-branch", statusSummary);
-		line.setCheckoutHomed(true);
-		expect(await paint(line)).not.toContain("homed-branch");
-		expect(statusSummary).not.toHaveBeenCalled();
-		// Turning it off reads the checkout here again.
-		line.setCheckoutHomed(false);
-		expect(await paint(line)).toContain("homed-branch");
-		expect(statusSummary).toHaveBeenCalledTimes(1);
-	});
-
 	it("re-reads working-tree counts when a run starts and when a turn ends, not on repaints", async () => {
 		vi.useFakeTimers();
 		const statusSummary = statuses(

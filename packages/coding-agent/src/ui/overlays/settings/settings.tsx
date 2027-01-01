@@ -23,7 +23,6 @@ import {
 	type PasteEvent,
 	signal,
 	type UiEvent,
-	nativeRendering,
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -113,8 +112,6 @@ export interface SettingsCallbacks {
 	onStatusLinePreview?(settings: StatusLinePreview): void;
 	/** The status line as it renders now, for the Appearance preview. */
 	getStatusLinePreview?(): readonly TspSpan[];
-	/** The native status bar for the preview (a Tern terminal docks it). */
-	describeStatusLinePreview?(): JSXNode;
 	onCancel(): void;
 }
 
@@ -1231,8 +1228,7 @@ export function SettingsWindow(props: { context: SettingsContext; callbacks: Set
 		const out: JSXNode[] = [];
 		const open = editing();
 		if (open?.kind === "limits") out.push(<col role={EDITOR_ROLE}>{open.editor.view}</col>);
-		// A terminal previews the highlighted shape under its menu; Tern's own settings window has no such slot.
-		if (open?.kind === "menu" && !nativeRendering()) {
+		if (open?.kind === "menu") {
 			const highlighted = (): string => {
 				const now = editing();
 				return now?.kind === "menu" ? now.option : open.option;
@@ -1259,7 +1255,7 @@ export function SettingsWindow(props: { context: SettingsContext; callbacks: Set
 			const spans = previewLine();
 			out.push(
 				<col key="status-preview" role={PREVIEW_ROLE} term={{ line: spans }}>
-					{callbacks.describeStatusLinePreview?.() ?? <text spans={spans} wrap="none" truncate="end" />}
+					<text spans={spans} wrap="none" truncate="end" />
 				</col>,
 			);
 		}

@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "bun:test";
-import { acquireBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { browserKey, type WebKitBrowserHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import {
 	acquireTab,
 	getTabsMapForTest,
@@ -9,12 +9,12 @@ import {
 	type TabSession,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
+import { fakeWebKitClient, type FakeAnswer, type FakeHost, startFakeHost } from "./browser-protocol-fake-host";
 import { toolSession } from "../helpers/ucodingagen7";
 
 const TAB = "shared-busy";
-const TERN_TAB = "tern-redirected";
-let daemon: FakeDaemon | undefined;
+const WEBKIT_TAB = "webkit-redirected";
+let daemon: FakeHost | undefined;
 
 function sessionOf(owner: string): ToolSession {
 	return toolSession("/tmp/omp-busy-tab", { getEvalKernelOwnerId: () => owner });
@@ -28,14 +28,14 @@ function busyTab(owner: string): TabSession {
 
 afterEach(async () => {
 	getTabsMapForTest().delete(TAB);
-	await releaseTab(TERN_TAB, { kill: false }).catch(() => undefined);
+	await releaseTab(WEBKIT_TAB, { kill: false }).catch(() => undefined);
 	await daemon?.close();
 	daemon = undefined;
 });
 
-/** A fake Tern window and the id of the first page-world evaluation it left unanswered. */
+/** A fake WebKit host and the id of the first page-world evaluation it left unanswered. */
 interface RedirectingWindow {
-	fake: FakeDaemon;
+	fake: FakeHost;
 	evaluation: Promise<number>;
 }
 
@@ -44,7 +44,7 @@ async function startRedirectingWindow(): Promise<RedirectingWindow> {
 	let seq = 0;
 	let redirected = false;
 	const evaluation = Promise.withResolvers<number>();
-	const fake = await startFakeDaemon((op, id): FakeAnswer => {
+	const fake = await startFakeHost((op, id): FakeAnswer => {
 		switch (op.op) {
 			case "open":
 				return { ok: { block: 9, url: "about:blank" } };
@@ -84,8 +84,24 @@ async function startRedirectingWindow(): Promise<RedirectingWindow> {
 
 async function openRedirectingTab(): Promise<RedirectingWindow> {
 	const opened = await startRedirectingWindow();
-	const browser = await acquireBrowser({ kind: "tern", socketPath: opened.fake.socketPath, pane: 3 }, { cwd: "/tmp" });
-	await acquireTab(TERN_TAB, browser, { timeoutMs: 5_000 });
+	const kind = { kind: "webkit" as const, path: "/tmp/fake-webkit-host" };
+	const client = fakeWebKitClient(opened.fake.socketPath);
+	await client.connect();
+	const browser = {
+		key: browserKey(kind),
+		kind,
+		refCount: 0,
+		webkit: {
+			client,
+			identitySeed: () => "test",
+			canShow: false,
+			isShown: () => false,
+			show: async () => {},
+			hide: async () => {},
+			close: async () => client.close(),
+		},
+	} as unknown as WebKitBrowserHandle;
+	await acquireTab(WEBKIT_TAB, browser, { timeoutMs: 5_000 });
 	return opened;
 }
 
@@ -105,7 +121,7 @@ it.each(["timeout", "abort"] as const)(
 		const { fake, evaluation } = await openRedirectingTab();
 		const session = toolSession("/tmp");
 		const cancel = new AbortController();
-		const call = runInTab(TERN_TAB, {
+		const call = runInTab(WEBKIT_TAB, {
 			code: "return await tab.evaluate(() => document.title);",
 			timeoutMs: mode === "timeout" ? 1_500 : 60_000,
 			signal: cancel.signal,
@@ -119,8 +135,8 @@ it.each(["timeout", "abort"] as const)(
 				error: { kind: "failed", message: "eval: the page navigated away before the function returned" },
 			});
 		}
-		expect(getTabsMapForTest().get(TERN_TAB)?.pending.size).toBe(0);
-		const next = await runInTab(TERN_TAB, { code: "return 1;", timeoutMs: 5_000, session });
+		expect(getTabsMapForTest().get(WEBKIT_TAB)?.pending.size).toBe(0);
+		const next = await runInTab(WEBKIT_TAB, { code: "return 1;", timeoutMs: 5_000, session });
 		expect(next.returnValue).toBe(1);
 	},
 );

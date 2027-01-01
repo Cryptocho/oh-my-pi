@@ -1,4 +1,4 @@
-/** A bash run's presented output as Tern is sent it: what the command printed, its closing newline included. */
+/** A bash run's output presentation, including its closing newline. */
 import { expect, test } from "bun:test";
 import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { bashPresenter } from "../../../src/ui/tools/bash";

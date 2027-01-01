@@ -24,16 +24,7 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { KITTY } from "../../ui/transcript/figures/harness";
-import {
-	btwShellMembers,
-	historySheet,
-	inlineText,
-	isNoteBlock,
-	noteIn,
-	notesIn,
-	setNative,
-} from "../../helpers/btw-ui";
-import { nativeShell } from "../../helpers/native-shell";
+import { btwShellMembers, historySheet, inlineText } from "../../helpers/btw-ui";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
 interface TurnArgs {
@@ -163,7 +154,6 @@ interface AskOptions {
 	turn?: Turn;
 	session?: Session;
 	settings?: Record<string, unknown>;
-	native?: boolean;
 	question?: string;
 	images?: ImageContent[];
 	title?: string;
@@ -174,7 +164,6 @@ async function ask(options: AskOptions = {}) {
 	const turn = options.turn ?? answering();
 	const session = options.session ?? fakeSession(turn);
 	const ctx = makeCtx(session, options.settings);
-	if (options.native) setNative(ctx.shell, true);
 	const controller = track(new BtwController(ctx));
 	await controller.start(options.question ?? "Question?", options.images, options.title);
 	await drain();
@@ -212,39 +201,6 @@ afterEach(async () => {
 	for (const controller of controllers.splice(0)) await controller.dispose();
 });
 
-describe("BtwController under Tern", () => {
-	// A native start repaints whatever still listens for it, settings readers included.
-	beforeAll(async () => {
-		await Settings.init({ inMemory: true });
-	});
-
-	it("mounts BTW history as Tern's titled sheet and closes it on Escape with the draft's focus back", async () => {
-		const ctx = makeCtx(fakeSession(answering()));
-		await using ui = await nativeShell(ctx.shell);
-		const controller = track(new BtwController(ctx));
-		const before = ctx.shell.focused();
-
-		await controller.start("");
-		const overlay = ui.node("overlay");
-		expect(overlay.parent).toBe("layer");
-		// Nothing to list yet: the palette-sized sheet.
-		expect(overlay.p).toEqual({
-			role: "omp.overlay.btwHistory",
-			anchor: "center",
-			size: "md",
-			head: "BTW history",
-			modal: true,
-		});
-		const [sheet] = ui.children(overlay);
-		expect(sheet?.k).toBe("col");
-		expect(sheet?.p.role).toBeUndefined();
-
-		ui.type("\x1b[27u");
-		expect(ctx.shell.overlays.open()).toBe(false);
-		expect(ctx.shell.focused()).toBe(before);
-	});
-});
-
 describe("BtwController", () => {
 	it("opens history without a model request, returning focus to whichever prompt holds it when it closes", async () => {
 		const turn = answering();
@@ -260,11 +216,12 @@ describe("BtwController", () => {
 		ctx.shell.focus(before);
 		await controller.start("   ");
 		expect(turn).not.toHaveBeenCalled();
-		expect(controller.hasActiveRequest()).toBe(false);
+		expect(controller.hasActiveRequest()).toBe(true);
 		const first = historySheet(ctx.shell);
 		expect(ctx.shell.focused()).toBe(first.overlay);
 		first.press("escape");
 		expect(first.closed).toBe(true);
+		expect(controller.hasActiveRequest()).toBe(false);
 		expect(ctx.shell.focused()).toBe(before);
 
 		// A prompt that asks for the keys while the full-screen sheet hides it waits for the sheet
@@ -307,67 +264,6 @@ describe("BtwController", () => {
 		expect(controller.hasActiveRequest()).toBe(false);
 		pending.resolve(reply("Late answer"));
 		await drain();
-	});
-
-	it("shows a pasted picture in the Tern note and keeps its path out of the folded topic", async () => {
-		const ctx = makeCtx(fakeSession(answering()));
-		await using ui = await nativeShell(ctx.shell);
-		const controller = track(new BtwController(ctx));
-		await controller.start(imageQuestion, [picture]);
-		await drain();
-		const note = noteIn(ctx.shell);
-		expect(note.text()).toMatch(/Explain .*#1 please/);
-		expect(note.text()).not.toContain("paste.png");
-		expect(ui.node("image").p).toMatchObject({ w: 1, h: 1 });
-		note.press("btw-fold");
-		expect(note.text()).toMatch(/Explain .*#1 please/);
-		expect(note.text()).not.toContain("paste.png");
-	});
-
-	it("toggles the preview on an existing Tern note without losing the label", async () => {
-		const ctx = makeCtx(fakeSession(answering()), { "terminal.showImages": false });
-		await using ui = await nativeShell(ctx.shell);
-		const controller = track(new BtwController(ctx));
-		await controller.start(imageQuestion, [picture]);
-		await drain();
-		expect(noteIn(ctx.shell).text()).toMatch(/Explain .*#1 please/);
-		expect(() => ui.node("image")).toThrow("No image");
-		ctx.setShowImages(true);
-		expect(ui.node("image").p).toMatchObject({ w: 1, h: 1 });
-		ctx.setShowImages(false);
-		expect(() => ui.node("image")).toThrow("No image");
-		expect(noteIn(ctx.shell).text()).toMatch(/Explain .*#1 please/);
-	});
-
-	it("keeps a pasted image with its follow-up in the Tern note and history reader", async () => {
-		const ctx = makeCtx(fakeSession(answering()));
-		await using ui = await nativeShell(ctx.shell);
-		const controller = track(new BtwController(ctx));
-		await controller.start("Original?");
-		await drain();
-		const note = noteIn(ctx.shell);
-		note.press("btw-focus");
-		expect(await controller.submitFollowUp("Compare [Image #1]", [picture])).toBe(true);
-		await drain();
-
-		const checkTurns = (role: string) => {
-			const opening = ui.node("col", "turn-0");
-			const followUp = ui.node("col", "turn-1");
-			expect(followUp.p.role).toBe(role);
-			expect(ui.children(opening).some(child => child.p.role === "omp.user.images")).toBe(false);
-			const [question, previews] = ui.children(followUp);
-			const spans = question?.p.spans as readonly { t: string }[] | undefined;
-			expect(spans?.map(span => span.t).join("") ?? question?.p.text).toMatch(/^Compare .*#1$/);
-			expect(previews?.c).toContain(ui.node("image").id);
-		};
-		checkTurns("omp.btw.aside.turn");
-		note.press("btw-fold");
-		note.press("btw-history");
-		checkTurns("omp.btw.turn");
-		ctx.setShowImages(false);
-		expect(() => ui.node("image")).toThrow("No image");
-		ctx.setShowImages(true);
-		checkTurns("omp.btw.turn");
 	});
 
 	it("fits multiple terminal previews in the rows left below the answer", async () => {
@@ -421,236 +317,6 @@ describe("BtwController", () => {
 			expect(text).toContain("[Image #2]");
 			expect(text).not.toContain("paste.png");
 		}
-	});
-
-	it("in Tern answers in a transcript note; a click points the composer at it, Esc points it back without cancelling", async () => {
-		const { pending, turn } = held();
-		const { ctx, controller } = await ask({ turn, native: true });
-		// Neither the dock panel nor a sheet: the answer streams in the transcript.
-		expect(ctx.shell.dock.slot("btw").occupied()).toBe(false);
-		expect(ctx.shell.overlays.open()).toBe(false);
-		const note = noteIn(ctx.shell);
-		turn.mock.calls[0]?.[0].onTextDelta?.("Because streaming.");
-		expect(note.text()).toContain("Because streaming.");
-
-		expect(controller.hasActiveRequest()).toBe(false);
-		// Only the head takes the click: one in the answer (reading, selecting) leaves the composer alone.
-		expect(note.clicks("btw-focus")).toEqual(["omp.btw.aside.head"]);
-		note.press("btw-focus");
-		expect(controller.isFocused()).toBe(true);
-		expect(note.outside).toBe("btw-blur");
-		expect(note.clicks("btw-focus")).toEqual(["omp.btw.aside.head"]);
-		expect(controller.hasActiveRequest()).toBe(true);
-		expect(controller.handleEscape()).toBe(true);
-		expect(controller.isFocused()).toBe(false);
-		expect(note.outside).toBeUndefined();
-		expect(turn.mock.calls[0]?.[0].signal?.aborted).toBe(false);
-
-		// Folding the note it talks to points the composer back too; a click on the line reopens both.
-		note.press("btw-focus");
-		note.press("btw-fold");
-		expect(note.folded).toBe(true);
-		expect(controller.isFocused()).toBe(false);
-		note.press("btw-expand");
-		expect(note.folded).toBe(false);
-		expect(controller.isFocused()).toBe(true);
-
-		pending.resolve(reply("Because streaming."));
-		await drain();
-	});
-
-	it("in Tern lets go of the focused note on a press outside it, however many arrive", async () => {
-		const { ctx, controller } = await ask({ native: true });
-		const note = noteIn(ctx.shell);
-		expect(note.outside).toBeUndefined();
-		note.press("btw-focus");
-		expect(note.outside).toBe("btw-blur");
-		note.press("btw-blur");
-		expect(controller.isFocused()).toBe(false);
-		expect(note.outside).toBeUndefined();
-		// A second press before Tern drew the first one's answer leaves it alone, unlike a click.
-		note.press("btw-blur");
-		expect(controller.isFocused()).toBe(false);
-	});
-
-	it("in Tern sends composer drafts to the clicked note as its follow-ups", async () => {
-		const { ctx, controller, turn } = await ask({ native: true });
-		const note = noteIn(ctx.shell);
-		// Not pointed at the note: nothing to send to.
-		expect(await controller.submitFollowUp("More?")).toBe(false);
-		note.press("btw-focus");
-		expect(await controller.submitFollowUp("More?")).toBe(true);
-		await drain();
-
-		expect(turn).toHaveBeenCalledTimes(2);
-		expect(turn.mock.calls[1]?.[0].promptText).toContain("More?");
-		// The same note carries the follow-up; no second note.
-		expect(notesIn(ctx.shell).map(each => each.block)).toEqual([note.block]);
-		expect(note.text()).toContain("More?");
-	});
-
-	it("in Tern quotes a note's full conversation to Main once per answer, with attachments and while Main is busy", async () => {
-		let answerIndex = 0;
-		const turn = vi.fn(async () => reply(["Because.", "Then."][answerIndex++]!));
-		const prompt = vi.fn(async (_content: unknown, options?: { onPromptAdmitted?: () => void }) => {
-			options?.onPromptAdmitted?.();
-			return true;
-		});
-		const session = fakeSession(turn, { prompt });
-		const fullQuestion = `${"Detailed first question. ".repeat(40)}${imageQuestion} End marker.`;
-		const { ctx, controller } = await ask({
-			native: true,
-			session,
-			question: fullQuestion,
-			images: [screenshot],
-			title: "/short",
-		});
-		const note = noteIn(ctx.shell);
-		expect(prompt).not.toHaveBeenCalled();
-		expect(note.clicks("btw-quote")).toEqual(["omp.btw.aside.tool"]);
-		expect(note.menu).toContain("btw-quote");
-		note.press("btw-quote");
-		note.press("btw-quote");
-		await drain();
-		expect(prompt).toHaveBeenCalledTimes(1);
-		const firstDisplayQuestion = `${"Detailed first question. ".repeat(40)}Explain 📷 #1 please End marker.`;
-		expect(prompt.mock.calls[0]?.[0]).toEqual([
-			{
-				type: "text",
-				text: renderBtwSteerPrompt(`Q: ${firstDisplayQuestion}\n\nA: Because.`),
-			},
-			screenshot,
-		]);
-		// Sent as a `btw → main` steer, never as a user prompt that could expand as a command or template.
-		expect(prompt.mock.calls[0]?.[1]).toMatchObject({
-			customType: BTW_INJECT_MESSAGE_TYPE,
-			streamingBehavior: "steer",
-		});
-		expect(note.menu).not.toContain("btw-quote");
-		expect(note.clicks("btw-quote")).toEqual([]);
-
-		// Following up in the same note brings new context; the one quote action remains available per turn.
-		note.press("btw-reply");
-		expect(controller.isFocused()).toBe(true);
-		expect(await controller.submitFollowUp("And then?")).toBe(true);
-		await drain();
-		expect(notesIn(ctx.shell)).toHaveLength(1);
-		Object.assign(session, { isStreaming: true });
-		await controller.start("");
-		const history = historySheet(ctx.shell);
-		expect(history.model.canQuote(history.model.selected())).toBe(true);
-		expect(history.press("q")).toBe(true);
-		await drain();
-		expect(prompt).toHaveBeenCalledTimes(2);
-		const secondContent = prompt.mock.calls[1]?.[0];
-		expect(Array.isArray(secondContent)).toBe(true);
-		if (!Array.isArray(secondContent)) throw new Error("Expected the quote to include BTW images");
-		expect(secondContent[0]).toMatchObject({
-			type: "text",
-			text: renderBtwSteerPrompt(`Q: ${firstDisplayQuestion}\n\nA: Because.\n\nQ: And then?\n\nA: Then.`),
-		});
-		expect(secondContent[1]).toEqual(screenshot);
-		expect(prompt.mock.calls[1]?.[1]).toMatchObject({
-			customType: BTW_INJECT_MESSAGE_TYPE,
-			streamingBehavior: "steer",
-		});
-	});
-
-	it("refreshes the native Quote to Main button while sending, after a refusal, and after a failure", async () => {
-		const firstPrompt = Promise.withResolvers<boolean>();
-		let call = 0;
-		const prompt = vi.fn(async (_content: unknown, options?: { onPromptAdmitted?: () => void }) => {
-			call++;
-			if (call === 1) return firstPrompt.promise;
-			if (call === 2) throw new Error("dispatch failed");
-			options?.onPromptAdmitted?.();
-			return true;
-		});
-		const ctx = makeCtx(fakeSession(answering("Because."), { prompt }));
-		const showError = vi.spyOn(ctx, "showError");
-		await using ui = await nativeShell(ctx.shell);
-		const controller = track(new BtwController(ctx));
-		await controller.start("Why?");
-		await drain();
-		await controller.start("");
-
-		expect(ui.node("button", "quote").p).toMatchObject({ text: "Quote to Main", keys: ["q"] });
-		ui.click("button", "quote");
-		await drain();
-		expect(prompt).toHaveBeenCalledTimes(1);
-		expect(() => ui.node("button", "quote")).toThrow();
-
-		firstPrompt.resolve(true);
-		await drain();
-		expect(ui.node("button", "quote").p.text).toBe("Quote to Main");
-
-		ui.click("button", "quote");
-		await drain();
-		expect(showError.mock.calls.at(-1)?.[0]).toContain("Cannot quote /btw to Main: dispatch failed");
-		expect(ui.node("button", "quote").p.text).toBe("Quote to Main");
-
-		ui.click("button", "quote");
-		await drain();
-		expect(prompt).toHaveBeenCalledTimes(3);
-		expect(() => ui.node("button", "quote")).toThrow();
-	});
-
-	it("in Tern branches a completed answer from its note's menu, leaving plain b to the composer", async () => {
-		const { ctx, controller } = await ask({ native: true });
-		const branch = vi.spyOn(controller, "handleBranch");
-		expect(controller.handlesBranchKey()).toBe(false);
-		const note = noteIn(ctx.shell);
-		expect(note.menu).toContain("btw-branch");
-		note.press("btw-branch");
-		const result = branch.mock.results[0];
-		if (result?.type !== "return") throw new Error("expected the branch operation to return a promise");
-		expect(await result.value).toBe(true);
-		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
-	});
-
-	it("in Tern puts notes back after a rebuild: folded, before the first newer message, only on the shown branch", async () => {
-		await withManager(async manager => {
-			const ctx = makeCtx(fakeSession(answering()));
-			setNative(ctx.shell, true);
-			ctx.sessionManager = manager;
-			const controller = track(new BtwController(ctx));
-			manager.appendMessage({ role: "user", content: "First", timestamp: 1_000 });
-			manager.appendMessage(assistantMessage("Reply", { timestamp: 3_000 }));
-			manager.appendMessage({ role: "user", content: "Second", timestamp: 5_000 });
-			await manager.ensureOnDisk();
-			const blocks = manager.getBranch().flatMap(entry => {
-				if (entry.type !== "message") return [];
-				const block = ctx.present(() => jsx("text", { text: entry.id }));
-				ctx.transcriptBlocks.set(entry.message, block);
-				return [block];
-			});
-			const [first] = manager.getBranch();
-			const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
-			const asked = (id: string, leafId: string | null, at: number) =>
-				store.upsert({ id, leafId, question: id, answer: id, status: "complete", createdAt: at, updatedAt: at });
-			await asked("before-all", null, 500);
-			await asked("mid-turn", first!.id, 2_000);
-			await asked("elsewhere", "a-rewound-entry", 2_500);
-			await asked("latest", manager.getLeafId(), 6_000);
-
-			await controller.placeNotes();
-
-			const notes = new Map(notesIn(ctx.shell).map(note => [note.block, note]));
-			const order = ctx.shell.transcript
-				.blocks()
-				.map((block: TranscriptBlock) =>
-					isNoteBlock(block) ? notes.get(block)!.text() : blocks.findIndex(each => each === block),
-				);
-			expect(order).toEqual([
-				expect.stringContaining("before-all"),
-				0,
-				expect.stringContaining("mid-turn"),
-				1,
-				2,
-				expect.stringContaining("latest"),
-			]);
-			expect(notesIn(ctx.shell).every(note => note.folded)).toBe(true);
-		});
 	});
 
 	it("shows an error message when no model is configured", async () => {
@@ -990,12 +656,10 @@ describe("BtwController inject", () => {
 	const shown = (ctx: InteractiveModeContext) => inlineText(ctx.shell, 100);
 
 	/** Asks for a steering answer; `inject` defaults to on. */
-	async function steer(
-		options: { prompt?: Mock<InjectPrompt>; inject?: boolean; native?: boolean; extra?: object } = {},
-	) {
+	async function steer(options: { prompt?: Mock<InjectPrompt>; inject?: boolean; extra?: object } = {}) {
 		const session = injectSession(steeringTurn(), options.prompt, options.extra);
 		const settings = options.inject === false ? {} : { "btw.inject": true };
-		const fixture = await ask({ session, settings, native: options.native, question });
+		const fixture = await ask({ session, settings, question });
 		return { ...fixture, turn: session.runEphemeralTurn as unknown as Turn, session };
 	}
 
@@ -1086,35 +750,6 @@ describe("BtwController inject", () => {
 		expect(focusedTurn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
 		expect(controller.handleInject()).toBe(false);
 		expect(main.prompt).not.toHaveBeenCalled();
-	});
-
-	it("in Tern sends from the history sheet with the inject key, once per answer", async () => {
-		const { ctx, controller, session } = await steer({ native: true });
-		await controller.start("");
-		const sheet = historySheet(ctx.shell);
-		// A bare letter never sends: only the bound chord does.
-		sheet.press("i");
-		expect(session.prompt).not.toHaveBeenCalled();
-		sheet.press(altI);
-		sheet.press(altI);
-		expect(session.prompt).toHaveBeenCalledTimes(1);
-		expect(session.prompt).toHaveBeenCalledWith(steeringPrompt, expect.anything());
-		expect(sheet.text()).toContain(BTW_INJECTED_LABEL);
-		// The transcript note shows the block sent and offers it no more.
-		const note = noteIn(ctx.shell);
-		expect(note.text()).toContain(BTW_INJECTED_LABEL);
-		expect(note.menu).not.toContain("btw-inject");
-	});
-
-	it("in Tern sends from the note's menu, once per answer", async () => {
-		const { ctx, session } = await steer({ native: true });
-		const note = noteIn(ctx.shell);
-		expect(note.text()).toContain(BTW_INJECT_LABEL);
-		expect(note.menu).toContain("btw-inject");
-		note.press("btw-inject");
-		note.press("btw-inject");
-		expect(session.prompt).toHaveBeenCalledTimes(1);
-		expect(session.prompt).toHaveBeenCalledWith(steeringPrompt, expect.anything());
 	});
 
 	it("offers no inject for answers saved by an earlier run; their blocks read as plain text", async () => {

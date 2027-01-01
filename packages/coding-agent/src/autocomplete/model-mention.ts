@@ -89,7 +89,7 @@ export function modelSuffixCompletions(
 }
 
 function mentionRow(value: string, description: string): AutocompleteItem {
-	return { value, label: value, description, icon: currentTheme().symbols.symbol("mention.model"), iconName: "model" };
+	return { value, label: value, description, icon: currentTheme().symbols.symbol("mention.model") };
 }
 
 /**

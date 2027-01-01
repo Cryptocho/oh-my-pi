@@ -1,8 +1,7 @@
 /**
- * The search selector's native picker contract: an item keeps its id across
+ * The search selector's terminal picker contract: an item keeps its id across
  * queries (a query reorders the catalogue through `order` and marks `hits`),
- * and a windowed list pages by `range` past the loaded entries instead of a
- * "Load more…" row.
+ * and additional pages load from a trailing "Load more…" row.
  */
 import { expect, test } from "bun:test";
 import type { UiNode } from "@oh-my-pi/pi-tui";
@@ -18,7 +17,6 @@ interface PickerProps {
 	items: readonly TspPickerItem[];
 	order?: readonly string[];
 	hits?: Readonly<Record<string, readonly (readonly [number, number])[]>>;
-	window?: { at: number; size: number };
 }
 
 const flush = () => Bun.sleep(0);
@@ -45,7 +43,6 @@ function harness() {
 			source,
 			onSelect: value => picked.push(value),
 			onCancel: () => {},
-			windowed: () => true,
 		}),
 	);
 	const picker = (): UiNode => findKind(term.surface.layer()[0]!, "picker")!;
@@ -92,26 +89,23 @@ test("an item keeps its id across queries and the catalogue holds still while ty
 	expect(h.props().items.map(item => item.label)).toEqual(["Alpha fix", "Beta docs", "Gamma"]);
 });
 
-test("a windowed list runs one placeholder past the last page and loads the next when it is asked for", async () => {
+test("a paged list loads the next page as terminal rendering reaches its placeholder", async () => {
 	const h = harness();
 	h.calls[0]!.resolve({ items: [{ label: "One", value: 1 }], next: "2" });
 	await flush();
-	expect(h.labels()).toEqual(["One"]);
-	expect(h.props().window).toEqual({ at: 0, size: 2 });
+	expect(h.labels()).toEqual(["One", "Load more…"]);
+	h.term.render();
+	expect(h.term.screen().join("\n")).toContain("Load more…");
 
-	// A range inside the loaded entries fetches nothing; one reaching the placeholder fetches page 2 once.
-	h.picker().handlers.onRange!(0, 1, { type: "range", key: "", from: 0, to: 1 });
-	expect(h.calls).toHaveLength(1);
-	h.picker().handlers.onRange!(0, 2, { type: "range", key: "", from: 0, to: 2 });
-	h.picker().handlers.onRange!(0, 2, { type: "range", key: "", from: 0, to: 2 });
+	// Selecting the terminal's trailing placeholder fetches page 2 once.
+	h.term.press("down");
+	h.term.press("enter");
 	expect(h.calls.map(call => call.cursor)).toEqual([undefined, "2"]);
 
 	h.calls[1]!.resolve({ items: [{ label: "Two", value: 2 }] });
 	await flush();
 	expect(h.labels()).toEqual(["One", "Two"]);
-	expect(h.props().window).toEqual({ at: 0, size: 2 });
 
-	h.term.press("down");
 	h.term.press("enter");
 	expect(h.picked).toEqual([2]);
 });

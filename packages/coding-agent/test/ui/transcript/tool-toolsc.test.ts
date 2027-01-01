@@ -18,12 +18,9 @@ for (const id of IDS) {
 						index: result.index,
 						label: result.label,
 						rows: result.painted,
-						native: result.described,
 					});
 				test(`${file} · ${result.label}`, () => {
 					const failures: string[] = [];
-					// A listed native deviation leaves the native tree out of the comparison.
-					if (result.native && !skipsAt(ref, "native")) failures.push(`native: ${result.native}`);
 					// A listed row deviation passes the stage when only its rows differ.
 					for (const width in result.rows) {
 						const diff = result.rows[width];

@@ -44,7 +44,6 @@ test.skipIf(resolveWebKitKind() === null)(
 			"browser.webkit": true,
 			"browser.relay": false,
 			"browser.cmux": false,
-			"browser.tern": false,
 			"tools.maxTimeout": 0,
 		});
 		const session: ToolSession = {

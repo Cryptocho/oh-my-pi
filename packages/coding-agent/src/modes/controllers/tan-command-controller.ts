@@ -211,9 +211,7 @@ export class TanCommandController {
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
-		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
 		const startTime = Date.now();
-		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -483,7 +481,6 @@ export class TanCommandController {
 				},
 				{ ownerId, agentId: cloneId, request: trimmedWork, startTime },
 			);
-			card.start(cloneId);
 		} catch (error) {
 			if (cloneFile) await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));

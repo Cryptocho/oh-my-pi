@@ -25,7 +25,6 @@ import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
-import { nativeShell } from "./helpers/native-shell";
 import { testModel } from "./helpers/t-model-3";
 
 type ToolUpdate = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
@@ -526,7 +525,7 @@ describe("live Cursor focus recovery without another delta", () => {
 		...extra,
 	});
 
-	it("repairs an early tool completion without remounting earlier answers, tools, or grouped reads on Tern", async () => {
+	it("repairs an early tool completion without remounting earlier answers, tools, or grouped reads", async () => {
 		const finished = (id: string, name: string, value: string): ToolResultMessage => ({
 			role: "toolResult",
 			toolCallId: id,
@@ -545,20 +544,16 @@ describe("live Cursor focus recovery without another delta", () => {
 		];
 		const main = makeSession(messages, true);
 		const { ctx, focus } = createFixture(main, makeSession([user("WORKER_PROMPT", 2)], false));
-		await using ui = await nativeShell(ctx.shell, { features: ["inline"] });
 		await ctx.renderInitialMessages();
 		const stable = ctx.shell.transcript.blocks();
-		const inline = ui.surface().id;
 		await main.emit(toolEnd("too-early", [text("NEW_RESULT")]));
 		await focus.focusAgent("Worker");
-		expect(ui.surface().mode).toBe("screen");
 		messages.push(
 			toolCallMessage("too-early", "grep", { pattern: "new-pattern" }),
 			finished("too-early", "grep", "NEW_RESULT"),
 		);
 		await focus.unfocus();
 
-		expect(ui.surface().id).toBe(inline);
 		const restored = ctx.shell.transcript.blocks();
 		for (const [i, old] of stable.entries()) expect(restored[i]).toBe(old);
 		expect(count(ctx, "NEW_RESULT")).toBe(1);
@@ -717,30 +712,27 @@ describe("live Cursor focus recovery without another delta", () => {
 		expect(ctx.pendingTools.has("task-bg")).toBe(false);
 	});
 
-	it("keeps main's native history when a partial reply finishes off-screen and a newer reply is still live", async () => {
+	it("keeps main's history when a partial reply finishes off-screen and a newer reply is still live", async () => {
 		const messages = [user("ORIGINAL_PROMPT", 1)];
 		const main = makeSession(messages, true);
 		const { ctx, focus } = createFixture(main, makeSession([user("WORKER_PROMPT", 2)], false), {
 			smoothStreaming: false,
 		});
-		await using ui = await nativeShell(ctx.shell, { features: ["inline"] });
 		await ctx.renderInitialMessages();
 		const first = ctx.shell.transcript.blocks()[0];
-		const inline = ui.surface().id;
 		const partial = reply("UNCOMMITTED_TEXT", 3);
 		main.setLiveAssistant(partial, []);
 		await main.emit({ type: "message_start", message: partial });
 		await main.emit(textDelta(partial, "UNCOMMITTED_TEXT"));
 
 		await focus.focusAgent("Worker");
-		expect(ui.surface().mode).toBe("screen");
+
 		messages.push(reply("COMMITTED_IN_BACKGROUND", 3));
 		main.setLiveAssistant(reply("NEW_LIVE_REPLY", 4), []);
 		await focus.unfocus();
 
-		expect(ui.surface().id).toBe(inline);
 		expect(ctx.shell.transcript.blocks()[0]).toBe(first);
-		const visible = JSON.stringify(ui.surface().main.map(node => ui.tree(node.id)));
+		const visible = rendered(ctx);
 		expect(visible).toContain("ORIGINAL_PROMPT");
 		expect(visible).toContain("COMMITTED_IN_BACKGROUND");
 		expect(visible).toContain("NEW_LIVE_REPLY");

@@ -311,7 +311,7 @@ export class App {
 			vim: cfgTuiVimMode.get(settings),
 			autocompleteMaxVisible: cfgAutocompleteMaxVisible.get(settings),
 			hardwareCursor: cfgShowHardwareCursor.get(settings),
-			terminal: { driver: term.options, native: false, clock },
+			terminal: { driver: term.options, clock },
 		});
 		session.subscribe(event => {
 			if (event.type === "tool_execution_start") gates.executions++;

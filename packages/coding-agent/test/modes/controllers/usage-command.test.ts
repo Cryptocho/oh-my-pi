@@ -14,7 +14,6 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { printRows } from "../../../src/ui/print-rows";
 import { Overlays } from "../../../src/ui/shell/overlays";
 import { initTheme } from "../../../src/ui/theme/service";
-import { nativeShell } from "../../helpers/native-shell";
 
 beforeAll(() => initTheme());
 
@@ -446,14 +445,13 @@ describe("interactive /usage account visibility", () => {
 			}),
 			focus: (node: UiNode | null) => focused.set(node),
 			size: () => ({ columns: 120, rows: 40 }),
-			native: () => false,
 		};
 	}
 
 	function command(
 		fetchUsageReports?: () => Promise<UsageReport[] | null>,
 		warnings: string[] = [],
-		shell: Pick<InteractiveModeContext["shell"], "overlays" | "focus" | "size" | "native"> = rowsShell(),
+		shell: Pick<InteractiveModeContext["shell"], "overlays" | "focus" | "size"> = rowsShell(),
 	): CommandController {
 		overlays = shell.overlays;
 		const ctx = {
@@ -550,41 +548,6 @@ describe("interactive /usage account visibility", () => {
 		const warnings: string[] = [];
 		await command(undefined, warnings).handleUsageCommand();
 		expect(warnings).toEqual([expect.stringContaining("not configured")]);
-		expect(mounted()).toBeUndefined();
-	});
-
-	it("mounts /usage as a centered native sheet with a scrolling report and a Close footer", async () => {
-		await using ui = await nativeShell();
-		await command(async () => [], [], ui.shell).handleUsageCommand();
-
-		const sheet = ui.node("overlay");
-		expect(sheet.parent).toBe("layer");
-		expect(sheet.p).toMatchObject({
-			role: "omp.overlay.usage",
-			head: "Usage",
-			anchor: "center",
-			size: "lg",
-			modal: true,
-		});
-		const body = ui.node("col", "overview");
-		const footer = ui.node("row", "actions");
-		// The renderer pads the direct content column and pins its last action row.
-		expect(sheet.c).toHaveLength(1);
-		expect(body.parent).toBe(sheet.c[0] ?? null);
-		expect(body.p.role).toBe("omp.usage.body");
-		expect(footer.parent).toBe(body.parent);
-		expect(footer.p.role).toBe("omp.actions");
-		expect(mounted()?.children()[0]?.children().at(-1)?.key()).toBe("actions");
-		expect(ui.node("button", "close").parent).toBe(footer.id);
-
-		ui.send({
-			ev: "select",
-			sf: ui.sf,
-			id: ui.node("tabs", "tabs").id,
-			item: "detail",
-		});
-		expect(ui.node("tabs", "tabs").p.active).toBe("detail");
-		ui.click("button", "close");
 		expect(mounted()).toBeUndefined();
 	});
 

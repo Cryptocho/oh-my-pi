@@ -77,7 +77,6 @@ export function magicKeywordDecorator(
 			from,
 			to,
 			s: "accent",
-			fx: periodMs ? "shimmer" : undefined,
 			gradient: { stops: palette(keyword), periodMs },
 		});
 		const keywordDecorations = magicKeywordRanges(text, [...byWord.keys()]).map(({ from, to, word }) =>

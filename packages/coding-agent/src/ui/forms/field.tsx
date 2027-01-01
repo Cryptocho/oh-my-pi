@@ -108,7 +108,7 @@ export function FormField(
 	);
 }
 
-/** The `input` of a text field (edits from a Tern terminal land in the model). */
+/** The `input` of a text field (terminal edits land in the model). */
 export function TextInput(props: {
 	readonly model: TextFieldModel;
 	readonly prompt?: string;
@@ -191,7 +191,7 @@ const pickerActions = (): TspPickerAction[] => [
 ];
 
 /**
- * A select field. With nothing but a label it is a plain picker (natively a
+ * A select field. With nothing but a label it is a plain picker (rendered as a
  * `picker` sheet); with a description or preview it is a framed list.
  */
 export function SelectField(props: FieldFrame & { readonly model: SelectFieldModel }): JSXNode {

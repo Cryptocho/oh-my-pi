@@ -11,7 +11,7 @@
 import type { TspExtent, TspImageProps } from "@oh-my-pi/pi-wire";
 import type { ImageRows } from "../../driver/images/store";
 import type { UiNode } from "../../node";
-import { type BlobEntry, getBlob } from "../../native/blobs";
+import { type BlobEntry, getBlob } from "../../images/blobs";
 import { truncate } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
 

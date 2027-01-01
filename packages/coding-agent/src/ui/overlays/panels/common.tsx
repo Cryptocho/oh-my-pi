@@ -7,7 +7,6 @@
 import {
 	type JSXNode,
 	type KeyEvent,
-	nativeSupports,
 	type PasteEvent,
 	type Reactive,
 	read,
@@ -44,8 +43,7 @@ export interface ActionButtonProps {
 }
 
 /**
- * A clickable action (role `omp.btn`): a `button` where the terminal draws
- * that kind, else the `row` (label, icon, keycap) older terminals style by role.
+ * A clickable action (role `omp.btn`) drawn as a terminal row.
  */
 export function ActionButton(props: ActionButtonProps): JSXNode {
 	const key = props.nodeKey ?? props.id;
@@ -53,64 +51,39 @@ export function ActionButton(props: ActionButtonProps): JSXNode {
 	const disabled = props.disabled;
 	const tone = (): TspTone | undefined => (disabled === undefined ? read(props.tone) : "muted");
 	const keycap = props.keys && props.keys.length > 0 ? props.keys : undefined;
-	return () => {
-		if (nativeSupports("button")) {
-			return (
-				<button
-					key={key}
-					role="omp.btn"
-					text={props.label}
-					actions={{ click: props.id }}
-					title={title}
-					keys={keycap}
-					icon={props.icon}
-					variant={() => (tone() === "accent" ? "primary" : tone() === "error" ? "danger" : undefined)}
-					tone={tone}
-					disabled={disabled === undefined ? undefined : disabled || true}
-					busy={props.busy || undefined}
-					href={props.href}
-					mark={props.mark}
-				/>
-			);
-		}
-		return (
-			<row
-				key={key}
-				role="omp.btn"
-				align="center"
-				gap="xs"
-				actions={disabled === undefined ? { click: props.id } : undefined}
-				title={title}
-				tone={tone}
-				href={props.href}
-				mark={props.mark}
-			>
-				{props.busy ? <spinner style="dots" /> : null}
-				<text text={props.label} />
-				{props.icon ? <icon key="icon" name={props.icon} /> : null}
-				{keycap && <kbd keys={keycap} />}
-			</row>
-		);
-	};
+	return () => (
+		<row
+			key={key}
+			role="omp.btn"
+			align="center"
+			gap="xs"
+			actions={disabled === undefined ? { click: props.id } : undefined}
+			title={title}
+			tone={tone}
+			href={props.href}
+			mark={props.mark}
+		>
+			{props.busy ? <spinner style="dots" /> : null}
+			<text text={props.label} />
+			{props.icon ? <icon key="icon" name={props.icon} /> : null}
+			{keycap && <kbd keys={keycap} />}
+		</row>
+	);
 }
 
 /** A bare `esc` keycap button for a view's corner: a click sends `act`. */
 export function EscCloseButton(props: { readonly act?: string; readonly nodeKey?: string }): JSXNode {
 	const key = props.nodeKey ?? "esc-close";
 	const actions = { click: props.act ?? "close" };
-	return () =>
-		nativeSupports("button") ? (
-			<button key={key} role="omp.btn" keys={["escape"]} actions={actions} title="Close  esc" aria="Close" />
-		) : (
-			<row key={key} role="omp.btn" align="center" actions={actions} title="Close  esc">
-				<kbd keys={["escape"]} />
-			</row>
-		);
+	return (
+		<row key={key} role="omp.btn" align="center" actions={actions} title="Close  esc">
+			<kbd keys={["escape"]} />
+		</row>
+	);
 }
 
 /**
- * A quiet icon-only button (role `omp.app.ibtn`, `.set` while a toggle is on):
- * a `button` where the terminal draws that kind, else an `icon` with a click action.
+ * A quiet icon-only action (role `omp.app.ibtn`, `.set` while a toggle is on).
  */
 export function IconButton(props: {
 	readonly name: string;
@@ -125,26 +98,11 @@ export function IconButton(props: {
 	const role = props.on ? "omp.app.ibtn.set" : "omp.app.ibtn";
 	const aria = props.aria ?? props.title;
 	const actions = { click: props.act };
-	return () =>
-		nativeSupports("button") ? (
-			<button
-				key={props.nodeKey}
-				role={role}
-				variant="quiet"
-				icon={props.name}
-				title={props.title}
-				aria={aria}
-				actions={actions}
-				on={props.on ? true : undefined}
-			/>
-		) : (
-			<icon key={props.nodeKey} name={props.name} role={role} title={props.title} aria={aria} actions={actions} />
-		);
+	return <icon key={props.nodeKey} name={props.name} role={role} title={props.title} aria={aria} actions={actions} />;
 }
 
 /**
- * A quiet text button (role `omp.app.qbtn`) keyed by its action: a small quiet
- * `button` where the terminal draws that kind, else `children` (default: a row of the label).
+ * A quiet text action (role `omp.app.qbtn`) keyed by its action.
  */
 export function QuietButton(props: {
 	readonly label: Reactive<string>;
@@ -157,30 +115,12 @@ export function QuietButton(props: {
 }): JSXNode {
 	const actions = { click: props.act };
 	return () =>
-		nativeSupports("button") ? (
-			<button
-				key={props.act}
-				role="omp.app.qbtn"
-				variant="quiet"
-				size="sm"
-				icon={props.icon}
-				text={props.label}
-				actions={actions}
-				title={props.title}
-			/>
-		) : (
-			(props.children ?? (
-				<row key={props.act} role="omp.app.qbtn" align="center" gap="xs" actions={actions} title={props.title}>
-					{props.icon ? <icon key="icon" name={props.icon} /> : null}
-					<text text={props.label} />
-				</row>
-			))
+		props.children ?? (
+			<row key={props.act} role="omp.app.qbtn" align="center" gap="xs" actions={actions} title={props.title}>
+				{props.icon ? <icon key="icon" name={props.icon} /> : null}
+				<text text={props.label} />
+			</row>
 		);
-}
-
-/** The `variant` of a segmented `tabs` control: `segmented` where the terminal draws it, else unset (styled by role). */
-export function segmentedVariant(): "segmented" | undefined {
-	return nativeSupports("button") ? "segmented" : undefined;
 }
 
 /** One key hint: the key(s) and what they do. */

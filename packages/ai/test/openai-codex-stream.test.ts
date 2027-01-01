@@ -17,6 +17,7 @@ import {
 	getCodexProviderSessionState,
 	getOpenAICodexTransportDetails,
 	getOpenAICodexWebSocketDebugStats,
+	resetCodexWebSocketAppendState,
 	resetOpenAICodexHistoryAfterCompaction,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
@@ -115,6 +116,77 @@ async function runCodexWebSocketEvent(event: Json) {
 	using options = wsSession("websocket-event");
 	return runCodex(createCodexTestModel(), createCodexTestContext(), options);
 }
+
+describe("openai-codex idle websocket retention", () => {
+	/** Settles `turn` under fake timers. */
+	const run = async <T>(turn: Promise<T>): Promise<T> => {
+		let settled = false;
+		void turn.finally(() => {
+			settled = true;
+		});
+		for (let step = 0; step < 1000 && !settled; step++) {
+			vi.advanceTimersByTime(1);
+			const tick = Promise.withResolvers<void>();
+			setImmediate(tick.resolve);
+			await tick.promise;
+		}
+		return turn;
+	};
+
+	it("lets an active side request outlive the idle limit, then closes its socket", async () => {
+		vi.useFakeTimers();
+		try {
+			const sent = Promise.withResolvers<void>();
+			const ws = installScriptedWebSocket(() => sent.resolve());
+			using options = wsSession("slow-session", {
+				parentSessionId: "main-session",
+				streamFirstEventTimeoutMs: 3_600_000,
+				streamIdleTimeoutMs: 3_600_000,
+			});
+			const turn = runCodex(createCodexTestModel(), createCodexTestContext(), options);
+			await run(sent.promise);
+			vi.advanceTimersByTime(600_000);
+			expect(ws.sockets[0]!.readyState).toBe(MockWebSocket.OPEN);
+			replyWithAnswer(ws.sockets[0]!, {}, 0);
+			expect((await run(turn)).stopReason).toBe("stop");
+			expect(ws.sockets).toHaveLength(1);
+			vi.advanceTimersByTime(600_000);
+			expect(ws.sockets[0]!.readyState).toBe(MockWebSocket.CLOSED);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each([
+		["side", { parentSessionId: "main-session" }, MockWebSocket.CLOSED],
+		["main", {}, MockWebSocket.OPEN],
+	] as const)("bounds idle side sockets but keeps the main socket reusable", async (_kind, role, state) => {
+		vi.useFakeTimers();
+		try {
+			const ws = installScriptedWebSocket(replyWithAnswer);
+			using options = wsSession("idle-session", role);
+			const model = createCodexTestModel();
+			const first = createCodexTestContext("Unmistakable question");
+			const reply = await run(runCodex(model, first, options));
+			const question = (content: string) => ({ role: "user" as const, content, timestamp: 1 });
+			const messages = [...first.messages, reply, question("More")];
+			const second = await run(runCodex(model, { ...first, messages }, options));
+			expect(ws.sockets).toHaveLength(1);
+			expect(ws.requests[1]?.previous_response_id).toBe(reply.responseId!);
+			expect(Bun.inspect(options.providerSessionState, { depth: 20 })).not.toContain("Unmistakable question");
+
+			vi.advanceTimersByTime(600_000);
+			expect(ws.sockets[0]!.readyState).toBe(state);
+			if (state !== MockWebSocket.CLOSED) return;
+			// The next turn reconnects and replays in full: the anchor died with the socket.
+			await run(runCodex(model, { ...first, messages: [...messages, second, question("Again")] }, options));
+			expect(ws.sockets).toHaveLength(2);
+			expect(ws.requests[2]?.previous_response_id).toBeUndefined();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
 
 /** `onConnect` hook: the handshake errors and closes before opening. */
 function failOnConnect(socket: MockWebSocket): false {
@@ -2406,7 +2478,7 @@ describe("openai-codex streaming", () => {
 		expect(replies[1]?.content).toEqual([expect.objectContaining({ type: "text", text: "Answer 2" })]);
 	});
 
-	it("applies onPayload to the final chained websocket frame", async () => {
+	it("applies onPayload to a chained frame and replays after rewriting its history", async () => {
 		const ws = installScriptedWebSocket();
 		const replaced = [{ role: "user", content: [{ type: "input_text", text: "replaced by hook" }] }];
 		const observed: Array<Record<string, unknown>> = [];
@@ -2427,12 +2499,15 @@ describe("openai-codex streaming", () => {
 		expect(observed).toHaveLength(1);
 		expect(observed[0]).toMatchObject({ type: "response.create", previous_response_id: "resp_1" });
 		expect(observed[0]?.input).toHaveLength(1);
-		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", undefined]);
 		expect(ws.requests[1]?.input).toEqual(replaced);
-		const thirdInput = JSON.stringify(ws.requests[2]?.input);
-		expect(ws.requests[2]?.input).toHaveLength(1);
+		const thirdInputItems = ws.requests[2]?.input;
+		if (!Array.isArray(thirdInputItems)) throw new Error("expected the third request to replay its full input");
+		const thirdInput = JSON.stringify(thirdInputItems);
+		expect(thirdInputItems.length).toBeGreaterThan(1);
 		expect(thirdInput).toContain("Third question");
-		expect(thirdInput).not.toContain("First question");
+		expect(thirdInput).toContain("First question");
+		expect(thirdInput).not.toContain("replaced by hook");
 	});
 
 	it("keeps a retained onPayload body from mutating the websocket append baseline", async () => {
@@ -2544,42 +2619,84 @@ describe("openai-codex streaming", () => {
 		expect(JSON.stringify(ws.requests[2]?.input)).toContain("Original native history");
 	});
 
-	it("keeps the full replay prefix when a reconnect advances the private baseline during setup", async () => {
+	it("does not fingerprint caller history mutated but not sent by a chained hook", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const historyItem: Json = {
+			type: "message",
+			role: "user",
+			content: [{ type: "input_text", text: "Original native history" }],
+		};
+		const context: Context = {
+			messages: [
+				{
+					role: "user",
+					content: "fallback content",
+					timestamp: Date.now(),
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: model.provider,
+						items: [historyItem],
+					},
+				},
+			],
+		};
+		let payloadCount = 0;
+		using options = wsSession("ws-hook-prefix-not-sent", {
+			onPayload: payload => {
+				payloadCount += 1;
+				if (payloadCount !== 2) return;
+				const historyContent = historyItem.content;
+				if (!Array.isArray(historyContent)) throw new Error("expected native history content");
+				requireRecord(historyContent[0], "native history text").text = "Changed during hook";
+			},
+		});
+
+		const first = await runCodex(model, context, options);
+		const secondContext = nextTurn(context, first, "Second question");
+		const second = await runCodex(model, secondContext, options);
+		expect(ws.requests[1]?.previous_response_id).toBe("resp_1");
+		expect(JSON.stringify(ws.requests[1]?.input)).not.toContain("Changed during hook");
+
+		await runCodex(model, nextTurn(secondContext, second, "Third question"), options);
+		expect(ws.requests[2]?.previous_response_id).toBeUndefined();
+		const replayedInput = JSON.stringify(ws.requests[2]?.input);
+		expect(replayedInput).toContain("Changed during hook");
+		expect(replayedInput).toContain("Second question");
+		expect(replayedInput).toContain("Third question");
+	});
+
+	it("replays full input after invalidation and then reuses the new response baseline", async () => {
 		const model = createCodexTestModel(CHATGPT_BACKEND);
 		let payloadCount = 0;
 		using options = wsSession("ws-baseline-advance-during-reconnect", {
 			onPayload: payload => {
 				payloadCount += 1;
 				if (payloadCount !== 2) return;
+				const providerState = getCodexProviderSessionState(options.providerSessionState);
+				const state = [...(providerState?.webSocketSessions.values() ?? [])][0];
+				if (!state?.baseline) throw new Error("expected an existing append baseline");
+				resetCodexWebSocketAppendState(state);
 				return {
 					...requireRecord(payload, "payload"),
 					previous_response_id: undefined,
-					input: [{ role: "user", content: [{ type: "input_text", text: "replacement delta" }] }],
 				};
 			},
 		});
-		const ws = installScriptedWebSocket(undefined, {
-			onConnect: (_socket, index) => {
-				if (index !== 1) return;
-				const providerState = getCodexProviderSessionState(options.providerSessionState);
-				const state = [...(providerState?.webSocketSessions.values() ?? [])][0];
-				if (!state?.lastRequest) throw new Error("expected an existing append baseline");
-				state.lastRequest = { ...state.lastRequest };
-				state.lastResponseItems = [...(state.lastResponseItems ?? [])];
-			},
-		});
+		const ws = installScriptedWebSocket(replyWithAnswer);
 		const firstContext = createCodexTestContext("First question");
 		const first = await runCodex(model, firstContext, options);
-		await runCodex(model, nextTurn(firstContext, first, "Second question"), {
-			...options,
-			serviceTier: "priority",
-		});
+		const secondContext = nextTurn(firstContext, first, "Second question");
+		const second = await runCodex(model, secondContext, options);
 
 		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
 		const replayedInput = JSON.stringify(ws.requests[1]?.input);
 		expect(replayedInput).toContain("First question");
 		expect(replayedInput).toContain("Answer 1");
-		expect(replayedInput).toContain("replacement delta");
+		const thirdContext = nextTurn(secondContext, second, "Third question");
+		await runCodex(model, thirdContext, options);
+		expect(ws.requests[2]?.previous_response_id).toBe(second.responseId);
+		expect(ws.requests[2]?.input).toHaveLength(1);
 	});
 
 	it("preserves turn-state when append matching falls back to full context", async () => {

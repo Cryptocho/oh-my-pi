@@ -92,7 +92,6 @@ const BASE_CAPABILITIES: TerminalCapabilities = {
 	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
-	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
 	italics: true,

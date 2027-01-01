@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/tools/web-search";
 import { type WebSearchResponse, webSearchPresenter } from "../../../src/ui/tools/web-search";
@@ -32,56 +31,29 @@ function searchCard(
 	return toolNode("web_search", view, bodyNodes(view?.body), "done", state);
 }
 
-test("a source card sends a muted excerpt to the native host only without a synthesized answer", () => {
+test("source excerpts are shown without a synthesized answer and omitted when one is present", () => {
 	createRoot(dispose => {
 		try {
 			const env = staticEnvironment(currentTheme());
-			const tree = describeTree(searchCard(RESPONSE), env);
-			expect(tree).toMatchObject({
-				p: { target: "reference documentation" },
-				c: [
-					{
-						k: "col",
-						p: { role: "omp.tool.sources" },
-						c: [
-							{
-								k: "row",
-								p: { role: "omp.tool.source", href: URL },
-								c: [
-									{ k: "badge" },
-									{ k: "text", p: { spans: [{ t: URL, s: "link", href: URL }] } },
-									{ k: "text", p: { spans: [{ t: "example.com · 2025-07-24", s: "muted" }] } },
-									{
-										k: "text",
-										p: {
-											role: "omp.tool.excerpt",
-											wrap: "word",
-											lines: 3,
-											spans: [{ t: EXCERPT.join("\n"), s: "muted" }],
-										},
-									},
-								],
-							},
-						],
-					},
-				],
-			});
-			const answered = describeTree(searchCard({ ...RESPONSE, answer: "Synthesized answer" }), env);
-			expect(answered).toMatchObject({
-				c: [{ k: "md" }, { c: [{ c: [{ k: "badge" }, { k: "text" }, { k: "text" }] }] }],
-			});
+			const rows = paintNode(env, searchCard(RESPONSE), 100).rows.map(row => Bun.stripANSI(row));
+			const answered = paintNode(env, searchCard({ ...RESPONSE, answer: "Synthesized answer" }), 100).rows.map(row =>
+				Bun.stripANSI(row),
+			);
+			expect(rows.join("\n")).toContain(EXCERPT[0]!);
+			expect(answered.join("\n")).toContain("Synthesized answer");
+			expect(answered.join("\n")).not.toContain(EXCERPT[0]!);
 		} finally {
 			dispose();
 		}
 	});
 });
 
-test("the native tool warns on no sources, not on the absence of an answer", () => {
+test("the terminal warns when there are no sources", () => {
 	createRoot(dispose => {
 		try {
 			const env = staticEnvironment(currentTheme());
-			expect(describeTree(searchCard(RESPONSE), env)).not.toHaveProperty("p.tone");
-			expect(describeTree(searchCard({ ...RESPONSE, sources: [] }), env)).toHaveProperty("p.tone", "warning");
+			const rows = paintNode(env, searchCard({ ...RESPONSE, sources: [] }), 100).rows.map(row => Bun.stripANSI(row));
+			expect(rows.join("\n")).toContain("No sources returned");
 		} finally {
 			dispose();
 		}

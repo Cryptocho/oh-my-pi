@@ -8,7 +8,7 @@
  * cells so a terminal places it 1:1.
  */
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { oklabDistance, relativeLuminance } from "@oh-my-pi/pi-utils";
 import { accentAtHue } from "../../theme/accent-hue";

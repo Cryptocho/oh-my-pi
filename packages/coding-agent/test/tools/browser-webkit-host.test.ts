@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { TernError } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { WebKitError } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/wire";
 import { WebKitHost, WebKitUnavailableError } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/host";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { createFakeHost, type FakeHost, isProcessAlive } from "./webkit-fake-host";
@@ -33,8 +33,8 @@ describe("WebKitHost", () => {
 		]);
 		expect(first).toEqual({ echo: "one" });
 		expect(second).toEqual({ echo: { nested: [2] } });
-		expect(missing).toBeInstanceOf(TernError);
-		expect((missing as TernError).kind).toBe("not_found");
+		expect(missing).toBeInstanceOf(WebKitError);
+		expect((missing as WebKitError).kind).toBe("not_found");
 		expect(await fake.requests()).toEqual([
 			{ op: "echo", value: "one" },
 			{ op: "echo", value: { nested: [2] } },
@@ -54,13 +54,13 @@ describe("WebKitHost", () => {
 		const dying = host.client.request({ op: "die" }).catch((error: unknown) => error);
 
 		for (const failure of [await pending, await dying]) {
-			expect(failure).toBeInstanceOf(TernError);
-			expect((failure as TernError).kind).toBe("closed");
-			expect((failure as TernError).message).toContain("exited with code 7");
+			expect(failure).toBeInstanceOf(WebKitError);
+			expect((failure as WebKitError).kind).toBe("closed");
+			expect((failure as WebKitError).message).toContain("exited with code 7");
 		}
 		expect(host.client.connected).toBe(false);
 		const later = await host.client.request({ op: "state", block: 1 }).catch((error: unknown) => error);
-		expect((later as TernError).kind).toBe("closed");
+		expect((later as WebKitError).kind).toBe("closed");
 	});
 
 	it("reports a host that exits before greeting, or cannot be started, as unavailable", async () => {

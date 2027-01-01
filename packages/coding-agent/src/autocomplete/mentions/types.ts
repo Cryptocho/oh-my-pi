@@ -114,7 +114,7 @@ export interface MentionItem extends AutocompleteItem {
 	readonly isDirectory?: boolean;
 	/** Category jump row that chains straight into that scope. */
 	readonly isNamespaceShortcut?: boolean;
-	/** Native Tern picker row representation. */
+	/** Picker row representation. */
 	readonly pickerItem: TspPickerItem;
 	/** Present on model rows so the contextual thinking-effort slider renders. */
 	readonly modelEffort?: MentionModelEffort;

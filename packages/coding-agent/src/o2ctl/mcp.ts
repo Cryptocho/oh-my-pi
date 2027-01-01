@@ -10,7 +10,6 @@ import { type FoundMcpServer, findMcpServerForAuth, reauthorizeMcpServer } from 
 import { cfgMcpEnableProjectConfig } from "../mcp/settings";
 import type { MCPServerConfig } from "../mcp/types";
 import type { ToolSession } from "../tools";
-import { openTernPage, type TernPage } from "../tools/browser/tern/user-page";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
 import { usageError, usageHelp } from "./usage";
@@ -221,9 +220,9 @@ function parseStdinConfig(request: ShellCommandRequest): MCPServerConfig | strin
 /**
  * Run `connect` (a mount or reconnect of `name`); when the server refuses for want of
  * authorization and a user can log in, run its OAuth flow and connect again. The login
- * page opens beside omp's Tern pane, else in the system browser (its URL also copied),
- * and the call waits for the login, its abort, or the flow's deadline. The credential
- * lands in the profile's url-keyed row, so nothing is written to config for a mount.
+ * page opens in the system browser and its URL is copied; the call waits for the login,
+ * its abort, or the flow's deadline. The credential lands in the profile's url-keyed
+ * row, so nothing is written to config for a mount.
  * Other auth failures name the ways to supply credentials.
  */
 async function connectWithOAuth(
@@ -244,21 +243,14 @@ async function connectWithOAuth(
 		if (!target || !session.authStorage) {
 			throw new Error(`${failure.message}; pass --token/--header, or authorize it with /mcp add or /mcp reauth`);
 		}
-		let page: Promise<TernPage | null> | undefined;
-		try {
-			await reauthorizeMcpServer(name, target, {
-				authStorage: session.authStorage,
-				signal,
-				silent: true,
-				cwd: session.cwd,
-				mcpManager: manager instanceof MCPManager ? manager : undefined,
-				onAuth: info => {
-					page = openAuthorizationPage(info.url);
-				},
-			});
-		} finally {
-			void page?.then(opened => opened?.close());
-		}
+		await reauthorizeMcpServer(name, target, {
+			authStorage: session.authStorage,
+			signal,
+			silent: true,
+			cwd: session.cwd,
+			mcpManager: manager instanceof MCPManager ? manager : undefined,
+			onAuth: info => openAuthorizationPage(info.url),
+		});
 	}
 	return connect();
 }
@@ -289,14 +281,10 @@ async function oauthTarget(
 	});
 }
 
-/** Show an authorization page: a Tern browser block beside omp's pane, else the system browser. */
-async function openAuthorizationPage(url: string): Promise<TernPage | null> {
-	const page = await openTernPage(url, "beside");
-	if (page) return page;
+/** Show an authorization page in the system browser, and copy its URL for remote terminals. */
+function openAuthorizationPage(url: string): void {
 	openPath(url);
-	// Over SSH the browser cannot open; OSC 52 still reaches the user's clipboard.
 	copyToClipboard(url).catch(error => logger.debug("Could not copy the MCP authorization URL", { error }));
-	return null;
 }
 
 function describeRuntime(runtime: McpUpstreamStatus): string {

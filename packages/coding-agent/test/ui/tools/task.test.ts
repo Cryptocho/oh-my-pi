@@ -40,7 +40,7 @@ registerSubprocessToolView<{ n: number }>("lint_case", {
 
 toolScreenSuite({ dir: "tools/task", name: "task", presenter: taskPresenter });
 
-/** transcript/tool/task: rows only; the native tree is a listed deviation (the capture described the generic card). */
+/** transcript/tool/task: the terminal rows for every recorded lifecycle stage. */
 const flowFiles = flowCaseFiles("task");
 describe.skipIf(flowFiles.length === 0)("transcript/tool/task corpus", () => {
 	for (const file of flowFiles) {

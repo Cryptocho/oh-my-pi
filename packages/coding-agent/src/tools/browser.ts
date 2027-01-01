@@ -20,7 +20,6 @@ export { CmuxSocketClient } from "./browser/cmux/socket-client";
 export * from "./browser/readable";
 export * from "./browser/snapshot-plus";
 export { isRelayOnly, type RelayKind, resolveRelayKind } from "./browser/relay/kind";
-export { type TernKind, resolveTernKind } from "./browser/tern/kind";
 export { resolveWebKitKind, type WebKitKind } from "./browser/webkit/kind";
 export type { Observation, ObservationEntry } from "./browser/tab-protocol";
 

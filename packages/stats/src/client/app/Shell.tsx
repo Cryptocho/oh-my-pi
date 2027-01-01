@@ -5,7 +5,6 @@ import { useLiveStatus } from "../data/live";
 import type { TimeRange } from "../types";
 import { Segmented } from "../ui";
 import * as statsTheme from "../useSystemTheme";
-import { CloseButton } from "./CloseButton";
 import { isDialogOpen, isTypingTarget } from "./keys";
 import { LiveChip } from "./LiveChip";
 import { type DashboardSection, NAV } from "./nav";
@@ -84,7 +83,6 @@ export function Shell({ section, onSectionChange, range, onRangeChange, showRang
 						<Segmented options={RANGE_OPTIONS} value={range} onChange={onRangeChange} aria-label="Time range" />
 					)}
 					<ThemeToggle store={statsTheme} className="btn" data-variant="ghost" data-icon="true" iconSize={15} />
-					<CloseButton />
 				</div>
 				{progress !== undefined && (
 					<div className="topbar-progress">

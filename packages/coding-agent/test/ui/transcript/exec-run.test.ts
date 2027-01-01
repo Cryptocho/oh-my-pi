@@ -1,8 +1,7 @@
 /**
  * Corpus checks for user-run commands and cells (`transcript/bash-exec`,
  * `transcript/eval-exec`): an {@link ExecRun} driven through the recorded
- * steps (output chunks, expand/fold, completion), its block described
- * against each stage's native tree and painted against its rows.
+ * steps (output chunks, expand/fold, completion) and painted against its rows.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -10,15 +9,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	CORPUS_NOW,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	firstDiff,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, CORPUS_NOW, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/transcript/exec-run";
@@ -85,7 +76,7 @@ const STEPS: Record<string, (run: ExecRun, inputs: ExecInputs) => unknown> = {
 	complete: (run, inputs) => run.setComplete(...completion(inputs.completion)),
 };
 
-/** Drive a case through its stages; every native or row mismatch, labelled. */
+/** Drive a case through its stages; every row mismatch, labelled. */
 async function caseFailures(corpusCase: CorpusCase): Promise<string[]> {
 	const env = corpusEnvironment(corpusCase.theme);
 	setCurrentTheme(loadThemeSync(corpusCase.theme));
@@ -97,8 +88,6 @@ async function caseFailures(corpusCase: CorpusCase): Promise<string[]> {
 		const step = STEPS[stage.label];
 		if (!step) throw new Error(`exec runs: unknown step ${JSON.stringify(stage.label)}`);
 		await step(run, corpusCase.inputs as ExecInputs);
-		const native = firstDiff(stageNative(corpusCase, index), describeTree(tree, env));
-		if (native) failures.push(`${stage.label} native: ${native}`);
 		for (const width of corpusCase.widths) {
 			const diff = firstCellDiff(stage.rows[String(width)] ?? [], paintNode(env, tree, width).rows);
 			if (diff) failures.push(`${stage.label} rows@${width}: ${diff}`);

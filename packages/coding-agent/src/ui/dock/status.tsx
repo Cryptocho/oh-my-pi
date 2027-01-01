@@ -8,12 +8,6 @@
  * else the idle trailer (the last tok/s reading) docks right in a text
  * terminal.
  *
- * - Natively (role `omp.hud.activity`): the status row in an `omp.hud.status`
- *   column (or, idle on a tray host, the tray's caption), then the todo HUD,
- *   so the todo keeps its place as turns start and end. Nothing to show is the
- *   same row emptied, without its role unless the tray has cards (the host's
- *   seat for them): one node throughout, so the host keeps one element, and
- *   what it drew into it (a tray host's dots), as the line comes and goes.
  * - In a text terminal (`src/ui/styles/dock/status.ts`): the status row's
  *   rows; on a short terminal the todo HUD folds into it, docked right.
  */
@@ -60,11 +54,7 @@ export class StatusHudModel {
 	readonly background = new BackgroundCompactionModel();
 	/** Terminal only: the idle stand-in for the working row's trailer, already styled (`⚡ 41.2 tok/s`). */
 	readonly idleTrailer = signal<string | undefined>(undefined);
-	/** Native, on a tray host while the main agent is idle: the tray's caption (`2 agents in the background`). */
-	readonly trayCaption = signal<string | undefined>(undefined);
-	/** Native, on a tray host: the tray has cards, so an empty line stays as their seat. */
-	readonly traySeat = signal(false);
-	/** The todo HUD, shown in the activity line natively and folded in on short terminals. */
+	/** The todo HUD, folded into the activity line on short terminals. */
 	readonly todo: TodoHudModel | undefined;
 	/** A click on a working row's stop control (the interrupt key's handler). */
 	onInterrupt: (() => void) | undefined;
@@ -104,20 +94,11 @@ export function StatusHud(props: { readonly model: StatusHudModel; readonly now?
 			}}
 		</col>
 	);
-	const caption = (): JSXNode => {
-		const text = model.current() ? undefined : model.trayCaption();
-		return (
-			text !== undefined && <text key="caption" role="omp.tray.caption" text={text} wrap="none" truncate="end" />
-		);
-	};
 	const todo = model.todo ? <TodoChecklist model={model.todo} /> : undefined;
 	return (
 		<row
 			role={() =>
-				model.current() !== undefined ||
-				model.trayCaption() !== undefined ||
-				model.todo?.window() !== undefined ||
-				model.traySeat()
+				model.current() !== undefined || model.idleTrailer() !== undefined || model.todo?.window() !== undefined
 					? "omp.hud.activity"
 					: undefined
 			}
@@ -126,7 +107,6 @@ export function StatusHud(props: { readonly model: StatusHudModel; readonly now?
 			term={{ status: model, role: "omp.hud.activity" }}
 		>
 			{() => model.current() !== undefined && status}
-			{caption}
 			{todo}
 		</row>
 	);

@@ -1,5 +1,5 @@
 /**
- * The terminal backend: an in-process TSP renderer.
+ * The terminal backend: an in-process ANSI renderer.
  *
  * Each frame paints the surface's regions with the kind painters and hands
  * the writer a {@link FramePlan}: settled `main` blocks retire into terminal
@@ -18,8 +18,7 @@
  * writes everything into history at shutdown. The protocol, its invariants and
  * how they map here: docs/tui-core-renderer.md.
  *
- * Input becomes the same events a Tern terminal sends: keys first offer
- * themselves to `onKey` handlers from the focused node up, then to the
+ * Keys first offer themselves to `onKey` handlers from the focused node up, then to the
  * focused kind's widget (an editor turns them into `edit` events); clicks
  * resolve through the last frame's hit regions.
  */
@@ -91,7 +90,7 @@ export type ScreenMode = "inline" | "fullscreen";
 /** Adjust the active transcript selection from the keyboard. */
 export type SelectionMotion = "left" | "right" | "up" | "down" | "line-start" | "line-end" | "clear";
 
-/** A terminal-only viewport action, not a native node scroll request. */
+/** A terminal viewport action. */
 export type TranscriptScroll =
 	| ScrollRequest["by"]
 	| "half-up"
@@ -309,7 +308,7 @@ function isFullscreen(node: UiNode): boolean {
 /**
  * Columns a non-fullscreen overlay takes: its `size` fraction of the screen,
  * or the terminal-only `term.width` (`"full"`, or a cell count) for sheets
- * whose terminal look spans the screen while Tern sizes them itself.
+ * whose terminal look spans the screen.
  */
 function overlayWidth(node: UiNode, columns: number): number {
 	const props = node.props() as { size?: "sm" | "md" | "lg"; term?: { width?: unknown } };
@@ -324,7 +323,7 @@ function overlayWidth(node: UiNode, columns: number): number {
 /**
  * The screen edge a layer node holds to (`top`, `bottom`, else centered): its
  * `anchor`, or the terminal-only `term.anchor` for sheets whose terminal look
- * sits elsewhere than Tern puts them.
+ * sits elsewhere than the terminal's default placement.
  */
 function layerAnchor(node: UiNode): string {
 	const props = node.props() as { anchor?: unknown; term?: { anchor?: unknown } };

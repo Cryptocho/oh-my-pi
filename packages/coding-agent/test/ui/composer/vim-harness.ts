@@ -136,7 +136,7 @@ export class VimComposer {
 		return this.composer.completing();
 	}
 
-	/** An edit the terminal made in the field itself (a native caret move, Tern's own typing). */
+	/** An edit made directly in the field (caret movement or typing). */
 	applyHostEdit(edit: { len: number; from: number; to: number; cursor: number; text: string }): void {
 		const { node, field } = this.composer;
 		bubbleEvent(pathTo([node], field), { type: "edit", key: "", ...edit });

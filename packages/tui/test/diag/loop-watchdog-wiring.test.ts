@@ -19,7 +19,6 @@ it("hands the input decoder a stall probe backed by the watchdog", async () => {
 	const host = await startHost({
 		surface,
 		theme: () => loadThemeSync("dark"),
-		native: false,
 		driver: terminal.options,
 	});
 	const received: InputEvent[] = [];

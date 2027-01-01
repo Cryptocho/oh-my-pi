@@ -19,6 +19,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import { runInteractiveBashPty } from "../../../src/tools/bash-interactive";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -594,6 +595,33 @@ describe("ExtensionUiController editor UI", () => {
 });
 
 describe("ExtensionUiController custom view", () => {
+	it.skipIf(process.platform === "win32" || Bun.env.PI_NO_PTY === "1")(
+		"routes typed keys and bracketed paste from the extension overlay to the Bash PTY",
+		async () => {
+			const h = makeHarness();
+			const ui = await h.init();
+			const started = Promise.withResolvers<void>();
+			const command = `read -r line; printf 'got=%s\\n' "$line"`;
+			const running = runInteractiveBashPty(ui, {
+				command,
+				application: "/bin/bash",
+				args: ["-c", command],
+				cwd: process.cwd(),
+				timeoutMs: 3_000,
+				env: { PATH: Bun.env.PATH ?? "", HOME: Bun.env.HOME ?? "/" },
+				onStart: () => started.resolve(),
+			});
+			await started.promise;
+			h.term.type("go ");
+			h.term.paste("中文");
+			h.term.press("enter");
+			const result = await running;
+			expect(result.exitCode).toBe(0);
+			expect(result.output).toContain("got=go 中文");
+			expect(h.composerFocused()).toBe(true);
+		},
+	);
+
 	it("mounts a rows view in the composer's place with the keys; done resolves and restores the composer", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
@@ -659,7 +687,7 @@ describe("ExtensionUiController custom view", () => {
 	it("captures wheel input for a fullscreen canvas and restores terminal mouse reporting on close", async () => {
 		const ctx = createInteractiveModeContext();
 		const term = memoryTerminal({ columns: 40, rows: 10 });
-		await ctx.shell.start({ theme: currentTheme, native: false, driver: term.options });
+		await ctx.shell.start({ theme: currentTheme, driver: term.options });
 		try {
 			const seen: MouseEvent[] = [];
 			const start = term.output.length;
@@ -832,17 +860,17 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.steering()).toEqual(["don't run that"]);
 	});
 
-	it.each(["Escape", "Deny button", "Deny choice"])("%s denies without sending or clearing the draft", async how => {
+	it.each(["Escape", "Deny button"])("%s denies without sending or clearing the draft", async how => {
 		const { h, pending } = approving();
 		h.term.type("unfinished");
 		const dialog = h.ctx.shell.focused()!;
 		const child = (key: string) => dialog.children().find(node => node.key() === key)!;
 		if (how === "Escape") h.press("escape");
-		else if (how === "Deny button") {
+		else {
 			const actions = child("actions");
 			const deny = actions.children().find(node => node.key() === "deny")!;
 			bubbleEvent([dialog, actions, deny], { type: "action", key: "ask/actions/deny", act: "deny", mods: [] });
-		} else bubbleEvent([dialog, child("choices")], { type: "select", key: "ask/choices", item: "deny" });
+		}
 		expect(await pending).toBe("deny");
 		expect(h.steering()).toEqual([]);
 		expect(h.composer.text()).toBe("unfinished");

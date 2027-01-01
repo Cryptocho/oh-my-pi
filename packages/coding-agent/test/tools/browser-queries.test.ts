@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
+import { WEBKIT_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/page-kit";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -136,11 +136,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 		expect(value).toBe(1);
 	});
 
-	it("matches role/ exact names to every name the Tern page kit's observe() shows", async () => {
+	it("matches role/ exact names to every name the WebKit page kit's observe() shows", async () => {
 		const value = browserValue<[string, number][]>(
-			await names.run(`await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});
+			await names.run(`await tab.evaluate(${JSON.stringify(`(function () {\n${WEBKIT_KIT_SOURCE}\n})()`)});
 			return await tab.evaluate(() => {
-				const kit = globalThis.__ompTernKit;
+				const kit = globalThis.__ompWebKitKit;
 				return kit.observe({}).elements
 					.filter(entry => entry.name && ["button", "textbox", "treeitem"].includes(entry.role))
 					.map(entry => [entry.name, kit.count({ engine: "role", query: entry.role + '[name="' + entry.name + '" exact]' })]);

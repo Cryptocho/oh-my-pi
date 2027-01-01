@@ -76,9 +76,9 @@ function buildDiffItem(kind: DiffRowKind, detail: string, tier: MatchTier, base?
 		appendSpace: true,
 		label,
 		description: detail,
-		nativeDetail: detail,
+
 		icon: currentTheme().symbols.symbol("mention.diff"),
-		iconName: "diff",
+
 		pickerItem: {
 			id: `vcs:diff:${kind}:${base ?? ""}`,
 			label,
@@ -166,10 +166,9 @@ function buildBranchItem(name: string, isCurrent: boolean, tier: MatchTier): Men
 		appendSpace: true,
 		label: name,
 		description: isCurrent ? "current branch" : "branch",
-		nativeDetail: isCurrent ? "current branch" : "branch",
-		state: isCurrent ? "HEAD" : undefined,
+
 		icon: currentTheme().symbols.symbol("mention.branch"),
-		iconName: "git-branch",
+
 		pickerItem: {
 			id: `vcs:branch:${name}`,
 			label: name,
@@ -192,10 +191,9 @@ function buildCommitItem(entry: CommitEntry, tier: MatchTier): MentionItem {
 		appendSpace: true,
 		label: shortSha,
 		description: entry.subject,
-		nativeDetail: entry.subject,
-		state: "commit",
+
 		icon: currentTheme().symbols.symbol("mention.commit"),
-		iconName: "commit",
+
 		pickerItem: {
 			id: `vcs:commit:${shortSha}`,
 			label: shortSha,
@@ -217,9 +215,9 @@ function buildTagItem(name: string, tier: MatchTier): MentionItem {
 		appendSpace: true,
 		label: name,
 		description: "tag",
-		nativeDetail: "tag",
+
 		icon: currentTheme().symbols.symbol("mention.tag"),
-		iconName: "tag",
+
 		pickerItem: {
 			id: `vcs:tag:${name}`,
 			label: name,

@@ -8,13 +8,13 @@ import {
 	type InProcessRunTab,
 	runInProcessTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/in-process-run";
-import { acquireBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { browserKey, type WebKitBrowserHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import type { SessionSnapshot } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import { acquireTab, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { type FakeAnswer, startFakeDaemon } from "./tern-fake-daemon";
+import { fakeWebKitClient, type FakeAnswer, startFakeHost } from "./browser-protocol-fake-host";
 
 const describeCall = (fn: unknown, args: unknown[]) => ({
 	fnType: typeof fn,
@@ -24,7 +24,7 @@ const describeCall = (fn: unknown, args: unknown[]) => ({
 
 const tabs: FakeTab[] = [];
 
-/** A backend tab (Tern, WebKit, cmux) whose `tab.run` code executes in this process. */
+/** A backend tab (WebKit, cmux) whose `tab.run` code executes in this process. */
 class FakeTab implements InProcessRunTab {
 	readonly runLabel = "fake-run";
 	readonly page = {};
@@ -246,11 +246,11 @@ describe("in-process browser runs", () => {
 		expect(waiter.contexts.map(context => context.timeoutMs)).toEqual([1_400]);
 	});
 
-	it("navigates a Tern tab via action 'call' and tab reuse while another tab holds tab.run", async () => {
+	it("navigates a WebKit tab via action 'call' and tab reuse while another tab holds tab.run", async () => {
 		let nextBlock = 10;
 		let seq = 0;
 		const blocks = new Map<unknown, { url: string; events: Array<Record<string, unknown>> }>();
-		const daemon = await startFakeDaemon((op): FakeAnswer => {
+		const daemon = await startFakeHost((op): FakeAnswer => {
 			const state = blocks.get(op.block);
 			switch (op.op) {
 				case "open": {
@@ -294,11 +294,24 @@ describe("in-process browser runs", () => {
 			settings: Settings.isolated(),
 		};
 		let holding: Promise<{ returnValue: unknown }> | undefined;
+		const kind = { kind: "webkit" as const, path: "/tmp/fake-webkit-host" };
+		const client = fakeWebKitClient(daemon.socketPath);
+		await client.connect();
+		const browser = {
+			key: browserKey(kind),
+			kind,
+			refCount: 0,
+			webkit: {
+				client,
+				identitySeed: () => "test",
+				canShow: false,
+				isShown: () => false,
+				show: async () => {},
+				hide: async () => {},
+				close: async () => client.close(),
+			},
+		} as unknown as WebKitBrowserHandle;
 		try {
-			const browser = await acquireBrowser(
-				{ kind: "tern", socketPath: daemon.socketPath, pane: 3 },
-				{ cwd: "/tmp" },
-			);
 			await acquireTab("e2e-holder", browser, { timeoutMs: 5_000 });
 			await acquireTab("e2e-caller", browser, { timeoutMs: 5_000 });
 			holding = runInTab("e2e-holder", { code: hold.code, timeoutMs: 5_000, session: fullSession });

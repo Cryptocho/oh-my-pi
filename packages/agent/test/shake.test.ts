@@ -343,6 +343,32 @@ describe("planProgressiveShake", () => {
 		expect(bash.type === "toolCall" && bash.arguments).toEqual({ command: "bun test" });
 	});
 
+	test("protectUnread preserves tool results and user messages until an assistant has read them", () => {
+		const call = createAssistantMessage([
+			{ type: "toolCall", id: "search-1", name: "search", arguments: { pattern: "TODO" } },
+		]);
+		const unreadResult = toolResult("search", uselessText, { toolCallId: "search-1", useless: true });
+		const unreadUser = {
+			role: "user" as const,
+			content: `\`\`\`\n${"pasted log line\n".repeat(2_000)}\`\`\``,
+			timestamp: Date.now(),
+		};
+		const entries = [call, unreadResult, unreadUser].map(messageEntry);
+		const config = cfg({ protectUnread: true, targetTokens: 1 });
+		const plannedEntries = () =>
+			new Set(
+				planProgressiveShake(entries, tokenizer, config, { artifactId: "7" }).items.map(item => item.region.entry),
+			);
+		expect(plannedEntries()).toEqual(new Set());
+
+		entries.push(messageEntry(assistantText("No matches; the log shows the cause.")));
+		expect(plannedEntries()).toEqual(new Set([entries[1], entries[2]]));
+		// The manual preset keeps its existing eligibility even while the model has not read this tail.
+		expect(collectShakeRegions(entries.slice(0, 3), tokenizer, AGGRESSIVE_SHAKE_CONFIG)).toContainEqual(
+			expect.objectContaining({ entry: entries[1] }),
+		);
+	});
+
 	test("collapses low-relevance paired (toolCall, toolResult) exchanges atomically to protect high-relevance turns", () => {
 		const entries: SessionMessageEntry[] = [];
 		for (let i = 0; i < 12; i++) {

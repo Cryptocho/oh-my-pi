@@ -37,7 +37,7 @@ describe("sheets in terminal rows", () => {
 				term.frame.composer.setText("draft under the overlay");
 				await term.waitFor(screen => screen.some(row => row.includes("draft under the overlay")));
 			}
-			term.frame.shell.overlays.show(() => extensionOverlay(twoRows(), fullscreen, false));
+			term.frame.shell.overlays.show(() => extensionOverlay(twoRows(), fullscreen));
 			await term.waitFor(screen => screen.some(row => row.includes("Parity overlay")));
 			const screen = term.screen().map(row => row.trimEnd());
 			expect(screen.slice(fullscreen ? 5 : -2)).toEqual(["Parity overlay", "Escape closes it"]);

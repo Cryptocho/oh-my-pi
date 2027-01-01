@@ -321,7 +321,7 @@ export function frontierModels(items: readonly ModelBrowserItem[], options: Fron
 /** Providers a tooltip names before counting the rest. */
 const TITLE_PROVIDERS = 4;
 
-/** Colors Tern's chart gives groups before repeating one (`--chart-c`, `--chart-2` … `--chart-10`). */
+/** Number of distinct chart colors available for model-family groups. */
 const GROUP_COLORS = 10;
 
 /**
@@ -339,8 +339,8 @@ function familyRanks(models: readonly FrontierModel[], colors: number): Map<stri
 
 /**
  * The scatter chart's points: x price, y Int, size t/s. Models holding a configured role form
- * {@link ROLE_GROUP} first; the rest group by family in rank order, as Tern colors groups by
- * first appearance: the largest families take the next colors and families past the palette
+ * {@link ROLE_GROUP} first; the rest group by family in rank order: the largest families take
+ * the next colors and families past the palette
  * join Other, so no two groups share a color. The tooltip names the roles.
  */
 export function frontierPoints(

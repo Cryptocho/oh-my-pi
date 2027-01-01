@@ -161,7 +161,7 @@ function apcReply(seq: string): TerminalReply {
 
 /**
  * Classify a complete sequence as a terminal report, or null when it is
- * input (keys, mouse, focus, paste markers, TSP messages).
+ * input (keys, mouse, focus and paste markers).
  */
 export function parseReply(seq: string, cprPending = false): TerminalReply | null {
 	if (seq.length < 3 || seq[0] !== "\x1b") return null;

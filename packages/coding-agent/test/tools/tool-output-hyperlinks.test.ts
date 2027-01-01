@@ -264,29 +264,28 @@ describe("image placeholders", () => {
 	});
 	afterAll(() => dispose());
 
-	function imageCard(name: string, details?: unknown, hyperlinks = true, data = image) {
+	function imageCard(name: string, hyperlinks = true, data = image) {
 		const call = toolCall({
 			name,
 			args: name === "bash" ? { command: "shot" } : {},
 			expanded: true,
-			result: { content: [data], details } as never,
+			result: { content: [data] } as never,
 		});
 		call.setShowImages(false);
 		return render(() => ToolBlock({ call }), 120, hyperlinks);
 	}
 
-	it("links tool images to their existing media file or a blob copy, only if OSC 8 is enabled", () => {
+	it("links tool images to their blob copy only if OSC 8 is enabled", () => {
 		for (const name of ["custom_tool", "bash"]) expect(links(imageCard(name))).toContain(uri(blob));
-		expect(links(imageCard("custom_tool", { mediaPath: absolute("shot.png") }))).toContain(uri("shot.png"));
 		const before = writes;
-		expect(links(imageCard("custom_tool", undefined, false))).toEqual([]);
+		expect(links(imageCard("custom_tool", false))).toEqual([]);
 		expect(writes).toBe(before);
 	});
 
 	it("links a sized JPEG placeholder when the SOF is behind large metadata", async () => {
 		const jpeg = await new Bun.Image(Buffer.from(png, "base64")).resize(1200, 600).jpeg().bytes();
 		const data = withLargeMetadata(Buffer.from(jpeg)).toString("base64");
-		const rows = imageCard("custom_tool", undefined, true, { type: "image", data, mimeType: "image/jpeg" });
+		const rows = imageCard("custom_tool", true, { type: "image", data, mimeType: "image/jpeg" });
 		expect(rows).toContain("1200x600");
 		expect(links(rows)).toContain(uri(blob));
 	});

@@ -26,7 +26,7 @@ export function presentShellInspector(
 	const model = new ShellVisualizerModel({ ...source, height: () => shell.size().rows });
 	return shell.overlays.show(
 		() => (
-			<overlay key="fullscreen" size="full" role="omp.app.screen" page={{}}>
+			<overlay key="fullscreen" size="full" role="omp.app.screen">
 				<ShellVisualizer model={model} />
 			</overlay>
 		),

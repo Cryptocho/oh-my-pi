@@ -10,43 +10,24 @@
  * while the session loads; the interactive mode adopts it. Otherwise the mode
  * builds its own.
  */
-import {
-	type Accessor,
-	computed,
-	createRoot,
-	effect,
-	type JSXNode,
-	nativeRendering,
-	nativeSupports,
-	type Signal,
-	signal,
-	type UiNode,
-	untrack,
-} from "@oh-my-pi/pi-tui";
+import { type Accessor, computed, type JSXNode, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
-import { setBlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
-import { floats } from "@oh-my-pi/pi-tui/native/reconcile";
+import { setBlobFiles } from "@oh-my-pi/pi-tui/images/blobs";
 import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getBlobsDir } from "@oh-my-pi/pi-utils";
 import { BlobStore, terminalBlobFiles } from "../../session/blob-store";
-import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
-import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
-import type { ComposerBarItem } from "../../config/status-line-schema";
 import { Composer, ComposerChips } from "../../ui/composer";
-import { editInEditorLive, getTernEditorCommand } from "../../utils/external-editor";
 import {
 	DeferredCommand,
 	DeferredCommandModel,
 	EditorGap,
 	HookWidgets,
 	HookWidgetsModel,
-	HudPills,
-	HudPillsModel,
 	JobLines,
 	JobLinesModel,
 	ModelCycleModel,
@@ -60,21 +41,11 @@ import {
 	StatusHudModel,
 	SubagentHud,
 	SubagentHudModel,
-	Tangents,
-	TangentsModel,
 	TodoHud,
 	TodoHudModel,
-	Tray,
-	TrayModel,
 } from "../../ui/dock";
-import { actionKey, activeKeyStyle, formatTooltipKey } from "../../ui/keys/hints";
+import { actionKey, activeKeyStyle } from "../../ui/keys/hints";
 import { holdSettle, type Shell, Shell as ShellClass, type TranscriptBlock, ViewList } from "../../ui/shell";
-import {
-	type ComposerBarAction,
-	type ComposerBarRoutes,
-	composerFacts,
-	isComposerBarAction,
-} from "../../ui/status/composer-facts";
 import type { StatusContext } from "../../ui/status/facts";
 import { createStatusLine, shapePlacement } from "../../ui/status/status-line";
 import { composerShape, type StatusAttachment } from "../../ui/styles/composer/shapes";
@@ -130,34 +101,18 @@ export interface AppFrameOptions {
 	 */
 	readonly terminal?: {
 		readonly driver?: TerminalDriverOptions;
-		readonly native?: boolean;
 		/** The terminal clock painters read (scripted replays); default the wall clock. */
 		readonly clock?: Accessor<number>;
 	};
 }
 
-/** What the live session adds to the bar ({@link AppFrame.setStatusLine}): its controls' routes and its own inputs. */
-interface LiveBar {
-	readonly actions: ComposerBarRoutes;
-	readonly effortLevels?: Accessor<readonly string[]>;
-	readonly rate?: Accessor<number | undefined>;
-	/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
-	readonly providerIcon?: Accessor<boolean>;
-	/** `composer.bar`: what the bar shows, in order. */
-	readonly bar?: Accessor<readonly ComposerBarItem[]>;
-}
-
 /** How {@link AppFrame.start} starts the shell. */
 export interface AppFrameStartOptions {
-	/** The native surface's title (Tern). */
-	readonly title?: string;
 	readonly clearHistory?: boolean;
 	/** `tui.resizeScrollback`. */
 	readonly resizeScrollback: ResizeScrollback;
 	/** Driver options (test streams). */
 	readonly driver?: TerminalDriverOptions;
-	/** Render natively when the terminal speaks TSP (default true; headless renders pass false). */
-	readonly native?: boolean;
 }
 
 /** See the module docs. */
@@ -170,26 +125,10 @@ export class AppFrame {
 	readonly pendingShellRuns = new ViewList();
 	/** The welcome card's block, while shown. */
 	welcomeBlock: TranscriptBlock | undefined;
-	/**
-	 * A dialog shown in the composer's place (extension prompts, selectors); the composer while undefined.
-	 * The terminal swaps the composer out for it; Tern keeps the composer and draws the dialog over it
-	 * (see {@link dialogInPlace}).
-	 */
+	/** A dialog shown in the composer's place (extension prompts, selectors); the composer while undefined. */
 	readonly editorArea: Signal<UiNode | undefined> = signal(undefined);
-	/**
-	 * In Tern, whether a dialog is drawn in the dock (`omp.dock.dialog`, the card rising out of the composer,
-	 * which folds under it while it holds the keys): the dialog in {@link editorArea} unless it is a sheet
-	 * hoisted over the pane (a picker, an overlay), or a waiting tool approval.
-	 */
-	readonly dialogInPlace: Accessor<boolean> = computed(() => {
-		if (!this.shell.native()) return false;
-		const dialog = this.editorArea();
-		return (dialog !== undefined && !floats(dialog)) || this.shell.dock.slot("approval").occupied();
-	});
-	/** The line the drawn bar shows (its nodes read through it); undefined while no bar is drawn. */
+	/** The line the frame draws; undefined before the session status line is available. */
 	#barLine: Signal<StatusLineView> | undefined;
-	/** The session's part of the bar; undefined while the bar is a startup prediction. */
-	readonly #barLive: Signal<LiveBar | undefined> = signal(undefined);
 	/** Shortest gap between terminal frames, ms (`1000 / tui.maxFps`). */
 	readonly frameInterval: Signal<number> = signal(16);
 	/** Milliseconds per terminal spinner frame (`tui.motion` / `tui.spinnerInterval`); 0 draws them still. */
@@ -213,8 +152,6 @@ export class AppFrame {
 	readonly #rolls: { readonly nag: number; readonly tip: number };
 
 	readonly #terminal: AppFrameOptions["terminal"];
-	/** The symbol preset follows the shell's renderer (from the first {@link start} on, for the frame's life). */
-	#followsNative = false;
 
 	constructor(options: AppFrameOptions) {
 		this.#terminal = options.terminal;
@@ -230,27 +167,17 @@ export class AppFrame {
 				const state = this.dictation();
 				return state === "recording" || state === "transcribing";
 			},
-			// Folded under a dialog drawn over it until a click on the folded row gives it the keys back.
-			held: () => this.dialogInPlace() && this.shell.focused() !== this.composer.field,
 			...(options.autocompleteMaxVisible !== undefined
 				? { autocompleteMaxVisible: options.autocompleteMaxVisible }
 				: {}),
 			symbol: key => currentTheme().symbols.symbol(key),
-		});
-		this.composer.addActionHandler((act, value) => {
-			if (!isComposerBarAction(act)) return false;
-			const routes = this.#barLive.peek()?.actions;
-			// The prediction's controls wait for the session's: the last click replays on releaseStartupInput.
-			if (routes) routes[act](value);
-			else this.#startupClick = { act, value };
-			return true;
 		});
 		// The fullscreen transcript's scroll keys go ahead of the editor's page keys (the completion
 		// popup keeps its paging; inline no transcript window takes them), and a submitted prompt
 		// brings the transcript back to its live end.
 		this.composer.addKeyHandler(key => {
 			if (key.kind === "release" || this.composer.completing()) return false;
-			if (this.screen.peek() !== "fullscreen" || !this.shell.host || this.shell.host.native) return false;
+			if (this.screen.peek() !== "fullscreen" || !this.shell.host) return false;
 			const bindings = getKeybindings();
 			if (bindings.matches(key, "tui.input.submit")) {
 				this.shell.scrollTranscript("end");
@@ -278,9 +205,6 @@ export class AppFrame {
 			widgets: new HookWidgetsModel(),
 			progress: new ProgressHudModel(status.background, () => status.row() !== undefined),
 			deferred: new DeferredCommandModel(),
-			pills: new HudPillsModel(),
-			tray: new TrayModel(),
-			tangents: new TangentsModel(),
 		};
 		this.#mountDock();
 		if (!options.quiet) this.showWelcome();
@@ -298,14 +222,7 @@ export class AppFrame {
 		setBlobFiles(terminalBlobFiles(new BlobStore(getBlobsDir())));
 		await this.shell.start({
 			theme: currentTheme,
-			// Tern draws omp's session (its composer, omp roles) for this role.
-			role: "omp.session",
-			...(options.title ? { title: options.title } : {}),
-			version: this.welcome.version.peek(),
 			driver: { resizeScrollback: options.resizeScrollback, ...this.#terminal?.driver, ...options.driver },
-			...((options.native ?? this.#terminal?.native) === undefined
-				? {}
-				: { native: options.native ?? this.#terminal?.native }),
 			frameInterval: this.frameInterval,
 			spinnerInterval: this.spinnerInterval,
 			reduceMotion: this.reduceMotion,
@@ -321,16 +238,6 @@ export class AppFrame {
 			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
 			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
 		});
-		// Tern draws omp's icons with its own Nerd Font: a native surface uses those symbols whatever the
-		// setting (startup re-applying it must not undo that), and a fallback to rows hands the setting back.
-		if (this.#followsNative) return;
-		this.#followsNative = true;
-		createRoot(() =>
-			effect(() => {
-				const preset = this.shell.native() ? "nerd" : undefined;
-				untrack(() => void setTerminalSymbolPreset(preset));
-			}),
-		);
 	}
 
 	/** The composer shape (`composer.shape`, or an extension's). */
@@ -349,17 +256,13 @@ export class AppFrame {
 		this.shell.host?.driver.setResizeScrollback(mode);
 	}
 
-	/**
-	 * Draw the bar. A startup prediction (`live` null) draws the same controls as the live bar; its clicks
-	 * wait for the session (see {@link releaseStartupInput}). A line replacing a drawn one (the session's
-	 * taking over the prediction) keeps the bar's nodes, so Tern doesn't replay their entrances.
-	 */
-	setStatusLine(statusLine: StatusLineView | undefined, live: LiveBar | null): void {
-		this.#barLive.set(live ?? undefined);
+	/** Set the status line shown in the terminal frame. */
+	setStatusLine(statusLine: StatusLineView | undefined): void {
 		if (!statusLine) {
 			this.#barLine = undefined;
 			this.composer.setStatus(undefined);
-			this.composer.setSlots({});
+			this.#statusPreview = undefined;
+			this.#statusPanel.set(undefined);
 			return;
 		}
 		if (this.#barLine) {
@@ -369,8 +272,6 @@ export class AppFrame {
 		const shown = (this.#barLine = signal(statusLine));
 		const view: StatusLineView = {
 			settings: () => shown().settings(),
-			// The context line marks the compaction the composer queued for the next send; the terminal
-			// bar names the draft's mode.
 			facts: computed(() => {
 				const facts = shown().facts();
 				const pendingCompaction = this.composer.pendingCompaction();
@@ -384,185 +285,20 @@ export class AppFrame {
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
-		const facts = composerFacts({
-			settings: view.settings,
-			facts: view.facts,
-			items: () => this.#barLive()?.bar?.(),
-		});
-		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
-		// Facts change every token; the chip rebuilds only when the mark itself does.
-		const providerIcon = computed(
-			(): { provider: string; icon?: string; blob?: string } | undefined => {
-				const provider = view.facts().model?.provider;
-				if (!this.#barLive()?.providerIcon?.() || !provider) return undefined;
-				const logo = ternLogo(provider);
-				const mark = configuredProviderIcon(provider) ?? (logo ? { icon: logo } : undefined);
-				return mark && { provider, ...mark };
-			},
-			{
-				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
-			},
-		);
-		// A paste's pen button edits it in a Tern file block beside this pane, each save updating the chip.
-		const ternEditor = getTernEditorCommand();
-		this.composer.setSlots({
-			context: facts.context,
-			chips: (
-				<ComposerChips
-					composer={this.composer}
-					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
-					preview={() => this.shell.native()}
-					overlays={this.shell.overlays}
-					supports={nativeSupports}
-					openEditor={
-						ternEditor === undefined
-							? undefined
-							: (text, extension, onSave) => editInEditorLive(ternEditor, text, onSave, { extension })
-					}
-				/>
-			),
-			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
-			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own. With
-			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none) takes
-			// the model glyph's place.
-			model: (
-				<row
-					key="model"
-					role="omp.composer.model"
-					align="center"
-					gap="xs"
-					tone={facts.modelTone}
-					title={() => keyedTitle("Switch model", "app.model.selectTemporary")}
-					actions={{ click: "status.model" }}
-				>
-					{() => {
-						const level = facts.effort();
-						return level !== undefined && view.settings().compactThinkingLevel ? (
-							<effort
-								key="effort"
-								level={level}
-								levels={effortLevels()}
-								role="omp.composer.model.effort"
-								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
-								actions={{ click: "thinking.cycle" }}
-							/>
-						) : this.#barLive()?.providerIcon?.() ? undefined : (
-							<icon key="icon" name="model" />
-						);
-					}}
-					{() => {
-						const mark = providerIcon();
-						if (!mark) return undefined;
-						return mark.blob ? (
-							<image
-								key="provider"
-								role="omp.composer.model.provider"
-								blob={mark.blob}
-								alt={mark.provider}
-								w={PROVIDER_ICON_SIDE}
-								h={PROVIDER_ICON_SIDE}
-								max={{ w: "2ch", h: "1lines" }}
-							/>
-						) : (
-							<icon key="provider" name={mark.icon ?? "model"} />
-						);
-					}}
-					<text key="name" spans={facts.model} wrap="none" />
-					<icon key="chev" name="chev" />
-				</row>
-			),
-			effort: () => {
-				const level = facts.effort();
-				if (level === undefined || view.settings().compactThinkingLevel) return undefined;
-				return (
-					<row
-						key="effort"
-						role="omp.composer.effort"
-						align="center"
-						gap="xs"
-						title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
-						actions={{ click: "thinking.cycle" }}
-					>
-						<effort key="glyph" level={level} levels={effortLevels()} />
-						{level !== "persistent" && <text key="level" text={level} wrap="none" />}
-					</row>
-				);
-			},
-			rate: () => {
-				const value = this.#barLive()?.rate?.();
-				return value === undefined ? undefined : (
-					<rate key="rate" role="omp.composer.rate" value={value} unit="tok/s" title="Generation rate" />
-				);
-			},
-			extras: facts.extras,
-			usage: facts.usage,
-			hostChips: facts.hostChips,
-			dictation: () => {
-				const state = this.dictation();
-				if (state === undefined) return undefined;
-				const busy = state === "starting" || state === "transcribing";
-				return (
-					<row
-						key="dictation"
-						role="omp.composer.dictation"
-						align="center"
-						gap="xs"
-						tone={state === "recording" ? "error" : busy ? "pending" : undefined}
-						title={DICTATION_TITLES[state]}
-						// A start stays cancellable: the model can take a while to load on first use.
-						actions={state === "transcribing" ? undefined : { click: "dictation.toggle" }}
-					>
-						{busy ? (
-							<spinner
-								key="pending"
-								style="orbit"
-								label={state === "starting" ? "Starting…" : "Transcribing…"}
-							/>
-						) : (
-							[
-								<icon key="icon" name={state === "recording" ? "stop" : "mic"} />,
-								state === "recording" &&
-									(nativeRendering() ? (
-										// Natively the voice as a wave and the time recorded say "recording".
-										[
-											<meter
-												key="wave"
-												role="omp.composer.dictation.wave"
-												value={() => this.dictationLevel()}
-												style="wave"
-												size="sm"
-												tone="error"
-											/>,
-											<elapsed key="time" age={0} format="clock" />,
-										]
-									) : (
-										<text key="label" text="Recording · Stop" wrap="none" />
-									)),
-							]
-						)}
-					</row>
-				);
-			},
-		});
 	}
-
 	readonly #statusPanel = signal<JSXNode>(undefined);
 	/**
 	 * The composer's dictation control while speech-to-text is on; undefined when it is off (no
 	 * control). The interactive mode follows its speech-to-text state here.
 	 */
 	readonly dictation: Signal<DictationState | undefined> = signal(undefined);
-	/** The microphone's loudness while dictation records, as the wave meter's value (0–1, in its steps). */
-	readonly dictationLevel: Signal<number> = signal(0);
-	/** The context the bar's startup prediction shows; undefined without one, or once a session's line took over. */
+	/** The context the startup status line predicted before the session loaded. */
 	get predictedContext(): StatusContext | undefined {
-		return this.#barLive.peek() ? undefined : this.#barLine?.peek().facts().context;
+		return this.#barLine?.peek().facts().context;
 	}
 
 	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
 	#startupKeys: ((replay?: boolean) => void) | undefined;
-	/** The last bar control clicked while the bar was a startup prediction. */
-	#startupClick: { readonly act: ComposerBarAction; readonly value: string | undefined } | undefined;
 
 	/** Keep the prepaint's emergency keys (Ctrl+C / Ctrl+D exit) until {@link releaseStartupInput}. */
 	holdStartupKeys(release: (replay?: boolean) => void): void {
@@ -571,15 +307,12 @@ export class AppFrame {
 
 	/**
 	 * Drop the prepaint key handler. With `replay` (only an initialized input pipeline asks), its buffered
-	 * paste and keys go to the composer, then the last click on the predicted bar goes to the session's route.
+	 * paste and keys go to the composer.
 	 */
 	releaseStartupInput(options?: { replay: boolean }): void {
 		const release = this.#startupKeys;
-		const click = this.#startupClick;
 		this.#startupKeys = undefined;
-		this.#startupClick = undefined;
 		release?.(options?.replay);
-		if (click && options?.replay) this.#barLive.peek()?.actions[click.act](click.value);
 	}
 	#statusPreview: ((attachment: StatusAttachment | undefined) => UiNode) | undefined;
 
@@ -614,7 +347,6 @@ export class AppFrame {
 									nagRoll: this.#rolls.nag,
 									tipRoll: this.#rolls.tip,
 									preset: currentTheme().symbols.preset,
-									tern: this.shell.native(),
 								});
 							}}
 							keys={() => ({
@@ -627,16 +359,15 @@ export class AppFrame {
 					</col>
 				);
 			},
-			{ spacedBelow: true, head: true, inline: true },
+			{ spacedBelow: true, head: true },
 		);
 		// Final once its intro is over: it may retire into scrollback once the transcript outgrows the screen.
 		this.shell.transcript.settle(this.welcomeBlock);
 	}
 
-	/** Play the welcome intro: the logo's gradient sweep in a terminal; Tern animates its own mark. */
+	/** Play the welcome card's terminal intro. */
 	playWelcomeIntro(): void {
-		if (this.shell.native()) this.welcome.skipIntro();
-		else this.welcome.playIntro();
+		this.welcome.playIntro();
 	}
 
 	/** `startup.quiet` resolved: the welcome card goes, or comes back when it was never shown. */
@@ -666,9 +397,7 @@ export class AppFrame {
 		dock.slot("progress").set(() => <ProgressHud model={hud.progress} />);
 		dock.slot("status").set(() => <StatusHud model={hud.status} />);
 		dock.slot("jobs").set(() => <JobLines model={hud.jobs} />);
-		dock
-			.slot("attachments")
-			.set(() => (this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
+		dock.slot("attachments").set(() => <ComposerChips composer={this.composer} />);
 		dock
 			.slot("editorGap")
 			.set(() => (
@@ -682,64 +411,18 @@ export class AppFrame {
 		dock.slot("widgetsBelow").set(() => <HookWidgets model={hud.widgets} placement="belowEditor" />);
 		dock.slot("composer").set(() => (
 			<col key="composer" transition="layout">
-				{/* A waiting tool approval shares the composer's column, over the editor that takes its typing. */}
 				{() => this.#approvalView()}
-				{() => this.#dialogView()}
-				{() => (this.shell.native() ? this.composer.node : (this.editorArea() ?? this.composer.node))}
-				{/* Tern draws omp's composer with its own bar: the terminal status bar is the terminal's. */}
-				{() => (this.shell.native() ? undefined : this.#statusPanel())}
+				{() => this.editorArea() ?? this.composer.node}
+				{() => this.#statusPanel()}
 			</col>
 		));
-		dock.slot("pills").set(() => <HudPills model={hud.pills} />);
-		dock.slot("tray").set(() => <Tray model={hud.tray} />);
-		dock.slot("tangents").set(() => <Tangents model={hud.tangents} />);
 	}
 
-	/**
-	 * Tern's dialog over the composer, which stays: a sheet as it is (hoisted over the pane), anything else
-	 * in `omp.dock.dialog`, keyed for the composer column's layout transition so it fades in and out over its
-	 * place. The terminal draws the dialog in the composer's place instead.
-	 */
-	#dialogView(): JSXNode {
-		const dialog = this.editorArea();
-		if (!dialog || !this.shell.native()) return undefined;
-		if (floats(dialog)) return dialog;
-		return (
-			<col key="dialog" role="omp.dock.dialog" motionKey="dialog">
-				{dialog}
-			</col>
-		);
-	}
-
-	/**
-	 * A waiting tool approval over the composer: in Tern it rises out of the composer as the other dialogs do
-	 * (`omp.dock.dialog`, the composer folded to its draft row under it); the terminal draws it as it is.
-	 */
+	/** A waiting tool approval occupies the composer's editor area. */
 	#approvalView(): JSXNode {
-		const approval = this.shell.dock.slot("approval");
-		if (!this.shell.native()) return approval.view();
-		if (!approval.occupied()) return undefined;
-		return (
-			<col key="approval" role="omp.dock.dialog" motionKey="dialog">
-				{approval.view()}
-			</col>
-		);
+		return this.shell.dock.slot("approval").view();
 	}
-}
-
-/** `label`, then the key bound to `action` after two spaces (the hover title of a control). */
-function keyedTitle(label: string, action: Keybinding): string {
-	const [key] = getKeybindings().keysFor(action);
-	return key === undefined ? label : `${label}  ${formatTooltipKey(key)}`;
 }
 
 /** Where speech-to-text dictation into the composer stands. */
-export type DictationState = "idle" | "starting" | "recording" | "transcribing";
-
-/** The dictation control's tooltip per state. */
-const DICTATION_TITLES: Record<DictationState, string> = {
-	idle: "Start dictation",
-	starting: "Cancel dictation",
-	recording: "Stop recording and transcribe",
-	transcribing: "Transcribing dictation",
-};
+export type DictationState = "idle" | "recording" | "transcribing";

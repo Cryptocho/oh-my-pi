@@ -60,16 +60,13 @@ import type { Composer } from "../ui/composer";
 import type {
 	DeferredCommandModel,
 	HookWidgetsModel,
-	HudPillsModel,
 	JobLinesModel,
 	ModelCycleModel,
 	ProgressHudModel,
 	QueueModel,
 	StatusHudModel,
 	SubagentHudModel,
-	TangentsModel,
 	TodoHudModel,
-	TrayModel,
 	WorkingSpec,
 } from "../ui/dock";
 import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
@@ -94,7 +91,6 @@ import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
-import type { TanDispatch } from "./tangents";
 import type { ConversationPosition } from "./utils/conversation-position";
 import type { ShowStatusOptions } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
@@ -169,7 +165,7 @@ export interface DockModels {
 	readonly status: StatusHudModel;
 	/** `jobs` slot: the main session's live background jobs, one line each under the working row. */
 	readonly jobs: JobLinesModel;
-	/** `todo` slot (and natively the activity line): the plan. Fed through {@link InteractiveModeContext.setTodos}. */
+	/** `todo` slot: the plan. Fed through {@link InteractiveModeContext.setTodos}. */
 	readonly todo: TodoHudModel;
 	/** `subagents` slot: running agents. `onFocus`/`onToggle` are wired by the interactive mode. */
 	readonly subagents: SubagentHudModel;
@@ -183,12 +179,6 @@ export interface DockModels {
 	readonly progress: ProgressHudModel;
 	/** `deferredCommand` slot: command output waiting for the turn to end ({@link InteractiveModeContext.presentCommandOutput}). */
 	readonly deferred: DeferredCommandModel;
-	/** Native only, `pills` slot: agents/jobs pills and job widgets. */
-	readonly pills: HudPillsModel;
-	/** Native only, `tray` slot: background agent cards. */
-	readonly tray: TrayModel;
-	/** Native only, `tangents` slot: running `/tan` tangents' cards at the transcript's end. */
-	readonly tangents: TangentsModel;
 }
 
 /** What the composer chrome draws a status bar from. */
@@ -406,11 +396,6 @@ export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
 	/**
-	 * The transcript is another chat (another agent's): Tern starts the view at its end instead of
-	 * holding the old reading position.
-	 */
-	renew?: boolean;
-	/**
 	 * A focus change ({@link InteractiveModeContext.focusAgentSession} and back): the view's events
 	 * wait behind the rebuild, so it yields to input even while the session streams. Leaving the
 	 * view {@link InteractiveModeContext.parkView} took parks its blocks. A valid cursor catches up
@@ -429,8 +414,6 @@ export interface AgentHubOpenOptions {
 	requireContent?: boolean;
 	armCloseTap?: boolean;
 	initialSection?: "agents" | "activity";
-	/** The agents-hub key: on a native host showing tray cards, focus moves into the tray instead. */
-	trayFirst?: boolean;
 	/** Open this agent's transcript viewer over the hub (an agent with no local session to focus). */
 	transcript?: string;
 }
@@ -441,9 +424,8 @@ export interface InteractiveModeContext {
 	 * The UI shell (`src/ui/shell`): `shell.transcript` (blocks: append/insertBefore/settle/
 	 * remove/truncate/redraw/blocks()), `shell.dock.slot(name)` (live chrome; `set(factory)` /
 	 * `clear()`), `shell.overlays.show(factory, { focus, onClose })` (pickers, sheets, toasts),
-	 * `shell.focus(node)` / `shell.focused()`, `shell.native()` (Tern renders natively),
-	 * `shell.size()` (terminal cells, reactive) and `shell.host` (driver: capabilities, images,
-	 * title, notifications; `host.replayHistory()` rebuilds terminal scrollback).
+	 * `shell.focus(node)` / `shell.focused()`, `shell.size()` (terminal cells, reactive), and
+	 * `shell.host` (terminal driver; `host.replayHistory()` rebuilds terminal scrollback).
 	 * Rendering is reactive: there is no render request; changing a signal repaints.
 	 *
 	 * Slots the interactive mode owns (do not `set` them): `composer`, `status`, `jobs`, `todo`,
@@ -555,8 +537,6 @@ export interface InteractiveModeContext {
 		images?: readonly ImageContent[],
 		richText?: readonly RichTextPart[],
 	): Promise<void>;
-	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
-	drawsFleetReceipts(): boolean;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
 	focusParentSession(): Promise<void>;
 	/** Return the view to the main session (delegates to SessionFocusController.unfocus). */
@@ -724,8 +704,8 @@ export interface InteractiveModeContext {
 	 */
 	present(factory: () => JSXNode, options?: PresentOptions): TranscriptBlock;
 	/**
-	 * Mount command output now while idle or on a Tern surface, or defer it (shown in the
-	 * `deferredCommand` slot) until the active agent turn ends so a growing live block cannot
+	 * Mount command output now while idle, or defer it (shown in the `deferredCommand` slot) until
+	 * the active agent turn ends so a growing live block cannot
 	 * push duplicate rows into terminal scrollback. The block is settled when mounted unless `live`
 	 * (output that still changes: settle it with `shell.transcript.settle` once final).
 	 */
@@ -771,7 +751,7 @@ export interface InteractiveModeContext {
 	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock;
 	/** What `block` shows (assistant reply, tool call, exec run, message), undefined for static blocks. */
 	transcriptEntry(block: TranscriptBlock): TranscriptEntry | undefined;
-	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */
+	/** Show session information in a focused transient overlay; `context` adds a context-window meter. */
 	showSessionInfo(info: string, context?: ContextUsage): void;
 	/** Mount command output deferred by {@link presentCommandOutput}. */
 	flushPendingCommandOutput(): void;
@@ -1101,18 +1081,6 @@ export interface InteractiveModeContext {
 	cancelAsk(): boolean;
 	/** Vim for a dialog's text box (start mode, clipboard registers) while `tui.vimMode` is on. */
 	dialogVim(): DialogVim | undefined;
-	/** The composer talks to a `/btw` note (Tern): plain drafts go to its topic as follow-ups. */
-	readonly isBtwFocused: boolean;
-	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
-	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
-	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
-	readonly tangentFocus: string | undefined;
-	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
-	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
-	/** Esc while the composer talks to a tangent: back to Main; false when it talks to none. */
-	handleTangentEscape(): boolean;
-	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
-	dispatchTangent(work: string, start: number): TanDispatch;
 	handleBtwBranchKey(): Promise<boolean>;
 	canBranchBtw(): boolean;
 	handlesBtwBranchKey(): boolean;
@@ -1122,8 +1090,6 @@ export interface InteractiveModeContext {
 	handleBtwFollowUpKey(): boolean;
 	/** The inject key (`app.btw.inject`, Alt+I): steer the main session with the completed /btw answer's `<inject>` block (`btw.inject`). */
 	handleBtwInjectKey(): boolean;
-	/** The fold key (`app.btw.fold`, Alt+S): minimize the newest /btw note or open it again. */
-	handleBtwFoldKey(): boolean;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,
@@ -1140,19 +1106,17 @@ export interface InteractiveModeContext {
 	/**
 	 * Show a read-only command report outside the transcript: in the `report` slot above the
 	 * composer (a full-screen page when taller, and always in fullscreen mode) in text
-	 * mode, a `/usage`-style sheet natively. `body` builds the report's content (runs once, in the
+	 * mode. `body` builds the report's content (runs once, in the
 	 * report's root). Replaces the report already shown.
 	 */
 	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void;
-	/** The jobs sheet (the jobs pill's), on job `selected` when it lists it. */
+	/** The jobs sheet, on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
-	/** On a native host with the tray: open the Tape (the fleet over time); false elsewhere. */
-	openFleetTape(): boolean;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */
 	dismissCommandReport(): boolean;
 	/**
 	 * Screen rows a report above the editor may take: all of them but the editor and the chrome
-	 * under it, none in fullscreen mode; undefined natively.
+	 * under it, none in fullscreen mode; undefined when the report slot is unavailable.
 	 */
 	commandReportRows(): number | undefined;
 	cycleThinkingLevel(): void;

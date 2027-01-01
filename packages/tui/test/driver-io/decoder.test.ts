@@ -219,34 +219,6 @@ describe("InputDecoder: every family, byte by byte", () => {
 		]);
 	});
 
-	it("surfaces TSP messages (APC and ConPTY OSC) with params and the raw body", () => {
-		const { bytes, events } = setup();
-		bytes('\x1b_tsp;e;{"ev":"theme","dark":true}\x1b\\');
-		bytes('\x1b]877;tsp;r;{"r":"hello","v":1}\x07');
-		bytes("\x1b_tsp;b;id=abc;c=1;m=1;QUJD\x1b\\");
-		expect(events).toEqual([
-			{ type: "tsp", verb: "e", params: {}, body: '{"ev":"theme","dark":true}' },
-			{ type: "tsp", verb: "r", params: {}, body: '{"r":"hello","v":1}' },
-			{ type: "tsp", verb: "b", params: { id: "abc", c: "1", m: "1" }, body: "QUJD" },
-		]);
-	});
-
-	it.each([
-		["stalled tail starting with a space", '\x1b_tsp;;{"ev":"error","msg":"unknown surface', 200, ' s:1"}\x1b\\x'],
-		[
-			"tail after the string watchdog expires",
-			'\x1b_tsp;e;{"ev":"error","msg":"unknow',
-			5000,
-			'surface s:1"}\x1b\\x',
-		],
-	])("drops a malformed TSP reply (%s) and keeps the next key", (_name, head, ms, tail) => {
-		const { clock, decoder, keys } = setup();
-		decoder.process(head);
-		clock.advance(ms);
-		decoder.process(tail);
-		expect(keys()).toEqual(["x"]);
-	});
-
 	it("routes every probe reply to its owner and never to input", () => {
 		const { bytes, events, replies } = setup();
 		const table: [string, TerminalReply][] = [
@@ -354,15 +326,12 @@ describe("InputDecoder: win32-input-mode records", () => {
 	});
 
 	it("reassembles escape sequences relayed one record per byte, across reads", () => {
-		const { decoder, keys, events, clock } = win32();
+		const { decoder, keys, clock } = win32();
 		for (const ch of relay("\x1b[1;3A")) decoder.process(ch);
-		decoder.process(relay('\x1b]877;tsp;e;{"a":1}\x07'));
+		decoder.process(relay("\x1b_Gi=31;OK\x1b\\"));
 		decoder.process(relay("\x1b"));
 		clock.advance(100);
 		expect(keys()).toEqual(["alt+up", "escape"]);
-		expect(events.filter(event => event.type === "tsp")).toEqual([
-			{ type: "tsp", verb: "e", params: {}, body: '{"a":1}' },
-		]);
 	});
 
 	it("treats record-encoded paste markers as framing", () => {

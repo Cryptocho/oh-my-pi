@@ -39,7 +39,6 @@ describe("tui.codeFrame setting", () => {
 		});
 		term = createModeTerminal({ columns: 100, rows: 24 });
 		mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, term.frame);
-		vi.spyOn(mode.shell, "native").mockImplementation(() => false);
 	});
 
 	afterEach(async () => {

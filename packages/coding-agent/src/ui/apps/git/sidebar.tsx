@@ -15,7 +15,7 @@ import "../../styles/apps/git/sidebar";
 import { KIND_LETTER, KIND_TONE } from "../../styles/apps/git/sidebar";
 import { entryKey, itemKey, type SectionArea, SUMMARY_LIMIT, type SidebarModel } from "./sidebar-model";
 import type { FileEntry } from "./tree";
-import { ActionButton, IconButton, QuietButton, segmentedVariant } from "../../overlays/panels/common";
+import { ActionButton, IconButton, QuietButton } from "../../overlays/panels/common";
 
 /** A text field at rest: its value (or the dim placeholder); a click starts editing it. */
 function FieldText(props: {
@@ -50,7 +50,6 @@ function StyleToggle(props: { readonly model: SidebarModel; readonly onInteract?
 			]}
 			active={props.model.viewStyle}
 			role="omp.app.seg"
-			variant={segmentedVariant}
 			onSelect={item => {
 				if (props.model.pickItem(item, false)) props.onInteract?.();
 			}}

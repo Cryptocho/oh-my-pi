@@ -96,10 +96,7 @@ describe("Windows relay acquisition", () => {
 describe("browser prelude relay guidance", () => {
 	const ENV_KEYS = [
 		"PI_BROWSER_RELAY",
-		"PI_BROWSER_TERN",
 		"PI_BROWSER_CMUX",
-		"TERN_PANE_SOCKET",
-		"TERN_PANE",
 		"CMUX_SOCKET_PATH",
 		// Inherited from an interactive omp when the tests run from its bash tool.
 		"PI_TERMINAL_OWNER_PID",
@@ -147,12 +144,6 @@ describe("browser prelude relay guidance", () => {
 			},
 			{
 				settings: {},
-				env: { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "1" },
-				kind: "tern",
-				says: "omp's own Tern picture-in-picture instead",
-			},
-			{
-				settings: {},
 				env: { CMUX_SOCKET_PATH: "/tmp/cmux.sock" },
 				kind: "cmux",
 				says: "omp's own cmux browser surface instead",
@@ -173,13 +164,11 @@ describe("browser prelude relay guidance", () => {
 describe("resolveBrowserKind in a subagent", () => {
 	const subagent = (settings: Record<string, unknown>, taskDepth = 1) => sessionWith(settings, taskDepth);
 	const pane = {
-		TERN_PANE_SOCKET: "/tmp/tern.sock",
-		TERN_PANE: "1",
 		CMUX_SOCKET_PATH: "/tmp/cmux.sock",
 		PI_BROWSER_WEBKIT: "0",
 	};
 
-	it("skips the relay, Tern and cmux the parent would use for an open without app", async () => {
+	it("skips the relay and cmux the parent would use for an open without app", async () => {
 		expect((await resolveBrowserKind({ action: "open" }, subagent({ "browser.relay": true }), pane)).kind).toBe(
 			"headless",
 		);
@@ -197,8 +186,8 @@ describe("resolveBrowserKind in a subagent", () => {
 		).toBe("connected");
 	});
 
-	it("skips Tern and cmux even when PI_BROWSER_TERN=1 or PI_BROWSER_CMUX=1 forces them for the parent", async () => {
-		const forced = { ...pane, PI_BROWSER_TERN: "1", PI_BROWSER_CMUX: "1" };
+	it("skips cmux even when PI_BROWSER_CMUX=1 forces it for the parent", async () => {
+		const forced = { ...pane, PI_BROWSER_CMUX: "1" };
 		expect((await resolveBrowserKind({ action: "open" }, subagent({}), forced)).kind).toBe("headless");
 		expect(
 			(
@@ -217,11 +206,9 @@ describe("resolveBrowserKind in a subagent", () => {
 		);
 	});
 
-	it("still opens the user's Chrome or Tern when the open asks", async () => {
+	it("still opens the user's Chrome when the open asks", async () => {
 		const session = subagent({ "browser.relay": true });
 		expect((await resolveBrowserKind({ action: "open", app: "relay" }, session, pane)).kind).toBe("relay");
-		expect((await resolveBrowserKind({ action: "open", app: "tern" }, session, pane)).kind).toBe("tern");
-		expect((await resolveBrowserKind({ action: "open", target: "docs" }, session, pane)).kind).toBe("tern");
 		expect(
 			(await resolveBrowserKind({ action: "open", app: "relay" }, session, { ...pane, PI_BROWSER_RELAY: "0" })).kind,
 		).toBe("headless");

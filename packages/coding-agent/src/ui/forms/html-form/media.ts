@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { signal } from "@oh-my-pi/pi-tui";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { FormBlock, HtmlForm } from "../../../tools/html-form/parse";
@@ -46,7 +46,7 @@ type ReadyMedia = Extract<MediaState, { readonly kind: "ready" }>;
 
 /**
  * An inline svg as a standalone document drawn in `theme`: its figure tokens (`var(--fg)` …) resolved
- * ({@link prepareSvg}), since a native host draws the markup as is, and a size from its viewBox when it has none.
+ * ({@link prepareSvg}) and its size taken from the viewBox when it has none.
  * The ask panel and the terminal's streaming ask preview draw form pictures from it.
  */
 export function standaloneSvg(markup: string, theme: Theme): string {

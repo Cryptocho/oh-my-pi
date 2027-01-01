@@ -1,5 +1,5 @@
 import type { AudioContent } from "@oh-my-pi/pi-ai";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
 
 /** An image the draft carries (base64 bytes). */

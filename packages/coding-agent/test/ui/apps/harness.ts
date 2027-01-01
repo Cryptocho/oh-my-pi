@@ -5,8 +5,7 @@
  * imperative steps by label (what the old screen's capture called), raw keys
  * (offered to `onKey` handlers from the focused node up, then to the focused
  * kind's widget) and UI events (bubbling from the node their keypath names).
- * Each stage then compares the described native tree (props the new tree adds
- * are allowed) and the painted rows at every recorded width, cell by cell,
+ * Each stage compares the painted rows at every recorded width, cell by cell,
  * unless the stage is a listed deviation (`../deviations.ts`).
  */
 import * as fs from "node:fs";
@@ -27,13 +26,7 @@ import { paintNode, releasePaintCache, type StaticEnvironment } from "@oh-my-pi/
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { type WidgetContext, widgetFor, widgetState } from "@oh-my-pi/pi-tui/term/widgets";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { captureStage, skipsAt } from "../deviations";
@@ -61,8 +54,6 @@ export interface AppMount {
 	ready?(): Promise<void>;
 	/** Rows painted per width at a fixed height (read per stage); default natural height. */
 	readonly height?: number | (() => number | undefined);
-	/** Skip the native comparison (the old screen described no tree). */
-	readonly rowsOnly?: boolean;
 	/**
 	 * Lay the root out afresh at every recorded width of every stage (the old
 	 * screen rendered each width in turn and its scroll state carried from one
@@ -161,35 +152,10 @@ function createDriver(rootOf: () => UiNode, env: StaticEnvironment): AppDriver {
 	return driver;
 }
 
-/** The first difference between a recorded native tree and the described one (added props allowed), or null. */
-export function nativeDiff(expected: unknown, actual: unknown, at = "$"): string | null {
-	if (Object.is(expected, actual)) return null;
-	const show = (v: unknown) => JSON.stringify(v)?.slice(0, 400);
-	if (typeof expected !== typeof actual || expected === null || actual === null || typeof expected !== "object") {
-		return `${at}: expected ${show(expected)} got ${show(actual)}`;
-	}
-	if (Array.isArray(expected) !== Array.isArray(actual)) return `${at}: array vs object`;
-	if (Array.isArray(expected) && expected.length !== (actual as unknown[]).length) {
-		return `${at}: expected ${expected.length} entries, got ${(actual as unknown[]).length}: ${show(actual)}`;
-	}
-	const additive = at.endsWith(".p");
-	const keys = new Set([...Object.keys(expected as object), ...(additive ? [] : Object.keys(actual as object))]);
-	for (const key of keys) {
-		const diff = nativeDiff(
-			(expected as Record<string, unknown>)[key],
-			(actual as Record<string, unknown>)[key],
-			`${at}.${key}`,
-		);
-		if (diff) return diff;
-	}
-	return null;
-}
-
 /** Result of one stage. */
 export interface StageResult {
 	readonly index: number;
 	readonly label: string;
-	readonly native: string | null;
 	readonly rows: Readonly<Record<string, string | null>>;
 	readonly painted: Readonly<Record<string, readonly string[]>>;
 }
@@ -238,18 +204,14 @@ export async function runAppCase(screen: AppScreen, file: string): Promise<Stage
 				painted[String(width)] = actual;
 				rows[String(width)] = firstCellDiff(expected, actual);
 			}
-			const expectedNative = stageNative(corpusCase, index);
-			const described = mounted.rowsOnly || expectedNative === null ? undefined : describeTree(rootOf(), env);
-			const native = described === undefined ? null : nativeDiff(expectedNative, described);
 			captureStage({
 				screen: screen.dir,
 				file: path.basename(file),
 				index,
 				label: stage.label,
 				rows: painted,
-				native: described,
 			});
-			results.push({ index, label: stage.label, native, rows, painted });
+			results.push({ index, label: stage.label, rows, painted });
 		}
 	} finally {
 		mounted.dispose?.();
@@ -305,13 +267,9 @@ export function appSuite(screen: AppScreen): void {
 			const caseName = path.basename(file).replace(/\.[a-z]+\.json$/, "");
 			test(caseName, async () => {
 				const results = await runAppCase(screen, file);
-				const nativeFailures: string[] = [];
 				const rowFailures: string[] = [];
 				for (const result of results) {
 					const ref = { screen: screen.dir, case: caseName, index: result.index, label: result.label };
-					if (result.native && !skipsAt(ref, "native")) {
-						nativeFailures.push(`[${result.index}] ${result.label}: ${result.native}`);
-					}
 					for (const width in result.rows) {
 						const diff = result.rows[width];
 						if (diff && !skipsAt(ref, "rows", width))
@@ -321,13 +279,9 @@ export function appSuite(screen: AppScreen): void {
 				if (process.env.APPS_SHOW) showFirstFailure(file, results);
 				if (process.env.APPS_REPORT) {
 					const exact = (r: StageResult): boolean => Object.values(r.rows).every(d => !d);
-					const native = results.filter(r => !r.native).length;
 					const rows = results.filter(exact).length;
-					console.log(
-						`${screen.dir}/${caseName}: native ${native}/${results.length}, rows ${rows}/${results.length}`,
-					);
+					console.log(`${screen.dir}/${caseName}: rows ${rows}/${results.length}`);
 				}
-				expect(nativeFailures.slice(0, 5)).toEqual([]);
 				expect(rowFailures.slice(0, 5)).toEqual([]);
 			});
 		}

@@ -76,10 +76,6 @@ class FakeInput implements TerminalInput {
 	disconnect(reason: string): void {
 		for (const listener of this.#disconnect) listener(reason);
 	}
-	readonly tspExpected = false;
-	onHelloSettled(): () => void {
-		return () => {};
-	}
 	setTitle(): void {}
 	setMouse(): void {}
 	refreshAppearance(): void {}
@@ -361,7 +357,7 @@ describe("createTerminalDriver terminal quirks", () => {
 
 	const stallingWrites: [string, (driver: TerminalDriver) => void][] = [
 		["a frame", driver => driver.present({ viewport: ["live"], cursor: null })],
-		["a raw (TSP) write", driver => driver.writeRaw("\x1b_tsp\x1b\\")],
+		["a raw ANSI write", driver => driver.writeRaw("\x1b[?1049h")],
 	];
 	it.each(stallingWrites)("declares a terminal that stopped draining %s for good disconnected", async (_, write) => {
 		vi.useFakeTimers();
@@ -377,57 +373,6 @@ describe("createTerminalDriver terminal quirks", () => {
 			expect(reasons).toEqual([]);
 			vi.advanceTimersByTime(2_000);
 			expect(reasons).toEqual(["output stalled"]);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("declares a terminal stalled when deferOutput holds output below the 64 MiB threshold without progress", async () => {
-		vi.useFakeTimers();
-		try {
-			const pending = 2 * 1024 * 1024;
-			const { driver } = await setup({}, { pending: () => pending, onDrain: () => {} });
-
-			const reasons: string[] = [];
-			driver.onDisconnect(reason => reasons.push(reason));
-			expect(driver.deferOutput?.(() => {})).toBe(true);
-			vi.advanceTimersByTime(59_000);
-			expect(reasons).toEqual([]);
-			vi.advanceTimersByTime(2_000);
-			expect(reasons).toEqual(["output stalled"]);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("keeps waiting while a deferred terminal makes progress and resumes on drain", async () => {
-		vi.useFakeTimers();
-		try {
-			let pending = 2 * 1024 * 1024;
-			let drain: (() => void) | undefined;
-			const { driver } = await setup(
-				{},
-				{
-					pending: () => pending,
-					onDrain: cb => {
-						drain = cb;
-					},
-				},
-			);
-
-			const reasons: string[] = [];
-			let resumed = 0;
-			driver.onDisconnect(reason => reasons.push(reason));
-			expect(driver.deferOutput?.(() => resumed++)).toBe(true);
-			vi.advanceTimersByTime(40_000);
-			pending -= 256 * 1024;
-			vi.advanceTimersByTime(40_000);
-			expect(reasons).toEqual([]);
-			pending = 0;
-			drain?.();
-			expect(resumed).toBe(1);
-			vi.advanceTimersByTime(120_000);
-			expect(reasons).toEqual([]);
 		} finally {
 			vi.useRealTimers();
 		}

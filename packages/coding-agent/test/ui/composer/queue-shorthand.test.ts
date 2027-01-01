@@ -1,26 +1,19 @@
 /**
  * The yield-queue shorthand in the composer: the terminal's `Queueing` header
- * line, the list markers' accent, and Tern's inline prefix.
+ * line and the list markers' accent.
  */
-import { afterEach, describe, expect, test } from "bun:test";
-import { setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
+import { describe, expect, test } from "bun:test";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { Composer } from "../../../src/ui/composer";
 import { attachQueueShorthand } from "../../../src/ui/composer/queue-shorthand";
 import { inTerminal, useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 
 useTruecolorTheme();
-afterEach(() => setNativeRenderingForTest(false));
 
 function shorthand(text?: string): Composer {
 	const composer = new Composer({ text });
 	attachQueueShorthand(composer, () => "➤");
 	return composer;
-}
-
-/** The decorations the field describes to a Tern terminal. */
-function nativeDecor(composer: Composer): unknown {
-	const props = composer.field.props();
-	return "decor" in props ? props.decor : undefined;
 }
 
 describe("queue shorthand in the terminal", () => {
@@ -51,26 +44,12 @@ describe("queue shorthand in the terminal", () => {
 			expect(term.screen().join("\n")).not.toContain("Queueing");
 		}));
 
-	test("accents the markers of a sequential list body, not of nested lines", () =>
-		inTerminal(() => {
+	test("accents top-level sequential markers, not nested lines", () =>
+		inTerminal(mount => {
 			const composer = shorthand("=>\n1. first\n   1. nested\n2. second");
-			expect(nativeDecor(composer)).toEqual([
-				{ from: 0, to: 2, s: "dim" },
-				{ from: 3, to: 5, s: "accent" },
-				{ from: 25, to: 27, s: "accent" },
-			]);
-			composer.setText("=>\n1. first\n3. third");
-			expect(nativeDecor(composer)).toEqual([{ from: 0, to: 2, s: "dim" }]);
+			const screen = mount(composer).screen().join("\n");
+			expect(screen).toContain(currentTheme().fg("accent", "1."));
+			expect(screen).toContain(currentTheme().fg("accent", "2."));
+			expect(screen).not.toContain(currentTheme().fg("accent", "nested"));
 		}));
-});
-
-test("in Tern the body continues on the prefix's line, the prefix dimmed", () => {
-	setNativeRenderingForTest(true);
-	return inTerminal(mount => {
-		const composer = shorthand();
-		mount(composer).type("-> add");
-		expect(composer.text()).toBe("-> add");
-		expect(composer.cursor()).toBe(6);
-		expect(nativeDecor(composer)).toEqual([{ from: 0, to: 2, s: "dim" }]);
-	});
 });

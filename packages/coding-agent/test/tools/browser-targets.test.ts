@@ -22,28 +22,11 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { getBrowserRelayInstallRegistryFile } from "@oh-my-pi/pi-utils/dirs";
 import { rejectionOf } from "../helpers/rejection";
-import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
-
-const PANE = 3;
-
-const BLOCKS = [
-	{ block: 5, url: "https://docs.example/a", title: "Docs A", owner: null, shown: false, driven: false },
-	{ block: 6, url: "https://docs.example/b", title: "Docs B", owner: PANE, shown: true, driven: true },
-	{ block: 7, url: "https://docs.example/c", title: "Docs C", owner: null, shown: true, driven: false },
-];
 
 // PI_CONFIG_DIR is cleared too, so a mocked home holds the relay's files.
-const ENV_KEYS = [
-	"TERN_PANE_SOCKET",
-	"TERN_PANE",
-	"PI_BROWSER_TERN",
-	"PI_BROWSER_RELAY",
-	"PI_PANEL_RELAY_URL",
-	"PI_CONFIG_DIR",
-];
+const ENV_KEYS = ["PI_BROWSER_RELAY", "PI_PANEL_RELAY_URL", "PI_CONFIG_DIR"];
 let savedEnv: Map<string, string | undefined>;
 
-let daemon: FakeDaemon | undefined;
 let relay: RelayServer | undefined;
 let extension: WebSocket | undefined;
 const opened: string[] = [];
@@ -55,8 +38,6 @@ beforeEach(() => {
 
 afterEach(async () => {
 	for (const name of opened.splice(0)) await tabSupervisor.releaseTab(name, { kill: false }).catch(() => undefined);
-	await daemon?.close();
-	daemon = undefined;
 	extension?.close();
 	extension = undefined;
 	relay?.stop();
@@ -67,29 +48,6 @@ afterEach(async () => {
 	}
 	mock.restore();
 });
-
-/** A Tern window listing `blocks`, able to host an adoption of any of them. */
-async function startWindow(blocks: readonly Record<string, unknown>[]): Promise<FakeDaemon> {
-	daemon = await startFakeDaemon((op): FakeAnswer => {
-		switch (op.op) {
-			case "blocks":
-				return { ok: { blocks } };
-			case "events":
-				return { ok: { events: [], next: 40, dropped: 0 } };
-			case "state": {
-				const { url, title } = blocks.find(entry => entry.block === op.block) ?? {};
-				return { ok: { url, title, loading: false, shown: true, width: 800, height: 600 } };
-			}
-			case "eval":
-				return { ok: { value: { value: [] } } };
-			default:
-				return { ok: {} };
-		}
-	});
-	process.env.TERN_PANE_SOCKET = daemon.socketPath;
-	process.env.TERN_PANE = String(PANE);
-	return daemon;
-}
 
 function session(settings: Record<string, unknown> = {}): ToolSession {
 	return {
@@ -114,43 +72,10 @@ async function invoke(tool: ToolSession, parameters: Record<string, unknown>) {
 	return { text, value };
 }
 
-describe("browser targets in Tern", () => {
-	it("lists the window's browser blocks and names the omp tab holding an adopted one", async () => {
-		await startWindow(BLOCKS);
-		const tool = session();
-		opened.push("docs");
-		await invoke(tool, { action: "open", name: "docs", timeout: 5, target: "Docs C" });
-		const { text, value } = await invoke(tool, { action: "targets", timeout: 5 });
-		expect(value).toEqual([
-			{ target: "5", title: "Docs A", url: "https://docs.example/a", shown: false, docked: true, driven: false },
-			{ target: "6", title: "Docs B", url: "https://docs.example/b", shown: true, docked: false, driven: true },
-			{
-				target: "7",
-				title: "Docs C",
-				url: "https://docs.example/c",
-				shown: true,
-				docked: true,
-				driven: false,
-				tab: "docs",
-			},
-		]);
-		expect(text).toStartWith("Tern browser blocks (adopt one with target set to its id):\n");
-		expect(text).toContain('- 5 "Docs A" https://docs.example/a (docked, not on screen)');
-		expect(text).toContain('- 7 "Docs C" https://docs.example/c (docked, on screen, driven by omp tab "docs")');
-	});
-
-	it("omits shown and driven an older Tern does not report", async () => {
-		await startWindow([{ block: 6, url: "https://docs.example/b", title: "Docs B", owner: PANE }]);
-		const { text, value } = await invoke(session(), { action: "targets", timeout: 5 });
-		expect(value).toStrictEqual([{ target: "6", title: "Docs B", url: "https://docs.example/b", docked: false }]);
-		expect(text).toContain("update Tern to adopt the user's own");
-	});
-});
-
 describe("browser targets elsewhere", () => {
-	it("explains that targets exist only inside Tern, with the relay, or at a CDP endpoint", async () => {
+	it("explains that targets exist with the relay or at a CDP endpoint", async () => {
 		const failure = await invoke(session(), { action: "targets", timeout: 5 }).catch((error: unknown) => error);
-		expect(String(failure)).toContain("targets exist only inside a Tern pane");
+		expect(String(failure)).toContain("targets exist with the omp relay");
 		expect(String(failure)).toContain("at a CDP endpoint");
 	});
 

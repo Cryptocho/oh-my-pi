@@ -153,8 +153,8 @@ export interface ExtensionUISelectOption {
 	label: string;
 	description?: string;
 	/**
-	 * Icon before the label (`file`, `lock`, `eye`): Tern draws its icon of that name, the terminal the
-	 * symbol preset's `icon.<name>` glyph. A name either lacks is left out there.
+	 * Icon before the label (`file`, `lock`, `eye`), drawn with the symbol preset's
+	 * `icon.<name>` glyph. A name the preset does not define is omitted.
 	 */
 	icon?: string;
 }
@@ -1172,8 +1172,7 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	onSession?: (event: ToolSessionEvent, ctx: ExtensionContext) => void | Promise<void>;
 
 	/**
-	 * Custom rendering for tool call display: pi-tui nodes (drawn in the terminal and in Tern) or a
-	 * rows object (drawn in the terminal; Tern shows the generic tool card). `undefined` draws
+	 * Custom rendering for tool call display: pi-tui nodes or a rows object. `undefined` draws
 	 * nothing for the call; a throw is reported and the generic card shows.
 	 *
 	 * At runtime `options` also answers the {@link Theme} API, so renderers

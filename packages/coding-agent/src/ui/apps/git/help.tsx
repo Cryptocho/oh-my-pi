@@ -79,18 +79,16 @@ export function closesGitHelp(key: KeyEvent): boolean {
 }
 
 /**
- * The sheet's `overlay` attributes: Tern's large titled sheet, or in terminal
- * rows the bare help text over four fifths of the `columns`.
+ * The sheet's overlay attributes: a centered help panel over four fifths of
+ * the terminal width.
  */
-export function gitHelpSheet(native: boolean, columns: Accessor<number>): SheetAttributes {
-	return native
-		? { anchor: "center", size: "lg", modal: true, role: "omp.overlay.hotkeys", head: "Keyboard shortcuts" }
-		: {
-				anchor: "center",
-				modal: true,
-				role: "omp.sheet.bare",
-				term: () => ({ width: Math.floor(columns() * 0.8) }),
-			};
+export function gitHelpSheet(columns: Accessor<number>): SheetAttributes {
+	return {
+		anchor: "center",
+		modal: true,
+		role: "omp.sheet.bare",
+		term: () => ({ width: Math.floor(columns() * 0.8) }),
+	};
 }
 
 /** Props of {@link GitHelp}. */

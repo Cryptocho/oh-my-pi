@@ -91,7 +91,7 @@ export class TranscriptReplica {
 			return value;
 		};
 		const target: ReplayTarget = {
-			shell: { transcript, native: mode.shell.native },
+			shell: { transcript },
 			pendingTools: new Map(),
 			get viewSession() {
 				return mode.viewSession;
@@ -174,7 +174,7 @@ export class TranscriptReplica {
 
 	/** Whether `turn` shows anything (reactive): an interrupted turn with no output does not. */
 	visible(turn: ReplicaTurn): boolean {
-		return turn.blocks.some(block => block.native().some(showsAnything));
+		return turn.blocks.some(block => showsAnything(block.node));
 	}
 
 	/** Retire every block. */

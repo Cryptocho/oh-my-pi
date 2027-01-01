@@ -20,12 +20,11 @@ import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import { batch, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
-import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
 import {
 	providerAccessOff,
 	providerDisplayName,
@@ -1600,10 +1599,6 @@ export class ModelHubState {
 			this.#manageAccess();
 			return;
 		}
-		if (id === "f7") {
-			this.#pickProviderIcon();
-			return;
-		}
 		if (rolesView && (id === "ctrl+left" || id === "ctrl+right")) {
 			this.#switchPreset(id === "ctrl+left" ? -1 : 1);
 			return;
@@ -1927,23 +1922,6 @@ export class ModelHubState {
 		if (url) this.callbacks.onManageAccess?.(url);
 	}
 
-	/**
-	 * The provider whose icon the hub can set now: the open provider scope, in
-	 * Tern only, when Tern has no logo for it (or the user already set one, so
-	 * it can be changed back).
-	 */
-	iconProviderId(): string | undefined {
-		const entry = this.activeEntry();
-		const providerId = entry.kind === "provider" ? entry.providerId : undefined;
-		if (!providerId || !this.callbacks.onPickProviderIcon || !nativeRendering()) return undefined;
-		return ternLogo(providerId) && configuredProviderIconValue(providerId) === undefined ? undefined : providerId;
-	}
-
-	#pickProviderIcon(): void {
-		const providerId = this.iconProviderId();
-		if (providerId) this.callbacks.onPickProviderIcon?.(providerId);
-	}
-
 	#requestLogin(entry: SidebarEntry): void {
 		if (entry.providerId && entry.oauth) this.callbacks.onLoginRequest?.(entry.providerId);
 	}
@@ -2154,9 +2132,6 @@ export class ModelHubState {
 				return;
 			case "manage":
 				this.#manageAccess();
-				return;
-			case "icon":
-				this.#pickProviderIcon();
 				return;
 		}
 	}

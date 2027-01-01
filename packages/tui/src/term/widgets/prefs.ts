@@ -1,6 +1,6 @@
 /**
- * `prefs` input: what a Tern terminal's settings window does with keys and
- * the pointer, as the events it sends. The program owns every value
+ * `prefs` input: how the terminal settings widget handles keys and the
+ * pointer, as semantic events. The program owns every value
  * (`focus`, `editing`, the rows); the widget only reports intent:
  *
  * - ↑/↓ (PgUp/PgDn by section, Home/End) move the row focus: `select` row.

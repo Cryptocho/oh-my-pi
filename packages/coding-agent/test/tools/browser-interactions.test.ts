@@ -20,7 +20,7 @@ import {
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { normalizeSelectOptions } from "@oh-my-pi/pi-coding-agent/tools/browser/select-options";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
+import { WEBKIT_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/page-kit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
@@ -31,8 +31,8 @@ const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const SHORTCUT = process.platform === "darwin" ? "Meta" : "Control";
 const comboHtml = `<!doctype html><textarea id="area">hello world</textarea><input id="field"><input id="paste">
 <iframe id="inner" srcdoc='<!doctype html><textarea id="deep">nested text</textarea>'></iframe>`;
-// Page code that installs the Tern page kit, which is plain page script, so its aim points are checked on the page.
-const INSTALL_TERN_KIT = `await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});`;
+// Page code that installs the WebKit page kit, which is plain page script, so its aim points are checked on the page.
+const INSTALL_WEBKIT_KIT = `await tab.evaluate(${JSON.stringify(`(function () {\n${WEBKIT_KIT_SOURCE}\n})()`)});`;
 let tempDir = "";
 let uploadPath = "";
 
@@ -54,7 +54,6 @@ function makeSession(): ToolSession {
 			"browser.enabled": true,
 			"browser.headless": true,
 			"browser.cmux": false,
-			"browser.tern": false,
 			"tools.maxTimeout": 0,
 		}),
 	};
@@ -327,14 +326,14 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser interaction parity", () => {
-	test("clicks and drags a wrapped link on its visible fragment, not its paragraph, on puppeteer and Tern", async () => {
+	test("clicks and drags a wrapped link on its visible fragment, not its paragraph, on puppeteer and WebKit", async () => {
 		const wrappedHtml = `<!doctype html><p id="para" style="width:33ch;font:16px/20px monospace;margin:0">aaaaaaaaaaaaaaaaaaaaaaa <a id="link" href="#">wrapped link</a> bbbbbbbbbbbbbbbbbbbbbbbbbbbb</p>
 <script>window.clicked = []; document.addEventListener("click", event => { clicked.push(event.target.id); event.preventDefault(); });</script>`;
 		const code = `const fragments = await tab.evaluate(() => document.querySelector("#link").getClientRects().length);
 await tab.click("#link");
-${INSTALL_TERN_KIT}
+${INSTALL_WEBKIT_KIT}
 const ternHit = await tab.evaluate(async () => {
-	const target = await globalThis.__ompTernKit.target({ engine: "css", query: "#link" }, "click");
+	const target = await globalThis.__ompWebKitKit.target({ engine: "css", query: "#link" }, "click");
 	return target.ok ? document.elementFromPoint(target.x, target.y)?.id : target.reason;
 });
 const clicked = await tab.evaluate(() => window.clicked);
@@ -352,7 +351,7 @@ return { fragments, clicked, ternHit, dragStarts: await tab.evaluate(() => windo
 		});
 	}, 30_000);
 
-	test("clicks a shadow button through its own slotted content, still refusing a real overlay, on puppeteer and Tern", async () => {
+	test("clicks a shadow button through its own slotted content, still refusing a real overlay, on puppeteer and WebKit", async () => {
 		// The slotted icon fills the button's centre, so the hit test lands on light-DOM content the button renders.
 		const slottedHtml = `<!doctype html><slot-button id="open"><span style="display:inline-flex;width:40px;height:40px">x</span></slot-button>
 <slot-button id="covered"><span style="display:inline-flex;width:40px;height:40px">x</span></slot-button>
@@ -369,21 +368,21 @@ document.addEventListener("click", event => clicked.push(event.composedPath().fi
 </script>`;
 		const code = `const open = await tab.click("pierce/#open-inner").then(() => "clicked", error => error.message);
 const covered = await tab.click("pierce/#covered-inner").then(() => "clicked", error => error.message);
-${INSTALL_TERN_KIT}
-const tern = await tab.evaluate(async () => {
+${INSTALL_WEBKIT_KIT}
+const webkit = await tab.evaluate(async () => {
 	const aim = async query => {
-		const target = await globalThis.__ompTernKit.target({ engine: "pierce", query }, "click");
+		const target = await globalThis.__ompWebKitKit.target({ engine: "pierce", query }, "click");
 		return target.ok ? "ok" : target.detail;
 	};
 	return { open: await aim("#open-inner"), covered: await aim("#covered-inner") };
 });
-return { open, covered, clicked: await tab.evaluate(() => window.clicked), tern };`;
+return { open, covered, clicked: await tab.evaluate(() => window.clicked), webkit };`;
 		expect(await runInTab(slottedHtml, code)).toEqual({
 			open: "clicked",
 			covered:
 				'tab.click("pierce/#covered-inner") blocked: covered by <div#overlay>; pass { waitUnobscured: ms } to wait for it to clear',
 			clicked: ["open-inner"],
-			tern: { open: "ok", covered: "<div#overlay>" },
+			webkit: { open: "ok", covered: "<div#overlay>" },
 		});
 	}, 30_000);
 
@@ -459,7 +458,7 @@ return { refused, name: await tab.value("#name"), code: await tab.value("#code")
 		});
 	}, 40_000);
 
-	test("refuses keys and drags aimed at a control a modal dialog covers, on puppeteer and Tern", async () => {
+	test("refuses keys and drags aimed at a control a modal dialog covers, on puppeteer and WebKit", async () => {
 		// The dialog's button takes focus when it opens; a key meant for the field behind it activated that button.
 		// Without a modal dialog keys keep going where focus goes: a field under a banner, a board under a HUD, a
 		// field whose focus handler opens a picker over it. A drag to an element off screen does not scroll its start away.
@@ -477,11 +476,11 @@ for (const type of ["keydown", "click", "input", "mousedown", "dragstart"]) docu
 document.querySelector("#date").addEventListener("focus", () => { document.querySelector("#pop").hidden = false; document.querySelector("#popin").focus(); });
 </script>`;
 		const code = `const attempt = action => action().then(() => "sent", error => error.message);
-${INSTALL_TERN_KIT}
+${INSTALL_WEBKIT_KIT}
 const aim = (query, actions) => tab.evaluate(async (query, actions) => {
 	const aims = {};
 	for (const action of actions) {
-		const target = await globalThis.__ompTernKit.target({ engine: "css", query }, action);
+		const target = await globalThis.__ompWebKitKit.target({ engine: "css", query }, action);
 		aims[action] = target.ok ? "ok" : target.detail;
 	}
 	return aims;
@@ -495,7 +494,7 @@ const banner = {
 	board: await attempt(() => tab.press("ArrowLeft", { selector: "#board" })),
 	picker: await attempt(() => tab.type("#date", "abc")),
 	picked: await tab.value("#popin"),
-	tern: { under: await aim("#under", ["fill", "press"]), board: await aim("#board", ["press"]), date: await aim("#date", ["type"]) },
+	webkit: { under: await aim("#under", ["fill", "press"]), board: await aim("#board", ["press"]), date: await aim("#date", ["type"]) },
 };
 await tab.evaluate(() => document.activeElement.blur());
 const beforePress = await tab.evaluate(() => scrollY);
@@ -524,8 +523,8 @@ const refused = {
 	framePress: await attempt(() => frame.press("Enter", { selector: "#deep" })),
 	drag: await attempt(() => tab.drag("#src", "#dst")),
 };
-const tern = await aim("#name", ["fill", "type", "press"]);
-return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), tern };`;
+const webkit = await aim("#name", ["fill", "type", "press"]);
+return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), webkit };`;
 		const modal = '<dialog#modal> saying "Stay signed in"; its buttons: "Stay signed in"';
 		const framed = '<dialog#framed> saying "OK"; its buttons: "OK"';
 		expect(await runInTab(modalHtml, code, 30)).toEqual({
@@ -537,7 +536,7 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 				board: "sent",
 				picker: "sent",
 				picked: "abc",
-				tern: { under: { fill: "ok", press: "ok" }, board: { press: "ok" }, date: { type: "ok" } },
+				webkit: { under: { fill: "ok", press: "ok" }, board: { press: "ok" }, date: { type: "ok" } },
 			},
 			offscreenPressScrolled: false,
 			farDrag: "sent",
@@ -553,7 +552,7 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 			drag: `tab.drag() from "#src" blocked: covered by ${modal}`,
 			received: [],
 			name: "",
-			tern: { fill: modal, type: modal, press: modal },
+			webkit: { fill: modal, type: modal, press: modal },
 		});
 	});
 
@@ -731,8 +730,8 @@ const afterReset = await tab.value("#jump");
 await tab.evaluate(() => resetSwap());
 const swapped = await tab.select("#swap", { value: "b" });
 await tab.evaluate(() => resetSwap());
-${INSTALL_TERN_KIT}
-const ternSwapped = await tab.evaluate(() => globalThis.__ompTernKit.select({ engine: "css", query: "#swap" }, [{ value: "b" }]));
+${INSTALL_WEBKIT_KIT}
+const webkitSwapped = await tab.evaluate(() => globalThis.__ompWebKitKit.select({ engine: "css", query: "#swap" }, [{ value: "b" }]));
 const explicitLabel = await tab.select("#size", { label: "Large" });
 const explicitValue = await tab.select("#size", { value: "Large" });
 const firstIndex = await tab.select("#country", { index: 0 });
@@ -748,7 +747,7 @@ const valueDoesNotMatchLabel = await tab.select("#size", { value: "Extra large" 
 const missingIndex = await handle.select({ index: 99 }).then(() => "selected", error => error.message);
 const invalidOnMissing = await tab.select("#missing", { label: 1 }).then(() => "selected", error => error.message);
 return {
-	byLabel, afterLabel, byValue, handleByLabel, afterHandle, valueWins, cleared, afterCleared, firstOnSingle, handleFirstOnSingle, afterFirst, noMatch, handleNoMatch, afterNoMatch, multiple, reset, handleReset, afterReset, swapped, ternSwapped,
+	byLabel, afterLabel, byValue, handleByLabel, afterHandle, valueWins, cleared, afterCleared, firstOnSingle, handleFirstOnSingle, afterFirst, noMatch, handleNoMatch, afterNoMatch, multiple, reset, handleReset, afterReset, swapped, webkitSwapped,
 	explicitLabel, explicitValue, firstIndex, laterIndex, mixed, fullLabel, invalid, valueDoesNotMatchLabel, missingIndex, invalidOnMissing,
 	afterInvalid: await tab.value("#country"), afterInvalidValue: await tab.value("#size"),
 	eventsBefore, eventsAfter: await tab.evaluate(() => window.selectEvents),
@@ -787,7 +786,7 @@ return {
 				handleReset: jump,
 				afterReset: "",
 				swapped: z,
-				ternSwapped: z,
+				webkitSwapped: z,
 				explicitLabel: large,
 				explicitValue: extraLarge,
 				firstIndex: choose,
@@ -858,9 +857,9 @@ return {
 
 			const ternSelect = (selector: string, options: unknown[], coercePrimitives = false) =>
 				cmux.evaluate<unknown, []>(
-					`globalThis.__ompTernKit.select(${JSON.stringify({ engine: "css", query: selector })}, ${JSON.stringify(normalizeSelectOptions(options, { coercePrimitives }))})`,
+					`globalThis.__ompWebKitKit.select(${JSON.stringify({ engine: "css", query: selector })}, ${JSON.stringify(normalizeSelectOptions(options, { coercePrimitives }))})`,
 				);
-			await cmux.evaluate(`(function () {\n${TERN_KIT_SOURCE}\n})()`);
+			await cmux.evaluate(`(function () {\n${WEBKIT_KIT_SOURCE}\n})()`);
 			for (const [selector, options, expected] of [
 				["#size", [{ label: "Large" }], large],
 				["#size", [{ value: "Large" }], extraLarge],

@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
 import { signal } from "@oh-my-pi/pi-tui";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
-import { registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { KittyTerminal } from "kitty-vt-wasm";
 import { memoryHost } from "../helpers/ttui1";
 

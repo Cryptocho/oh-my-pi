@@ -213,8 +213,6 @@ Live dictation decodes per utterance. On 6 clips, with "Mr." normalised to "mist
 
 The loudness gate measured volume, not speech. A quiet microphone or music in the room broke utterances into sub-second pieces that decoded as stray words.
 
-In Tern, click the microphone beside Send, speak when **Recording · Stop** appears, then click Stop to finish the draft. This button never submits automatically. Keyboard dictation still follows `stt.submitTrigger`.
-
 ## Integration notes
 
 - Local tiny inference for title, memory, or judgment workloads is selected with a `local/<model-id>` role assignment. An unset `tiny` role stays on its online default; an unset `memory` role follows the effective `tiny` role and can therefore become local when `tiny` is local. Unset `speech` and `dictation` roles use their own built-in priority lists, whose first candidates are local.

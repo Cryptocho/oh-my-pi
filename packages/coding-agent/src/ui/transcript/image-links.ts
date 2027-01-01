@@ -1,12 +1,12 @@
 /**
  * Link targets of transcript images: the file an image opens when its
- * `[Image: …]` placeholder (or its undrawable fallback) is a link. An image
- * read from a file opens that file; any other (pasted, tool-produced) opens a
- * blob copy of its bytes the host writes once, the store that backs composer
+ * `[Image: …]` placeholder (or its undrawable fallback) is a link. Pasted or
+ * tool-produced images open a blob copy of their bytes, written once to the
+ * host store that backs composer
  * chips. Looks ask only when the terminal draws links, so a terminal without
  * them never writes blobs.
  */
-import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
@@ -56,9 +56,8 @@ export function setImageBlobWriter(next: ImageBlobWriter): () => void {
 }
 
 /**
- * The file the image registered as `blob` opens: `source` when it was read
- * from one, else a blob copy written through the host. Undefined when neither
- * exists (no writer, unknown blob, a failed write).
+ * The file an image opens: `source` when read from one, else a blob copy of
+ * its bytes written through the host. Undefined when neither is available.
  */
 export function imageLinkTarget(blob: string | undefined, source?: string): string | undefined {
 	if (source) return source;

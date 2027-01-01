@@ -1,4 +1,3 @@
-/** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * Edit (and apply_patch): a file change as its diff.
  *
@@ -14,9 +13,7 @@
  * one framed card (or inline row for a delete or a plain move) per file,
  * with the raw diff text the old renderer drew.
  */
-import { parseCompactDiff } from "@oh-my-pi/pi-tui/text/diff";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { splitMagicSections } from "../../edit/magic-sections";
 import { normalizeEditMode } from "../../edit/settings";
 import {
@@ -36,16 +33,13 @@ import {
 	HL_MOVE_KEYWORD,
 	HL_REM_KEYWORD,
 } from "../../tools/hashline-format";
-import { ErrorText, NoteText } from "./agent-common";
 import type { ToolActivity, ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import {
-	DiagnosticsSection,
 	diagnosticsBadge,
 	displayPath,
 	type FileDiagnostics,
 	fileHref,
-	FileSection,
 	fileNames,
 	pendingLinkPath,
 	statsMeta,
@@ -184,30 +178,6 @@ function magicPayload(args: EditArgs, mode: EditMode | undefined): string | unde
 	return payloadMode(args, mode) === "replace" ? payloadOf(args) : undefined;
 }
 
-interface MagicChange {
-	readonly path: string;
-	change: string;
-	/** The payload's last section (the one that may still stream). */
-	open: boolean;
-}
-
-/** Files of a magic payload in order, sections naming one path merged. */
-function magicChanges(input: string): MagicChange[] {
-	const merged = new Map<string, MagicChange>();
-	const { runs } = splitMagicSections(input);
-	runs.forEach((run, index) => {
-		const change = sanitizeText(run.text).trim();
-		const open = index === runs.length - 1;
-		const file = merged.get(run.path);
-		if (!file) merged.set(run.path, { path: run.path, change, open });
-		else {
-			file.change = [file.change, change].filter(Boolean).join("\n\n");
-			file.open = open;
-		}
-	});
-	return [...merged.values()];
-}
-
 function hashlinePath(raw: string): string {
 	const trimmed = raw.trim();
 	const tag = TYPED_TAG.exec(trimmed)?.index;
@@ -281,8 +251,8 @@ function distinctPaths(paths: readonly (string | undefined)[]): string[] {
 function callFacts(args: EditArgs, state: ToolViewState, liveMode: EditMode | undefined): CallFacts {
 	const magic = magicPayload(args, liveMode);
 	if (magic !== undefined) {
-		const files = magicChanges(magic);
-		return { rawPath: files[0]?.path ?? "", paths: files.map(file => file.path), hasLineEdits: false };
+		const paths = distinctPaths(splitMagicSections(magic).runs.map(run => run.path));
+		return { rawPath: paths[0] ?? "", paths, hasLineEdits: false };
 	}
 	const input = payloadOf(args);
 	let mode = payloadMode(args, liveMode);
@@ -376,11 +346,6 @@ function editHead(facts: HeadFacts): ToolHead {
 	};
 }
 
-/** A file's diff: hunks for Tern, the compact text for the terminal; `stream` while the args still grow it. */
-function DiffNode(props: { readonly diff: string; readonly path: string; readonly stream?: boolean }): JSXNode {
-	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} stream={props.stream} />;
-}
-
 function contextOf(state: ToolViewState, defaultMode: EditMode | undefined): EditContext & { mode?: EditMode } {
 	const context = (state.renderContext ?? {}) as EditContext;
 	const files = context.streamPreview?.files;
@@ -410,34 +375,6 @@ function hasPayload(args: EditArgs, context: EditContext): boolean {
 }
 
 // ─── Call ───────────────────────────────────────────────────────────────────
-
-function magicCallView(input: string, state: ToolViewState, card: EditCard): ToolView {
-	const files = magicChanges(input);
-	const view = (file: MagicChange): JSXNode => (
-		<md role="omp.tool.edit.change" text={file.change} stream={state.isPartial && !state.cancelled && file.open} />
-	);
-	const head = editHead({
-		path: files[0]?.path,
-		files: files.map(file => file.path),
-		added: 0,
-		removed: 0,
-	});
-	const body =
-		files.length === 1
-			? files[0]!.change
-				? view(files[0]!)
-				: undefined
-			: files.map(file => <FileSection path={file.path}>{file.change ? view(file) : undefined}</FileSection>);
-	return {
-		head,
-		body,
-		term: {
-			look: "edit",
-			spinning: !state.argsComplete && !state.cancelled,
-			edit: { cards: [card] } satisfies EditTerm,
-		},
-	};
-}
 
 /** Link targets of a card's path and rename (relative paths resolved against the cwd). */
 function linkPaths(primary: string, rename: string | undefined): NonNullable<EditCard["link"]> {
@@ -523,33 +460,16 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 	}
 
 	const magic = magicPayload(args, context.mode);
-	if (magic !== undefined) return magicCallView(magic, state, card);
-
-	const body: JSXNode[] = [];
 	let head: ToolHead;
-	if (multi) {
+	if (magic !== undefined) {
+		head = editHead({ path: facts.paths[0], files: facts.paths, added: 0, removed: 0 });
+	} else if (multi) {
 		let added = 0;
 		let removed = 0;
 		for (const preview of multi) {
 			const stats = preview.diff ? diffStats(preview.diff) : undefined;
 			added += stats?.added ?? 0;
 			removed += stats?.removed ?? 0;
-			body.push(
-				<FileSection
-					path={preview.path}
-					added={stats?.added}
-					removed={stats?.removed}
-					error={Boolean(preview.error)}
-				>
-					{preview.error ? (
-						<ErrorText message={preview.error} />
-					) : preview.notice ? (
-						<NoteText message={preview.notice} />
-					) : (
-						<DiffNode diff={preview.diff ?? ""} path={preview.path} stream={spinning} />
-					)}
-				</FileSection>,
-			);
 		}
 		const files = multi.length >= facts.paths.length ? multi.map(preview => preview.path) : facts.paths;
 		head = editHead({ op: facts.op, files, added, removed });
@@ -559,19 +479,12 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		const previewDiff = str(args.previewDiff);
 		const diff = str(args.diff);
 		const text = diff ?? str(args.newText) ?? str(args.new_string) ?? str(args.patch);
-		if (previewDiff || (diff && args.op)) {
-			diffText = previewDiff ?? diff ?? "";
-			body.push(<DiffNode diff={diffText} path={facts.rawPath} stream={spinning} />);
-		} else if (text) {
-			body.push(<code text={text} path={facts.rawPath || undefined} />);
-		} else if (context.editDiffPreview) {
+		if (previewDiff || (diff && args.op)) diffText = previewDiff ?? diff;
+		else if (!text && context.editDiffPreview) {
 			const preview = context.editDiffPreview;
-			if (preview.error) body.push(<ErrorText message={preview.error} />);
-			else if (preview.notice) body.push(<NoteText message={preview.notice} />);
-			else if (preview.diff) {
+			if (!preview.error && !preview.notice && preview.diff) {
 				diffText = preview.diff;
 				line = preview.firstChangedLine;
-				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} stream={spinning} />);
 			}
 		}
 		const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
@@ -585,10 +498,8 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			...stats,
 		});
 	}
-	if (facts.applyPatchError) body.push(<ErrorText message={facts.applyPatchError} />);
 	return {
 		head,
-		body: body.length > 0 ? body : undefined,
 		tone: facts.applyPatchError ? "error" : undefined,
 		term: { look: "edit", spinning, edit: { cards: [card] } satisfies EditTerm },
 	};
@@ -602,11 +513,10 @@ interface FileParts {
 	readonly head: HeadFacts & { readonly path: string };
 	readonly isError: boolean;
 	readonly diagnostics?: FileDiagnostics;
-	readonly body: JSXNode[];
 	readonly card: EditCard;
 }
 
-/** One file's result: head facts, native body and terminal card. */
+/** One file's result: head facts and terminal card. */
 function fileParts(
 	result: { readonly content: ToolResult["content"]; readonly details?: FileDetails; readonly isError?: boolean },
 	state: ToolViewState,
@@ -642,7 +552,6 @@ function fileParts(
 	const line =
 		(preview && !preview.error ? preview.firstChangedLine : undefined) ||
 		(details && !failed ? details.firstChangedLine : undefined);
-	const shown = shownPath(detailPath ?? rawPath);
 	const diagnostics = details?.diagnostics as FileDiagnostics | undefined;
 	// The head shows the argument paths but links the files the edit resolved
 	// (a relative argument would otherwise resolve against the process cwd).
@@ -650,26 +559,17 @@ function fileParts(
 	const paths = linkPaths(resolved ?? rawPath, rename === undefined ? undefined : (detailPath ?? rename));
 	const link = line ? { ...paths, line } : paths;
 
-	const body: JSXNode[] = [];
 	const checkoutNotice = details?.checkoutNotice && sanitizeText(details.checkoutNotice);
 	const diffNotice =
 		details && "diffOmitted" in details && details.diffOmitted
 			? "Diff preview omitted: change exceeds the preview limit."
 			: undefined;
-	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
 	if (failed) {
 		const display = details && "displayErrorText" in details ? details.displayErrorText : undefined;
 		errorText =
 			display || (details && "errorText" in details ? details.errorText : "") || resultText(result as ToolResult);
-		if (errorText) body.push(<ErrorText message={errorText} />);
-	} else if (diffText) body.push(<DiffNode diff={diffText} path={detailPath ?? rawPath} />);
-	else if (diffNotice) body.push(<NoteText message={diffNotice} />);
-	else if (preview?.error) body.push(<ErrorText message={preview.error} />);
-	else if (details && op !== "delete" && op !== "create" && !rename)
-		body.push(<NoteText message={`No changes were made${shown ? ` to ${shown}` : ""}.`} />);
-	if (rejected) body.push(<ErrorText message={rejected} />);
-	if (diagnostics) body.push(<DiagnosticsSection diagnostics={diagnostics} />);
+	}
 	const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
 
 	const inline =
@@ -734,7 +634,6 @@ function fileParts(
 		},
 		isError,
 		diagnostics,
-		body,
 		card,
 	};
 }
@@ -756,26 +655,14 @@ function resultView(
 		const cards: EditCard[] = [];
 		const done: string[] = [];
 		let failed = false;
-		const body: JSXNode[] = perFile.map(file => {
+		for (const file of perFile) {
 			const parts = fileParts({ content: [], details: file, isError: file.isError }, state, context);
 			failed ||= parts.isError;
 			added += parts.head.added;
 			removed += parts.head.removed;
 			done.push(parts.head.path);
 			cards.push(parts.card);
-			return (
-				<FileSection
-					path={parts.head.path}
-					added={parts.head.added}
-					removed={parts.head.removed}
-					error={parts.isError}
-				>
-					{parts.body}
-				</FileSection>
-			);
-		});
-		if (pending > 0)
-			body.push(<spinner label={[{ s: "muted", t: `${pending} more file${pending > 1 ? "s" : ""} pending…` }]} />);
+		}
 		return {
 			head: editHead({
 				files: done.length >= argPaths.length ? done : argPaths,
@@ -783,7 +670,6 @@ function resultView(
 				removed,
 				diagnostics: perFile.map(file => file.diagnostics as FileDiagnostics | undefined),
 			}),
-			body,
 			tone: failed ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
 			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending } satisfies EditTerm },
@@ -792,7 +678,6 @@ function resultView(
 	const file = fileParts(result, state, context, args);
 	return {
 		head: editHead({ ...file.head, diagnostics: [file.diagnostics] }),
-		body: file.body.length > 0 ? file.body : undefined,
 		tone: file.isError ? "error" : undefined,
 		term: { look: "edit", spinning: false, edit: { cards: [file.card] } satisfies EditTerm },
 	};

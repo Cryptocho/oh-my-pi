@@ -4,7 +4,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type InternalUrl, VaultProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -16,7 +15,6 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { postProcessToolResult, wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
 import * as pdfRead from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
-import { ternShowsMedia } from "@oh-my-pi/pi-coding-agent/tools/tern-media";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { hasFsCode, removeSyncWithRetries, spillUrl, spillUrlIds } from "@oh-my-pi/pi-utils";
 import * as ar from "@oh-my-pi/pi-utils/ar";
@@ -179,44 +177,6 @@ describe("in-memory range reads keep the requested lines", () => {
 		expect(await readRemote("rows.txt", "1-200")).toMatch(
 			/\[Showing lines 1-\d+ of 200 \(49\.2KB limit\)\. Use :\d+- to continue\]/,
 		);
-	});
-});
-
-// `details.mediaPath` names a file Tern's media viewer shows on a whole read; sidecars and partial reads carry none.
-describe("read mediaPath", () => {
-	it("mirrors Tern's viewer extensions", () => {
-		const shown = ["a.png", "a.JPG", "a.svg", "house.obj", "s.glb", "s.usdz", "doc.pdf", "clip.mov", "a.opus"];
-		for (const name of [...shown, "scene.wrl.gz", "scene.obj.gz"]) expect(ternShowsMedia(`/x/${name}`)).toBe(true);
-		for (const name of ["house.mtl", "a.txt", "a.bmp", "a.mkv", ".png", "png", "a.usdz.gz", "a.gz"]) {
-			expect(ternShowsMedia(`/x/${name}`)).toBe(false);
-		}
-	});
-
-	it("names whole reads of viewable files only", async () => {
-		write("house.obj", "mtllib house.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
-		write("house.mtl", "newmtl brick\nmap_Kd brick.png\n");
-		write("brick.png", PNG);
-		write(
-			"logo.svg",
-			'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7"/></svg>',
-		);
-		const model = createMockModel({ id: "vision" });
-		model.input.push("image");
-		const tool = new ReadTool(
-			session({
-				getSessionFile: () => path.join(dir, "session.jsonl"),
-				getArtifactsDir: () => path.join(dir, "session"),
-				getActiveModel: () => model,
-				getActiveModelString: () => `${model.provider}/${model.id}`,
-			}),
-		);
-		const obj = await tool.execute("call", { path: "house.obj" });
-		expect(obj.content.some(block => block.type === "image")).toBe(false);
-		const viewable = ["house.obj", "brick.png", "logo.svg", "logo.svg:img", "house.obj:raw"];
-		for (const target of [...viewable, "house.mtl", "house.obj:2-3"]) {
-			const expected = viewable.includes(target) ? path.join(dir, target.split(":")[0]) : undefined;
-			expect((await tool.execute("call", { path: target })).details?.mediaPath).toBe(expected);
-		}
 	});
 });
 

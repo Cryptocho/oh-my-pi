@@ -2,13 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
-import { TernTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
+import { WebKitTab } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/tab";
 import {
-	TernSocketClient,
-	type TernTransport,
-	type TernTransportEvents,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
-import { type FakeAnswer, frame, jsonPayload } from "./tern-fake-daemon";
+	WebKitProtocolClient,
+	type WebKitTransport,
+	type WebKitTransportEvents,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/wire";
+import { type FakeAnswer, frame, jsonPayload } from "./browser-protocol-fake-host";
 
 const IMAGE = Buffer.from("captured pixels");
 const SNAPSHOT = {
@@ -20,18 +20,18 @@ const SNAPSHOT = {
 	nodes: [],
 };
 
-class RendererTransport implements TernTransport {
+class RendererTransport implements WebKitTransport {
 	readonly peer = "test renderer";
 	readonly waitsForEvents = false;
 	readonly requests: Record<string, unknown>[] = [];
-	#events: TernTransportEvents | undefined;
+	#events: WebKitTransportEvents | undefined;
 
 	constructor(
-		readonly product: "WebKit" | "Tern",
+		readonly product: "WebKit",
 		readonly answer: (op: Record<string, unknown>) => FakeAnswer | Promise<FakeAnswer>,
 	) {}
 
-	start(events: TernTransportEvents): void {
+	start(events: WebKitTransportEvents): void {
 		this.#events = events;
 		events.open();
 	}
@@ -55,7 +55,7 @@ class RendererTransport implements TernTransport {
 	}
 }
 
-const clients: TernSocketClient[] = [];
+const clients: WebKitProtocolClient[] = [];
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
 	for (const client of clients.splice(0)) client.close();
@@ -84,24 +84,23 @@ function stalling(when: (op: Record<string, unknown>) => boolean): { started: Pr
 }
 
 /** A tab on `block` with a fresh run budget. */
-function tabOn(client: TernSocketClient, block: number, name = "test"): TernTab {
-	const tab = new TernTab({ client, block, name, viewport: { width: 1000, height: 900 } });
+function tabOn(client: WebKitProtocolClient, block: number, name = "test"): WebKitTab {
+	const tab = new WebKitTab({ client, block, name, viewport: { width: 1000, height: 900 } });
 	budget(tab);
 	return tab;
 }
 
 async function createTab(
 	answer: Answer,
-	product: "WebKit" | "Tern" = "WebKit",
-): Promise<{ tab: TernTab; transport: RendererTransport; client: TernSocketClient }> {
-	const transport = new RendererTransport(product, answer);
-	const client = new TernSocketClient({ transport });
+): Promise<{ tab: WebKitTab; transport: RendererTransport; client: WebKitProtocolClient }> {
+	const transport = new RendererTransport("WebKit", answer);
+	const client = new WebKitProtocolClient({ transport });
 	clients.push(client);
 	await client.connect();
 	return { tab: tabOn(client, 7), transport, client };
 }
 
-function budget(tab: TernTab, remainingMs = 80, signal = new AbortController().signal): void {
+function budget(tab: WebKitTab, remainingMs = 80, signal = new AbortController().signal): void {
 	tab.setRunContext({
 		timeoutMs: 45_000,
 		deadline: Date.now() + remainingMs + 1_000,
@@ -116,16 +115,6 @@ describe("WebKit read deadlines and renderer recovery", () => {
 	it("captures natively even when page animation-frame evaluation cannot finish", async () => {
 		const { tab } = await createTab(stalling(op => op.op === "eval").answer);
 		expect(await tab.captureBytes({ format: "png" })).toEqual(IMAGE);
-	});
-
-	it("bounds the whole Tern paint preflight by remaining run time without capturing after timeout", async () => {
-		const { started, answer } = stalling(op => op.op === "eval");
-		const { tab, transport } = await createTab(answer, "Tern");
-		const rejected = tab.captureBytes({ format: "png" }).catch((error: unknown) => error);
-		await started;
-		vi.advanceTimersByTime(80);
-		expect(String(await rejected)).toContain("timed out");
-		expect(transport.requests.some(op => op.op === "capture")).toBe(false);
 	});
 
 	it("shares one screenshot deadline across selector resolution and capture", async () => {

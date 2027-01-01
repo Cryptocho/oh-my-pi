@@ -1,12 +1,12 @@
 /**
  * Widget behaviour: what a focusable kind does with keys, paste and mouse in
- * the terminal backend (what a Tern terminal does natively).
+ * the terminal backend.
  *
- * A widget never mutates the program's state; it emits the UI events a Tern
- * terminal would send (an `editor` emits `edit`, a `list` emits `select`/
- * `activate`, a `button` emits `action`), and the program updates its props.
- * Purely visual state the protocol leaves to the terminal (a list's scroll
- * offset, an editor's preferred column) lives in {@link WidgetContext.state}.
+ * A widget never mutates the program's state; it emits semantic UI events
+ * (an `editor` emits `edit`, a `list` emits `select`/`activate`, a `button`
+ * emits `action`), and the program updates its props. Purely visual state (a
+ * list's scroll offset, an editor's preferred column) lives in
+ * {@link WidgetContext.state}.
  */
 import { bubbleEvent, keypathOf } from "../dispatch";
 import type { MouseEvent } from "../driver/contract";
@@ -17,7 +17,7 @@ import { byRole, type Cell, type Hit } from "./paint";
 
 /** What a widget may do while handling input. */
 export interface WidgetContext {
-	/** Deliver a UI event from `node` (bubbles to the nearest handler, like a Tern event). */
+	/** Deliver a UI event from `node` (bubbles to the nearest handler). */
 	emit(event: UiEvent): void;
 	/** Per-node visual state the terminal owns (scroll offsets, preferred columns); `init` runs once per node. */
 	state<T>(name: string, init: () => T): Signal<T>;
@@ -86,9 +86,8 @@ export function nodeState<T>(node: UiNode, name: string, init: () => T): Signal<
 
 /**
  * The context a widget runs in for the node at the end of `path` (a focus or
- * hit path from a region root). Both backends build it: the terminal one for
- * the keys, pastes and clicks it paints, the native one for the keys and
- * pastes a terminal forwards raw (Tern leaves an `editor` to the program).
+ * hit path from a region root). The terminal backend builds it for the keys,
+ * pastes and clicks it paints.
  */
 export function widgetContext(
 	path: readonly UiNode[],

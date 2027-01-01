@@ -1,8 +1,8 @@
 /**
  * State of the swipe deck: an ask whose form is a `<booldeck>` deck, answered card by card. The top card is
  * swiped right (yes), left (no) or skipped, and the deck moves on to the next card still undecided; up opens a
- * note on it, which goes along with whatever verdict the card gets. Down steps back a card and a pip (Tern)
- * brings any card on top: a card revisited keeps its verdict and note until changed. Once every card is
+ * note on it, which goes along with whatever verdict the card gets. Down steps back a card and a pip brings
+ * any card on top: a card revisited keeps its verdict and note until changed. Once every card is
  * decided the deck shows its tally and Enter sends it.
  */
 import { batch, type KeyEvent, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
@@ -38,9 +38,6 @@ const NOTE_KEYS: Readonly<Record<string, true>> = { up: true, k: true };
 
 /** Keys that step back to the previous card. */
 const BACK_KEYS: Readonly<Record<string, true>> = { down: true, j: true, backspace: true, u: true };
-
-/** The top card's node key in the native deck: a throw from it names its card. */
-const THROWN_CARD = /(?:^|\/)k(\d+)$/;
 
 /** Action id prefix of a pip: `go:<card>` brings that card on top. */
 export const GO_ACT = "go:";
@@ -88,8 +85,6 @@ export class SwipeDeckModel {
 	readonly note = signal<LineState | undefined>(undefined);
 	readonly hidden = signal(false);
 	readonly focused: Signal<boolean>;
-	/** Whether Tern draws the deck: it sits in the transcript there, hiding nothing, so it never hides. */
-	readonly #native: () => boolean;
 	readonly #callbacks: SwipeDeckCallbacks;
 	#done = false;
 
@@ -98,8 +93,6 @@ export class SwipeDeckModel {
 		callbacks: SwipeDeckCallbacks,
 		options: {
 			focused?: boolean;
-			/** Whether Tern draws the deck (reactive); a plain terminal when omitted. */
-			native?: () => boolean;
 		} = {},
 	) {
 		this.form = form;
@@ -107,7 +100,6 @@ export class SwipeDeckModel {
 		this.questions = form.cards.map(cardQuestion);
 		this.verdicts = signal<readonly (Verdict | undefined)[]>(form.cards.map(() => undefined));
 		this.#callbacks = callbacks;
-		this.#native = options.native ?? (() => false);
 		this.focused = signal(options.focused ?? true);
 	}
 
@@ -162,11 +154,10 @@ export class SwipeDeckModel {
 	}
 
 	/**
-	 * Give the top card `verdict` and move on to the next undecided card, saving a note open on it (a pointer
-	 * decides while the keys type into the note); a pointer `thrown` card already flew off, so it does not leave
-	 * again.
+	 * Give the top card `verdict` and move on to the next undecided card, saving a note open on it (a UI action
+	 * decides while the keys type into the note).
 	 */
-	decide(verdict: Verdict, options: { thrown?: boolean } = {}): void {
+	decide(verdict: Verdict): void {
 		const card = untrack(this.current);
 		if (card >= this.cards.length) return;
 		const verdicts = untrack(this.verdicts).with(card, verdict);
@@ -174,7 +165,7 @@ export class SwipeDeckModel {
 			this.saveNote();
 			this.verdicts.set(verdicts);
 			this.current.set(this.#after(verdicts, card));
-			this.leaving.set(options.thrown ? undefined : { card, verdict });
+			this.leaving.set({ card, verdict });
 			this.arriving.set(undefined);
 		});
 	}
@@ -224,7 +215,7 @@ export class SwipeDeckModel {
 		this.note.set(undefined);
 	}
 
-	/** An edit Tern's editor made to the open note. */
+	/** An edit from the open note editor. */
 	edit(edit: TextEdit): void {
 		const line = untrack(this.note);
 		const next = line && applyEdit(line, edit);
@@ -303,7 +294,7 @@ export class SwipeDeckModel {
 		if (key.kind === "release") return false;
 		const keybindings = getKeybindings();
 		if (keybindings.matches(key, "app.ask.hide")) {
-			if (!this.#native()) this.hidden.set(!untrack(this.hidden));
+			this.hidden.set(!untrack(this.hidden));
 			return true;
 		}
 		if (!untrack(this.hidden) && untrack(this.note)) return this.#noteKey(key);
@@ -358,10 +349,10 @@ export class SwipeDeckModel {
 	}
 
 	/**
-	 * A pointer action from node `key` (a key path): a button (`note`, `save-note` and `keep-note` for the note,
-	 * `undo` stepping back), a pip ({@link GO_ACT}), or the top card thrown by the pointer.
+	 * A UI action: a button (`note`, `save-note` and `keep-note` for the note, `undo` stepping back), or a pip
+	 * ({@link GO_ACT}).
 	 */
-	action(act: string, key: string): void {
+	action(act: string): void {
 		this.#callbacks.claimKeys?.();
 		switch (act) {
 			case "note":
@@ -373,10 +364,7 @@ export class SwipeDeckModel {
 			case "yes":
 			case "no":
 			case "skip": {
-				// A throw meant for a card keys have decided since is stale.
-				const thrown = THROWN_CARD.exec(key);
-				if (thrown && Number(thrown[1]) !== untrack(this.current)) return;
-				this.decide(act, { thrown: thrown !== null });
+				this.decide(act);
 				return;
 			}
 			case "undo":

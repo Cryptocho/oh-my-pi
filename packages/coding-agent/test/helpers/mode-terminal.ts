@@ -72,7 +72,7 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 		version: options.version ?? "test",
 		shape: options.settings ? cfgComposerShape.get(options.settings) : "box",
 		quiet: options.settings ? cfgStartupQuiet.get(options.settings) : true,
-		terminal: { driver: memory.options, native: false },
+		terminal: { driver: memory.options },
 	});
 	const screen = (): string[] => {
 		const lines: string[] = [];

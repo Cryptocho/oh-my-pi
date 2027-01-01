@@ -1,15 +1,12 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as tui from "@oh-my-pi/pi-tui";
-import { createRoot, effect, type Host, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, type Host, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
-import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
-
-/** The node Tern receives for a single-node block. */
-const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
+import { Overlays, Shell, Transcript } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 
 /** A transcript attached to a host whose `retired` set marks blocks already in scrollback. */
 function attachedTranscript() {
@@ -20,8 +17,6 @@ function attachedTranscript() {
 		retired: node => retired.has(node),
 		contentInHistory: () => false,
 		replayHistory: () => replays++,
-		redescribe: () => {},
-		renew: () => {},
 	});
 	return { transcript, retired, replays: () => replays };
 }
@@ -71,73 +66,13 @@ describe("Transcript", () => {
 		transcript.clear();
 	});
 
-	it("wraps runs of compact blocks for Tern and packs them in the terminal", () => {
+	it("keeps compact blocks adjacent and separates ordinary blocks", () => {
 		const transcript = new Transcript();
 		const a = transcript.append(() => <text text="a" />);
 		const c1 = transcript.append(() => <text text="c1" />, { compact: () => true });
 		const c2 = transcript.append(() => <text text="c2" />, { compact: () => true });
-		createRoot(() => {
-			const nodes = transcript.nativeNodes();
-			expect(nodes).toHaveLength(2);
-			// Tern gets each block's content, not the terminal's edge-trimming wrapper.
-			expect(nodes[0]).toBe(content(a));
-			expect(nodes[0]!.kind).toBe("text");
-			const run = nodes[1]!;
-			expect(run.kind).toBe("col");
-			expect(run.props()).toMatchObject({ role: "omp.compact", gap: "none" });
-			expect(run.children()).toEqual([content(c1), content(c2)]);
-
-			// The run keeps its wrapper while it grows, and settles with its last member.
-			const c3 = transcript.append(() => <text text="c3" />, { compact: () => true });
-			const grown = transcript.nativeNodes();
-			expect(grown[1]).toBe(run);
-			expect(run.children()).toEqual([content(c1), content(c2), content(c3)]);
-			for (const block of [c1, c2]) transcript.settle(block);
-			transcript.nativeNodes();
-			expect(isSettled(run)).toBe(false);
-			transcript.settle(c3);
-			transcript.nativeNodes();
-			expect(isSettled(run)).toBe(true);
-		});
 		expect(transcript.separator(c1.node, c2.node)).toBe(0);
 		expect(transcript.separator(a.node, c1.node)).toBe(1);
-	});
-
-	it("puts an inline block's children in Tern's main region themselves", () => {
-		const transcript = new Transcript();
-		transcript.append(
-			() => (
-				<col role="omp.welcome.block">
-					<spacer size="sm" />
-					<card role="omp.welcome" />
-					<spacer size="sm" />
-				</col>
-			),
-			{ spacedBelow: true, inline: true },
-		);
-		createRoot(() => {
-			expect(transcript.nativeNodes().map(node => node.kind)).toEqual(["spacer", "card", "spacer"]);
-		});
-	});
-
-	it("keeps rows redrawn by a finished block final for Tern", () => {
-		const transcript = new Transcript();
-		const shown = signal(false);
-		const block = transcript.append(() => () => (shown() ? <text text="Final row" /> : <text text="Before" />));
-		createRoot(() => {
-			transcript.nativeNodes();
-			transcript.settle(block);
-			expect(isSettled(block.node)).toBe(true);
-
-			shown.set(true);
-			const row = transcript.nativeNodes().find(node => {
-				const props = node.props();
-				return "text" in props && props.text === "Final row";
-			});
-			expect(row).toBeDefined();
-			expect(isSettled(row!)).toBe(true);
-		});
-		transcript.clear();
 	});
 
 	it("keeps a reader's ordered snapshot intact across append, insert and removal", () => {
@@ -154,22 +89,6 @@ describe("Transcript", () => {
 		expect(ordered).toEqual([first, last, next]);
 		expect(transcript.blocks()).toEqual([first, next]);
 		transcript.clear();
-	});
-
-	it("leaves a lone compact block bare and follows compactness changes", () => {
-		const transcript = new Transcript();
-		const compact = signal(false);
-		const b1 = transcript.append(() => <text text="b1" />, { compact: () => true });
-		const b2 = transcript.append(() => <text text="b2" />, { compact });
-		createRoot(() => {
-			expect(transcript.nativeNodes()).toEqual([content(b1), content(b2)]);
-			compact.set(true);
-			const [run] = transcript.nativeNodes();
-			expect(run!.children()).toEqual([content(b1), content(b2)]);
-			compact.set(false);
-			expect(transcript.nativeNodes()).toEqual([content(b1), content(b2)]);
-			expect(run!.disposed).toBe(true);
-		});
 	});
 
 	it("rebuilds scrollback once when removed blocks had rows there", () => {
@@ -304,7 +223,7 @@ describe("Shell", () => {
 		const stopHost = vi.fn(() => handedBack.promise);
 		vi.spyOn(tui, "startHost").mockReturnValue(starting.promise);
 		const shell = new Shell();
-		const started = shell.start({ theme: currentTheme, native: false });
+		const started = shell.start({ theme: currentTheme });
 		let stopped = false;
 		const stopping = shell.stop().then(() => {
 			stopped = true;
@@ -337,12 +256,12 @@ describe("Shell", () => {
 	it("a stop issued while a start waits on the previous hand-back stops the new host", async () => {
 		const { driver, flush } = heldTerminal();
 		const shell = new Shell();
-		await shell.start({ theme: currentTheme, native: false, driver });
+		await shell.start({ theme: currentTheme, driver });
 
 		const held = Promise.withResolvers<void>();
 		flush.current = () => held.promise;
 		const first = shell.stop();
-		const restarted = shell.start({ theme: currentTheme, native: false, driver });
+		const restarted = shell.start({ theme: currentTheme, driver });
 		const stopped = shell.stop();
 		flush.current = undefined;
 		held.resolve();
@@ -354,14 +273,14 @@ describe("Shell", () => {
 	it("starts a new host after a hand-back that failed", async () => {
 		const { driver, flush } = heldTerminal();
 		const shell = new Shell();
-		await shell.start({ theme: currentTheme, native: false, driver });
+		await shell.start({ theme: currentTheme, driver });
 
 		flush.current = () => {
 			flush.current = undefined;
 			return Promise.reject(new Error("EPIPE"));
 		};
 		const stopped = shell.stop();
-		const restarted = shell.start({ theme: currentTheme, native: false, driver });
+		const restarted = shell.start({ theme: currentTheme, driver });
 		await expect(stopped).rejects.toThrow("EPIPE");
 		await restarted;
 
@@ -372,14 +291,14 @@ describe("Shell", () => {
 	it("waits for a terminal hand-back that is already in progress", async () => {
 		const { driver, flush } = heldTerminal();
 		const shell = new Shell();
-		await shell.start({ theme: currentTheme, native: false, driver });
+		await shell.start({ theme: currentTheme, driver });
 
 		const held = Promise.withResolvers<void>();
 		flush.current = () => held.promise;
 		const settled: string[] = [];
 		void shell.stop();
 		const stopped = shell.stop().then(() => settled.push("stop"));
-		const restarted = shell.start({ theme: currentTheme, native: false, driver }).then(() => settled.push("start"));
+		const restarted = shell.start({ theme: currentTheme, driver }).then(() => settled.push("start"));
 		await flushMicrotasks();
 		expect(settled).toEqual([]);
 

@@ -4,7 +4,7 @@
  * that gets a chart; {@link lookupTableChart} plans, builds and draws that
  * chart — locally under `always`, through the host's model-backed
  * {@link TableChartPlanner} under `smart` for the tables {@link shouldJudge}
- * picks — and caches it per table source. {@link chartFence} hands Tern the
+ * picks — and caches it per table source. {@link chartFence} hands the Markdown renderer the
  * SVG as an ```svg fence, which it draws in the palette it shows, so a chart
  * follows theme switches like the prose around it.
  */
@@ -227,7 +227,7 @@ function drawChart(analysis: TableAnalysis, plan: ChartPlan, guessed = false): s
 }
 
 /**
- * Chart `svg` as a Markdown ```svg fence, for Tern's `md` node. Its
+ * Chart `svg` as a Markdown ```svg fence for a Markdown renderer. Its
  * figure tokens stay unresolved: the terminal draws the fence as a figure in
  * the palette it shows the prose in, so the chart cannot fall out of step with
  * the page when omp's own idea of the appearance does, and a theme switch

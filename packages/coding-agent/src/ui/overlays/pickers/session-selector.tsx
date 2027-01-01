@@ -14,9 +14,6 @@ import {
 	effect,
 	type JSXNode,
 	type KeyEvent,
-	nativeFeature,
-	nativeRendering,
-	nativeSupports,
 	onCleanup,
 	type Reactive,
 	read,
@@ -25,7 +22,6 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
-import type { OverlayHandle, OverlayOptions } from "../../shell/overlays";
 import { flattenLine, formatBytes, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
@@ -34,7 +30,6 @@ import type { SessionForkTrigger } from "../../../session/session-entries";
 import { type FamilyTreeLeafRow, foldSessionFamilies } from "../../../modes/view-model/overlays/session-families";
 import type { ConversationNode } from "../../../session/conversation-tree";
 import { conversationLeafText, conversationSplitText } from "../../../modes/view-model/overlays/conversation-rows";
-import { SessionGraph, type SessionGraphRow } from "./session-graph";
 import {
 	SessionSearch,
 	type SessionFamilyTreeLoader,
@@ -46,7 +41,7 @@ import { tokenHits } from "../../styles/pickers/common";
 import "../../styles/pickers/sessions";
 import type { SessionsLookTerm } from "../../styles/pickers/sessions";
 import { findNode } from "../../node-tree";
-import { ActionButton, applyEdit } from "../panels/common";
+import { applyEdit } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 import { pickerAge, pickerDate } from "./format";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
@@ -69,14 +64,9 @@ export interface SessionSelectorProps {
 	onDelete?(session: SessionSelectorEntry): Promise<boolean>;
 	onRename?(session: SessionSelectorEntry, title: string): Promise<string | undefined>;
 	onSetPinned?(session: SessionSelectorEntry, pinned: boolean): Promise<void>;
-	/**
-	 * Opens a view above the picker (the shell's overlay stack): where given and Tern draws `el` rows with
-	 * program stylesheets, a family's fork graph opens as a popover over the picker; else it unfolds in the list.
-	 */
-	showOverlay?(view: () => JSXNode, options: OverlayOptions): OverlayHandle;
 	/** Every project's sessions (Tab); absent: no scope switch. */
 	loadAllSessions?(): Promise<SessionListing>;
-	/** Reads the prompts an unfolded family's forks branched with, which name them in its tree and graph. */
+	/** Reads the prompts an unfolded family's forks branched with, which name them in its tree. */
 	readonly loadFamilyTree?: SessionFamilyTreeLoader;
 	/** The complete folder listing replacing the preliminary `sessions` once it settles. */
 	readonly completeSessions?: Promise<readonly SessionSelectorEntry[]>;
@@ -93,13 +83,8 @@ export interface SessionSelectorProps {
 	readonly terminalRows?: Reactive<number>;
 	/** Stretch the terminal frame to `terminalRows`, its key hints pinned at the bottom (the fullscreen picker). */
 	readonly fillHeight?: boolean;
-	/** The picker is the whole program (`omp --resume`): Tern draws it filling the screen, not as a sheet. */
+	/** The picker is the whole program (`omp --resume`): it fills the terminal screen, not a sheet. */
 	readonly standalone?: boolean;
-	/**
-	 * The terminal lays out a `window` of the list and asks for the rest (Tern's `window` feature): Tern gets a
-	 * slice around what is in sight instead of a prefix that grows to the selection.
-	 */
-	readonly windowed?: () => boolean;
 	/** Host lock while a picked session resumes (input is ignored). */
 	readonly locked?: () => boolean;
 	/** Clock of ages (default `Date.now`). */
@@ -116,16 +101,6 @@ const HISTORY_MERGE_DEBOUNCE_MS = 150;
 const HISTORY_MERGE_MIN_QUERY = 2;
 /** Leave most of a frame free for input and painting, even on an all-projects search. */
 const FUZZY_SLICE_MS = 4;
-/** Rows per native window: keeps wire frames under one 64KB APC chunk even over 100k sessions. */
-const NATIVE_WINDOW_STEP = 200;
-/** Move (or grow) the native window before keyboard navigation reaches its edge. */
-const NATIVE_WINDOW_LOOKAHEAD = 40;
-
-/** The rows of the list sent to a native picker: `at … at + count - 1`. */
-interface NativeWindow {
-	at: number;
-	count: number;
-}
 /** Avoid exploding every row into 2 lines on a lone ASCII letter while typing a word. */
 const SINGLE_ASCII = /^[\x00-\x7f]$/;
 
@@ -180,9 +155,6 @@ const FORK_BADGES: Readonly<Record<SessionForkTrigger, string>> = {
 	linked: "Linked",
 };
 
-/** No family unfolds in the list. */
-const NO_FAMILIES: ReadonlySet<string> = new Set();
-
 /** Separates a session's last prompt from its reply on the detail line. */
 const EXCHANGE_SEPARATOR = " → ";
 
@@ -207,15 +179,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const pins = signal<ReadonlySet<string>>(props.pinnedIds ?? new Set());
 	/** Root paths of the automatic-fork families shown as fork trees instead of their newest session. */
 	const openFamilies = signal<ReadonlySet<string>>(new Set());
-	/**
-	 * Tern draws `el` rows with program stylesheets and the picker can open a popover: the list keeps each family
-	 * folded onto its newest session, and the family's fork graph opens over it instead of unfolding into the list.
-	 */
-	const graphMode = computed(() => props.showOverlay !== undefined && nativeSupports("el") && nativeFeature("styles"));
-	/** The fork graph of the selected session's family is open (Tern). */
-	const graphOpen = signal(false);
-	/** The graph row last clicked, by family root: Enter resumes it while its family's graph shows. */
-	const graphPick = signal<{ root: string; path: string } | undefined>(undefined);
 	const scope = signal<"folder" | "all">("folder");
 	const global = signal<readonly SessionSelectorEntry[] | undefined>(undefined);
 	const message = signal<{ kind: "loading" | "error"; text: string } | undefined>(undefined);
@@ -297,7 +260,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			? undefined
 			: foldSessionFamilies(
 					pinnedFirst(all()),
-					graphMode() ? NO_FAMILIES : openFamilies(),
+					openFamilies(),
 					session => pins().has(session.id),
 					props.currentSessionPath,
 					familyTrees(),
@@ -326,47 +289,11 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const late = fuzzy();
 		return pinnedFirst(plan.rank(Array.from(promptExcerpts()?.keys() ?? []), late?.search === plan ? late.rows : []));
 	});
-	const windowed = (): boolean => props.windowed?.() === true;
-	/** A terminal without the `window` feature shows `order` as the whole list: its window stays a prefix. */
-	const nativeWindow = signal<NativeWindow>(
-		{ at: 0, count: NATIVE_WINDOW_STEP },
-		{ equals: (a, b) => a.at === b.at && a.count === b.count },
-	);
-	/** The window centred on rows `from … to - 1`, holding all of them. */
-	const windowAround = (from: number, to: number): NativeWindow => {
-		const count = Math.max(NATIVE_WINDOW_STEP, to - from);
-		const at = Math.floor((from + to - count) / 2);
-		return { at: Math.max(0, Math.min(visible().length - count, at)), count };
-	};
-	/** A fresh window holding row `index`. */
-	const resetWindow = (index: number): void =>
-		nativeWindow.set(
-			windowed()
-				? windowAround(index, index + 1)
-				: { at: 0, count: Math.max(NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1) },
-		);
-	/** Keeps row `index` (the selection) clear of the window's edges, unless an edge is the list's. */
-	const ensureWindow = (index: number): void => {
-		const { at, count } = nativeWindow.peek();
-		if (!windowed()) {
-			if (index >= count - NATIVE_WINDOW_LOOKAHEAD) {
-				nativeWindow.set({
-					at: 0,
-					count: Math.max(count + NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1),
-				});
-			}
-			return;
-		}
-		const nearTop = at > 0 && index < at + NATIVE_WINDOW_LOOKAHEAD;
-		const nearEnd = at + count < visible().length && index >= at + count - NATIVE_WINDOW_LOOKAHEAD;
-		if (nearTop || nearEnd) nativeWindow.set(windowAround(index, index + 1));
-	};
 	const selectedPath = signal<string | null>(null);
 	const pickCurrent = (): void => {
 		const list = visible();
 		const at = props.currentSessionPath ? list.findIndex(s => s.path === props.currentSessionPath) : -1;
 		const index = at >= 0 ? at : 0;
-		resetWindow(index);
 		selectedPath.set(list[index]?.path ?? null);
 	};
 	pickCurrent();
@@ -395,9 +322,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				if (excerpts.size) nextHistory = { query: trimmed, scope: currentScope, excerpts };
 			}
 		}
-		// Fuzzy matches always rank after literal and history matches; skip when the window is already full.
-		const { at, count } = nativeWindow.peek();
-		const needFuzzy = !immediateHistory && plan.literalCount + (nextHistory?.excerpts.size ?? 0) < at + count;
+		// Fuzzy matches rank after literal and history matches; complete them after the history lookup.
+		const needFuzzy = !immediateHistory;
 		if (!needFuzzy) {
 			if (nextHistory) history.set(nextHistory);
 			return;
@@ -446,7 +372,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		// The user picked a row: a late history/fuzzy merge must not reorder the list under it.
 		settleCancelledForSelection = true;
 		cancelSettle();
-		ensureWindow(index);
 		selectedPath.set(target.path);
 	};
 	const move = (delta: number): void => {
@@ -467,7 +392,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			if (!changed) return;
 			settleCancelledForSelection = false;
 			fuzzy.set(undefined);
-			resetWindow(0);
 			scheduleSettle(line.text);
 			// Follow the best result as more matches arrive, unless the user picks a row.
 			if (line.text.trim()) selectedPath.set(null);
@@ -475,9 +399,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		});
 	};
 	const resume = (): void => {
-		const pick = graphShown() ? graphPick() : undefined;
-		const picked = pick?.root === graphRoot() ? all().find(row => row.path === pick?.path) : undefined;
-		const session = picked ?? selected();
+		const session = selected();
 		if (session) props.onSelect(session);
 	};
 	const requestDelete = (): void => {
@@ -506,24 +428,16 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			showError(err);
 		}
 	};
-	/** Whether the selected session's family shows its forks: its graph (Tern) or its unfolded tree. */
-	const familyShown = (root: string): boolean => (graphMode() ? graphOpen() : openFamilies().has(root));
+	/** Whether the selected session's family shows its forks unfolded into the list. */
+	const familyShown = (root: string): boolean => openFamilies().has(root);
 	/**
-	 * Opens or closes the fork graph of the selected session's family (Tern), else unfolds the family into its
-	 * fork tree in the list, or folds it back onto its newest session.
+	 * Unfolds the selected session's family into its fork tree in the list, or folds it back onto its newest session.
 	 */
 	const toggleFamily = (): void => {
 		const view = families();
 		const session = selected();
 		const root = session && view?.familyOf.get(session.path);
 		if (!view || !root) return;
-		if (graphMode()) {
-			batch(() => {
-				graphOpen.set(!graphOpen());
-				graphPick.set(undefined);
-			});
-			return;
-		}
 		const open = new Set(openFamilies());
 		batch(() => {
 			if (open.delete(root)) {
@@ -535,12 +449,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					? -1
 					: visible().findIndex(row => view?.folded.has(row.path) && view.familyOf.get(row.path) === root);
 				if (shown >= 0) {
-					ensureWindow(shown);
 					selectedPath.set(visible()[shown]!.path);
 				}
 			} else {
 				openFamilies.set(open.add(root));
-				ensureWindow(selectedIndex());
 			}
 		});
 	};
@@ -596,10 +508,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			const list = visible();
 			const at = prevSelected ? list.findIndex(row => row.path === prevSelected) : -1;
 			if (at >= 0) {
-				resetWindow(at);
 				selectedPath.set(prevSelected!);
 			} else if (activeQuery) {
-				resetWindow(0);
 				selectedPath.set(null);
 			} else {
 				pickCurrent();
@@ -644,10 +554,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		errorOpen.set(false);
 		const dialog = rename();
 		const keybindings = getKeybindings();
-		if (graphShown()) {
-			onGraphKey(key);
-			return true;
-		}
 		if (dialog) {
 			if (matchesSelectCancel(key, keybindings)) rename.set(undefined);
 			else if (keybindings.matches(key, "tui.input.submit")) void submitRename();
@@ -711,11 +617,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				return true;
 			// The query keeps Ctrl+A / Ctrl+E for its caret; Home and End move through the results.
 			case "home":
-				// Back at the top, a fresh window: drop the rows an End or a long scroll grew it to.
-				batch(() => {
-					resetWindow(0);
-					selectAt(0);
-				});
+				selectAt(0);
 				return true;
 			case "end":
 				selectAt(visible().length - 1);
@@ -852,21 +754,13 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		}
 		return out;
 	});
-	/** The window over the list as it is now: a list that shrank under it (deletes) slides it back. */
-	const slice = structural(() => {
-		const list = visible();
-		const { at, count } = nativeWindow();
-		const from = Math.min(at, Math.max(0, list.length - count));
-		return { at: from, rows: list.slice(from, from + count) };
-	});
-	const nativeRows = structural(() => slice().rows);
 	const items = structural<TspPickerItem[]>(() => {
 		const at = now();
 		const withFolder = showFolder();
 		const pinned = pins();
 		const lookupPassage = passageFor();
 		const view = families();
-		return nativeRows().map(session => {
+		return visible().map(session => {
 			const tree = view?.treeRows.get(session.path);
 			const leaf = tree ? leafText(tree) : undefined;
 			const label = truncateToWidth(leaf?.name ?? sessionLabel(session), TRUNCATE_LENGTHS.LINE);
@@ -928,83 +822,13 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			};
 		});
 	});
-	/** The family whose graph shows (Tern): the selected session's, while the graph is open. */
-	const graphRoot = structural((): string | undefined => {
-		if (!graphMode() || !graphOpen()) return undefined;
-		const focus = selected();
-		return focus ? families()?.familyOf.get(focus.path) : undefined;
-	});
-	/** The fork graph's rows (Tern): the family of {@link graphRoot} unfolded, top to bottom. */
-	const graphRows = structural((): SessionGraphRow[] | undefined => {
-		const root = graphRoot();
-		if (root === undefined) return undefined;
-		// The graph shows the whole family, pinned members in it.
-		const view = foldSessionFamilies(
-			pinnedFirst(all()),
-			new Set([root]),
-			() => false,
-			props.currentSessionPath,
-			familyTrees(),
-		);
-		const at = now();
-		return view.rows.flatMap((row): SessionGraphRow[] => {
-			const shape = view.shapes.get(row.path);
-			if (!shape || view.familyOf.get(row.path) !== root) return [];
-			const badge =
-				row.forkTrigger && row.parentSessionPath !== undefined ? { badge: FORK_BADGES[row.forkTrigger] } : {};
-			const session = {
-				id: row.id,
-				path: row.path,
-				shape,
-				...badge,
-				age: pickerAge(row.modified.getTime(), at),
-				current: row.path === props.currentSessionPath,
-			};
-			const tree = view.treeRows.get(row.path);
-			if (!tree) {
-				// The session tree, until the family's conversation tree is read: each row's own last exchange.
-				const parent = row.parentSessionPath === undefined ? undefined : byPath()(row.parentSessionPath);
-				const prompt = row.lastPrompt && parent?.lastPrompt !== row.lastPrompt ? line(row.lastPrompt) : undefined;
-				const reply = row.lastReply ? `→ ${line(row.lastReply)}` : undefined;
-				const detail = [prompt, reply].filter(Boolean).join(" ");
-				return [
-					{
-						...session,
-						title: truncateToWidth(sessionLabel(row), TRUNCATE_LENGTHS.LINE),
-						...(detail ? { detail } : {}),
-					},
-				];
-			}
-			const leaf = leafText(tree);
-			return [
-				...tree.splits.map(({ split, shape: splitShape }, index): SessionGraphRow => {
-					const text = conversationSplitText(split);
-					return {
-						id: `${row.id}:split${index}`,
-						path: `${row.path}#split${index}`,
-						split: true,
-						shape: splitShape,
-						title: text.label,
-						...(text.detail ? { detail: text.detail } : {}),
-						age: "",
-						current: false,
-					};
-				}),
-				{ ...session, title: truncateToWidth(leaf.name, TRUNCATE_LENGTHS.LINE), detail: leaf.detail },
-			];
-		});
-	});
-	/**
-	 * Reads the conversation trees of the families now unfolded (the list's, or the graph's family in Tern), again
-	 * when a family gains members; until one arrives its rows show the session tree.
-	 */
+	/** Reads the conversation trees of the families now unfolded, again when a family gains members. */
 	/** The member set last requested per family root: only that request's tree is kept. */
 	const latestTrees = new Map<string, string>();
 	effect(() => {
 		const load = props.loadFamilyTree;
 		const view = families();
-		// A native list without the graph draws no split rows: it keeps the session tree.
-		const roots = graphMode() ? [graphRoot()] : nativeRendering() ? [] : [...openFamilies()];
+		const roots = [...openFamilies()];
 		if (!load || !view) return;
 		untrack(() => {
 			for (const root of roots) {
@@ -1030,95 +854,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			}
 		});
 	});
-	const graphShown = computed(() => graphRoot() !== undefined);
-	/** The graph row drawn selected: the one last picked in this family, else the family's row in the list. */
-	const graphSelected = (): string | undefined => {
-		const pick = graphPick();
-		return pick?.root === graphRoot() ? pick?.path : selected()?.path;
-	};
-	const closeGraph = (): void =>
-		batch(() => {
-			graphOpen.set(false);
-			graphPick.set(undefined);
-		});
-	/** Keys of the graph view: ↑/↓ walk the family's sessions, Enter resumes one, Esc or the toggle goes back. */
-	const onGraphKey = (key: KeyEvent): void => {
-		const keybindings = getKeybindings();
-		if (keybindings.matches(key, "app.session.family") || matchesAppInterrupt(key, keybindings)) {
-			closeGraph();
-			return;
-		}
-		const id = selectKeyId(key, keybindings);
-		if (id === "enter") resume();
-		else if (id === "ctrl+c") (props.onExit ?? props.onCancel)();
-		else if (id === "up" || id === "down") {
-			const rows = (graphRows() ?? []).filter(row => !row.split);
-			const root = graphRoot();
-			if (!rows.length || root === undefined) return;
-			const at = rows.findIndex(row => row.path === graphSelected());
-			const next = Math.max(0, Math.min(rows.length - 1, at + (id === "up" ? -1 : 1)));
-			graphPick.set({ root, path: rows[next]!.path });
-		}
-	};
-	/**
-	 * The fork graph of the selected session's family, a popover over the picker (Tern). The picker keeps the
-	 * keyboard: its key handler walks the graph while it shows.
-	 */
-	const graphView = (): JSXNode => (
-		<overlay
-			key="session-forks"
-			anchor="center"
-			size="lg"
-			modal
-			role="omp.overlay.sessions.graph"
-			head={() => {
-				const focus = selected();
-				return focus ? `Forks of “${sessionLabel(focus)}”` : "Forks";
-			}}
-			actions={{ outside: "back" }}
-			onAction={act => {
-				if (act === "back") closeGraph();
-				else if (act === "resume" && !props.locked?.()) resume();
-			}}
-		>
-			<SessionGraph
-				rows={() => graphRows() ?? []}
-				selected={graphSelected}
-				onPick={(path, activate) => {
-					const root = graphRoot();
-					if (props.locked?.() || root === undefined) return;
-					graphPick.set({ root, path });
-					if (activate) resume();
-				}}
-			/>
-			<row key="graph-actions" gap="sm" justify="end">
-				<ActionButton id="back" label="Back" keys={actionKbd("app.session.family", "alt+e")} />
-				<ActionButton id="resume" label="Resume" keys={confirmKbd()} tone="accent" />
-			</row>
-		</overlay>
-	);
-	// The graph's popover lives in the shell's overlay stack, opened and closed as the graph shows.
-	let popover: OverlayHandle | undefined;
-	const dropPopover = (): void => {
-		const open = popover;
-		popover = undefined;
-		open?.close();
-	};
-	effect(() => {
-		const shown = graphShown();
-		untrack(() => {
-			if (!shown) dropPopover();
-			else
-				popover ??= props.showOverlay?.(graphView, {
-					focus: false,
-					onClose: () => {
-						popover = undefined;
-						closeGraph();
-					},
-				});
-		});
-	});
-	onCleanup(dropPopover);
+
 	/**
 	 * A folded family's detail: how many branches it holds and when the newest moved (`6 branches · latest 1m
 	 * ago`). The row stands for the family; Enter resumes that newest branch.
@@ -1131,7 +867,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const text = `${hidden + 1} branches · latest ${age === "now" ? "just now" : `${age} ago`}`;
 		return { text, hits: [], spans: [{ t: text }] };
 	};
-	const order = structural(() => nativeRows().map(row => row.path));
+	const order = structural(() => visible().map(row => row.path));
 	const hits = structural((): Record<string, [number, number][]> | undefined => {
 		const tokens = matches()?.tokens;
 		if (!tokens) return undefined;
@@ -1144,8 +880,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return out;
 	});
 	/** The family toggle's name for the family rooted at `root`. */
-	const familyLabel = (root: string): string =>
-		graphMode() ? (familyShown(root) ? "Hide graph" : "Show graph") : familyShown(root) ? "Fold forks" : "Show forks";
+	const familyLabel = (root: string): string => (familyShown(root) ? "Fold forks" : "Show forks");
 	const actions = (): TspPickerAction[] => {
 		const out = [pickerAction("resume", "Resume", confirmKbd(), { primary: true })];
 		const [deleteKey] = getKeybindings().keysFor("app.session.delete");
@@ -1393,8 +1128,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				hits={hits}
 				selected={() => selected()?.path ?? null}
 				total={() => all().length}
-				window={() => (windowed() ? { at: slice().at, size: visible().length } : undefined)}
-				onRange={(from, to) => nativeWindow.set(windowAround(from, to))}
 				actions={actions}
 				state={state}
 				message={() => (state() !== "ready" ? message()?.text : undefined)}

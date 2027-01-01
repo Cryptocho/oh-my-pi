@@ -104,6 +104,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "./async-job-delivery";
+import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import {
 	canUseRemoteCompaction,
@@ -222,20 +223,67 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
  */
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 
-/** A delivered job report is output, not an instruction; expose it only to SnapCompact serialization. */
+/** Archive only delivered text, not the live instruction or private fields in details.
+ * Use the recorded source order to bound splits: job output can itself contain headings. */
+function snapcompactReports(message: CustomMessage): string[] {
+	const { content, details } = message;
+	const text =
+		typeof content === "string" ? content : content.map(block => (block.type === "text" ? block.text : "")).join("");
+	if (!text.startsWith("<system-notice>\n")) return [text];
+	const result = message.customType === ASYNC_RESULT_MESSAGE_TYPE;
+	let body = text.slice("<system-notice>\n".length).replace(/\n<\/system-notice>\s*$/, "");
+	if (result) {
+		body = body
+			.replace(/^\d+ background jobs have completed\. Resume your work using the results below\.\n+/, "")
+			.replace(/^(Background job [\s\S]*? has completed\.)[ \n]Resume your work using the result below\.\n/, "$1\n");
+	}
+	const sources = isRecord(details) ? (result ? details.jobs : details.reports) : undefined;
+	if (!Array.isArray(sources) || sources.length === 0) return [body];
+	const reports: string[] = [];
+	let start = 0;
+	for (const [i, source] of sources.entries()) {
+		const next = sources[i + 1];
+		let end = body.length;
+		if (i + 1 < sources.length) {
+			if (!isRecord(next)) return [body];
+			const id = result ? next.jobId : next.id;
+			if (typeof id !== "string") return [body];
+			const label = result ? "── Job" : next.type === "service" ? "Supervised process" : "Background job";
+			end = body.indexOf(`\n${label} ${id} `, start);
+			if (end < 0) return [body];
+		}
+		let report = body.slice(start, end).trimEnd();
+		if (result && isRecord(source)) {
+			const status = source.status;
+			if (status === "completed" || status === "failed" || status === "cancelled") {
+				const exit = typeof source.exitCode === "number" ? `, exit ${source.exitCode}` : "";
+				report = `[${status}${exit}] ${report}`;
+			}
+		}
+		reports.push(report);
+		start = end + 1;
+	}
+	return reports;
+}
+
+/** Project each report as standalone output so it gets its own head/tail allowance without changing live notices. */
 function convertForSnapcompact(messages: AgentMessage[]): Message[] {
-	for (let i = 0; i < messages.length; i++) {
+	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (message.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) continue;
+		if (message.role !== "custom") continue;
+		if (message.customType !== ASYNC_RESULT_MESSAGE_TYPE && message.customType !== ASYNC_NOTIFY_MESSAGE_TYPE)
+			continue;
 		if (message.excludeFromContext || !isCustomMessageContent(message.content)) continue;
-		messages[i] = {
+		const reports = snapcompactReports(message).map((text): Message => ({
 			role: "toolResult",
+			// Never pair a report with (or overwrite) a real call in the same archive.
 			toolCallId: crypto.randomUUID(),
-			toolName: ASYNC_RESULT_MESSAGE_TYPE,
-			content: typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
+			toolName: message.customType,
+			content: [{ type: "text", text }],
 			isError: false,
 			timestamp: message.timestamp,
-		};
+		}));
+		messages.splice(i, 1, ...reports);
 	}
 	return convertToLlm(messages);
 }
@@ -828,6 +876,8 @@ export class SessionMaintenance {
 	#pendingThresholdSelfCheckOrdinal: number | undefined;
 	#pendingThresholdSelfCheckGeneration = -1;
 	#thresholdSelfCheckCancelledOrdinal: number | undefined;
+	/** The current session/model/settings have not yet recovered from a failed threshold pass. */
+	#failedThresholdPassKey: string | undefined;
 	/**
 	 * Live tool-loop contexts parked after mid-turn maintenance hit a no-progress
 	 * dead end. Membership suppresses the repeated rescue + warning while no cut
@@ -1686,6 +1736,7 @@ export class SessionMaintenance {
 	#idleShakeConfig(contextTokens: number): ShakeConfig {
 		return {
 			...AGGRESSIVE_SHAKE_CONFIG,
+			protectUnread: true,
 			targetTokens: this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
 			minSavings: Math.ceil(contextTokens * IDLE_SHAKE_MIN_SAVINGS_RATIO),
 		};
@@ -1799,7 +1850,7 @@ export class SessionMaintenance {
 		if (!isCurrent()) return false;
 		try {
 			const result = await this.shake("elide", {
-				config: DEFAULT_SHAKE_CONFIG,
+				config: { ...DEFAULT_SHAKE_CONFIG, protectUnread: true },
 				requireArtifact: true,
 				isCurrent,
 				toolResultsOnly: true,
@@ -3000,6 +3051,12 @@ export class SessionMaintenance {
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
+		if (this.#thresholdPassFailed(contextWindow)) {
+			if (contextTokens > Math.floor(resolveThresholdTokens(contextWindow, settings) * COMPACTION_RECOVERY_BAND)) {
+				return;
+			}
+			this.#failedThresholdPassKey = undefined;
+		}
 		if (this.#usesExperimentalContextManagement()) {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
 			return;
@@ -3184,12 +3241,13 @@ export class SessionMaintenance {
 	 * `threshold + lead`, clamped to keep {@link SPECULATION_LEAD_MIN_TOKENS}
 	 * of headroom below the window. A provider overflow inside the band is
 	 * recovered by the existing overflow path (compact + retry). Never defers
-	 * for local-first method orders (shake/snapcompact are instant) or when
-	 * async compaction is disabled.
+	 * for local-first method orders (shake/snapcompact are instant), when async
+	 * compaction is disabled, or after a threshold pass failed.
 	 */
 	deferThresholdCompactionToSpeculation(contextTokens: number, contextWindow: number): boolean {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return false;
 		const settings = this.#compactionSettings;
+		if (this.#thresholdPassFailed(contextWindow)) return false;
 		if (this.#usesExperimentalContextManagement()) return false;
 		if (!this.#allowsSpeculation(settings)) return false;
 		if (this.isCompacting || this.isBackgroundCompacting) return false;
@@ -3684,10 +3742,39 @@ export class SessionMaintenance {
 		this.#coldCompactionSuppressed = undefined;
 	}
 
-	/** Reset transient model-switch and cancellation state after a session or branch switch. */
+	/** Reset transient model-switch, cancellation, and failed-threshold state after a session or branch switch. */
 	resetColdCompactionState(): void {
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
+		this.#failedThresholdPassKey = undefined;
+	}
+
+	#thresholdPassKey(contextWindow: number): string {
+		const settings = this.#compactionSettings;
+		const model = this.#model;
+		return JSON.stringify([
+			this.#host.sessionManager.getSessionId(),
+			model?.provider,
+			model?.id,
+			contextWindow,
+			resolveThresholdTokens(contextWindow, settings),
+			resolveCompactionMethodOrder(settings.methodOrder),
+		]);
+	}
+
+	#thresholdPassFailed(contextWindow: number): boolean {
+		return this.#failedThresholdPassKey === this.#thresholdPassKey(contextWindow);
+	}
+
+	#recordThresholdPassFailure(triggerContextTokens?: number): boolean {
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		const contextTokens = compactionContextTokens(triggerContextTokens ?? 0, this.#estimateStoredContextTokens());
+		if (contextWindow <= 0 || !shouldCompact(contextTokens, contextWindow, this.#compactionSettings)) {
+			this.#failedThresholdPassKey = undefined;
+			return false;
+		}
+		this.#failedThresholdPassKey = this.#thresholdPassKey(contextWindow);
+		return true;
 	}
 
 	/** Cancel any pending cold-resume or model-switch compaction for the next user turn. */
@@ -5876,7 +5963,8 @@ export class SessionMaintenance {
 	 *
 	 * Tier 1 — `shake("elide")` reaches INSIDE that tail: heavy tool-result /
 	 * block content is offloaded to one `local://N.log` spill behind a recoverable
-	 * placeholder. Skipped when this pass already ran a shake (`skipElide`).
+	 * placeholder. This final dead-end rescue deliberately reaches past the normal
+	 * automatic shake's unread guard; it runs even after a `shake` method spared that tail.
 	 * Tier 2 — `dropImages()`: the manual `/shake images` remedy, automated.
 	 * Image blocks are stripped from the branch; unlike elided text they are NOT
 	 * artifact-recoverable, so this tier only runs once elide has failed the
@@ -5890,7 +5978,7 @@ export class SessionMaintenance {
 	 */
 	async #rescueCompactionDeadEnd(
 		signal: AbortSignal,
-		options: { skipElide: boolean; hasProgress: () => boolean; pendingTokens?: number },
+		options: { hasProgress: () => boolean; pendingTokens?: number },
 	): Promise<boolean> {
 		if (signal.aborted) return false;
 		// Tier 0 — a snapcompact pass whose just-written frame archive is itself
@@ -5908,31 +5996,29 @@ export class SessionMaintenance {
 		let elided = 0;
 		let elidedTokens = 0;
 		let elideSink = "placeholders";
-		if (!options.skipElide) {
-			try {
-				const result = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
-				elided = countShakenItems(result);
-				elidedTokens = result.tokensFreed;
-				if (result.artifactId) elideSink = "an artifact";
-				if (elided > 0) {
-					// The elide pass rewrote history; re-anchor the in-flight snapshot
-					// so the caller's headroom/retry-fit re-test measures the shaken
-					// context.
-					this.#host.rebaseAfterCompaction();
-				}
-			} catch (error) {
-				logger.warn("Dead-end shake rescue failed", {
-					error: error instanceof Error ? error.message : String(error),
-				});
+		try {
+			const result = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
+			elided = countShakenItems(result);
+			elidedTokens = result.tokensFreed;
+			if (result.artifactId) elideSink = "an artifact";
+			if (elided > 0) {
+				// The elide pass rewrote history; re-anchor the in-flight snapshot
+				// so the caller's headroom/retry-fit re-test measures the shaken
+				// context.
+				this.#host.rebaseAfterCompaction();
 			}
-			if (elided > 0 && options.hasProgress()) {
-				this.#host.emitNotice(
-					"info",
-					`Compaction dead-end recovery: ${this.#describeElideRescue(elided, elidedTokens, elideSink)} so maintenance could make progress.`,
-					"compaction",
-				);
-				return true;
-			}
+		} catch (error) {
+			logger.warn("Dead-end shake rescue failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		if (elided > 0 && options.hasProgress()) {
+			this.#host.emitNotice(
+				"info",
+				`Compaction dead-end recovery: ${this.#describeElideRescue(elided, elidedTokens, elideSink)} so maintenance could make progress.`,
+				"compaction",
+			);
+			return true;
 		}
 		if (signal.aborted) return false;
 		let imagesDropped = 0;
@@ -6756,8 +6842,6 @@ export class SessionMaintenance {
 			detachPostCommit?: boolean;
 			/** Index to resume from after an earlier preferred method failed. */
 			methodIndex?: number;
-			/** A preceding shake already rewrote history before this fallback attempt. */
-			fallbackFromShake?: boolean;
 			/**
 			 * This call services an explicit model-requested rollover
 			 * (`new_context`): it bypasses the Auto-Compact toggle, and never
@@ -6888,9 +6972,14 @@ export class SessionMaintenance {
 		}
 
 		if (!method) {
-			return startIndex > 0 && reason === "threshold"
-				? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION
-				: COMPACTION_CHECK_NONE;
+			if (
+				startIndex > 0 &&
+				reason === "threshold" &&
+				this.#recordThresholdPassFailure(options.triggerContextTokens)
+			) {
+				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			}
+			return COMPACTION_CHECK_NONE;
 		}
 		// The selected method is runnable, so this is an actual threshold pass
 		// rather than a promotion, unavailable-method, or fixed-context no-op.
@@ -6950,13 +7039,11 @@ export class SessionMaintenance {
 		const armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
-		const fallbackFromShake = options.fallbackFromShake === true;
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		const tryNextMethod = () =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
 				methodIndex: methodIndex + 1,
-				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
 
@@ -7062,7 +7149,6 @@ export class SessionMaintenance {
 					shouldAutoContinue,
 					terminalTextAnswer,
 					suppressContinuation,
-					fallbackFromShake,
 					idleTrigger: options.idleTrigger,
 					fallbackFromMethod: options.fallbackFromMethod,
 					detachPostCommit: options.detachPostCommit === true,
@@ -7123,9 +7209,8 @@ export class SessionMaintenance {
 				// and fall through to the normal compaction body when it does (writing
 				// a compaction entry anchors the stale billed usage so the
 				// auto-continue re-check cannot re-trip and loop the warning — issue
-				// #4786). `skipElide` when we already fell through from a shake
-				// method (it tried and found nothing); skip entirely on the idle timer
-				// (it re-checks usage on its own cadence).
+				// #4786). Skip entirely on the idle timer (it re-checks usage on its
+				// own cadence).
 				let rescueRewroteHistory = false;
 				// A snapcompact CompactionEntry is invisible to both rescue tiers
 				// below (they only inspect message entries) and to prepareCompaction
@@ -7155,7 +7240,6 @@ export class SessionMaintenance {
 					}
 					if (!frameRescueCreatedHeadroom) {
 						await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
-							skipElide: fallbackFromShake,
 							pendingTokens,
 							hasProgress: () => {
 								// Only reached when a tier actually freed something, so the
@@ -7249,6 +7333,9 @@ export class SessionMaintenance {
 						: noProgressDeadEnd
 							? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION
 							: COMPACTION_CHECK_NONE;
+					if (noProgressDeadEnd && reason === "threshold") {
+						this.#recordThresholdPassFailure(options.triggerContextTokens);
+					}
 					return rescueRewroteHistory ? { ...base, historyRewritten: true } : base;
 				}
 			}
@@ -7794,7 +7881,10 @@ export class SessionMaintenance {
 				if (laterUsable) {
 					return await tryNextMethod();
 				}
-				return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
+				if (reason === "threshold" && this.#recordThresholdPassFailure(options.triggerContextTokens)) {
+					return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+				}
+				return COMPACTION_CHECK_NONE;
 			}
 			if (projectedAfter < candidateTokensBefore) {
 				tokensBefore = candidateTokensBefore;
@@ -7820,7 +7910,6 @@ export class SessionMaintenance {
 				shouldAutoContinue,
 				terminalTextAnswer,
 				suppressContinuation,
-				fallbackFromShake,
 				idleTrigger: options.idleTrigger,
 				fallbackFromMethod: options.fallbackFromMethod,
 				detachPostCommit: options.detachPostCommit === true,
@@ -7880,6 +7969,13 @@ export class SessionMaintenance {
 				},
 				options.detachPostCommit === true,
 			);
+			if (
+				!compactionCommitted &&
+				reason === "threshold" &&
+				this.#recordThresholdPassFailure(options.triggerContextTokens)
+			) {
+				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			}
 		} finally {
 			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
 				this.#autoCompactionAbortController = undefined;
@@ -7914,7 +8010,6 @@ export class SessionMaintenance {
 		shouldAutoContinue: boolean;
 		terminalTextAnswer: boolean;
 		suppressContinuation: boolean;
-		fallbackFromShake: boolean;
 		idleTrigger?: IdleCompactionTrigger;
 		fallbackFromMethod?: CompactionMethod;
 		detachPostCommit: boolean;
@@ -8007,7 +8102,6 @@ export class SessionMaintenance {
 			if (!retryFits) {
 				rescueRan = true;
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
-					skipElide: args.fallbackFromShake,
 					hasProgress: () => this.#compactionCreatedRetryFit(),
 				});
 			}
@@ -8027,7 +8121,6 @@ export class SessionMaintenance {
 			if (!hasHeadroom) {
 				rescueRan = true;
 				hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
-					skipElide: args.fallbackFromShake,
 					pendingTokens,
 					hasProgress: () => this.#compactionCreatedHeadroom(pendingTokens),
 				});
@@ -8051,6 +8144,13 @@ export class SessionMaintenance {
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
+		if (noProgressDeadEnd && reason === "threshold") this.#recordThresholdPassFailure();
+		if (
+			savedCompactionEntry &&
+			this.#compactionCreatedHeadroom(this.#archiveTextPendingTokens(args.pendingContextTokens))
+		) {
+			this.#failedThresholdPassKey = undefined;
+		}
 		if (deadEndWarning) {
 			// Stamp the divider: the compaction bar badges the dead-end and
 			// carries the full warning in its ctrl+o detail, so the pause
@@ -8219,7 +8319,6 @@ export class SessionMaintenance {
 				shouldAutoContinue: autoContinue,
 				terminalTextAnswer,
 				suppressContinuation,
-				fallbackFromShake: false,
 				idleTrigger,
 				fallbackFromMethod,
 				detachPostCommit,
@@ -8286,7 +8385,7 @@ export class SessionMaintenance {
 					? idleConfig
 					: action === "spotlight"
 						? { ...idleConfig, minSavings: 0 }
-						: DEFAULT_SHAKE_CONFIG;
+						: { ...DEFAULT_SHAKE_CONFIG, protectUnread: true };
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
 				signal,
@@ -8356,6 +8455,7 @@ export class SessionMaintenance {
 				spotlightFailed ||
 				(reason === "idle" && !reclaimed) ||
 				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
+			if (contextWindow > 0 && !stillOverThreshold) this.#failedThresholdPassKey = undefined;
 			if (shouldFallBack) {
 				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
 				// An explicitly disabled Spotlight setting advances quietly to the next method.

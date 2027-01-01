@@ -140,10 +140,9 @@ function buildPeerItem(peer: MeshPeer, folder: string | undefined, tier: MatchTi
 		appendSpace: true,
 		label: title,
 		description: detail,
-		nativeDetail: peer.status === "unknown" ? "peer session" : peer.status,
-		state: pidFact,
+
 		icon: currentTheme().symbols.symbol("mention.peer"),
-		iconName: "users",
+
 		pickerItem: {
 			id: `agent:${url}`,
 			label: title,

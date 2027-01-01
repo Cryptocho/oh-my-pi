@@ -2,13 +2,13 @@
  * Syntax highlighting as theme-token spans. The native highlighter colors
  * code with sentinel SGRs, one per token class; they are read back into
  * spans whose style is the theme key (`syntaxKeyword`, …), so the same
- * result serves TSP spans and terminal rows under any theme.
+ * result serves shared component spans and ANSI rows under any theme.
  */
 import {
 	type HighlightColors,
 	HighlightStream,
 	highlightCode as nativeHighlight,
-	supportsLanguage as nativeSupports,
+	supportsLanguage as supportsNativeLanguage,
 	warmHighlighter,
 } from "@oh-my-pi/pi-natives";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -59,7 +59,7 @@ export function prepareHighlighting(): Promise<undefined> {
 
 /** Whether `lang` (a name or alias: `ts`, `python`, `diff`) has a grammar. */
 export function supportsLanguage(lang: string): boolean {
-	return nativeSupports(lang);
+	return supportsNativeLanguage(lang);
 }
 
 /** Read sentinel-colored text back into spans, one list per line (open token state carries across). */
@@ -106,7 +106,7 @@ class SpanReader {
  * (and no language) give unstyled lines.
  */
 export function highlightSpans(code: string, lang: string | undefined): HighlightedLine[] {
-	if (lang === undefined || lang === "" || !nativeSupports(lang)) {
+	if (lang === undefined || lang === "" || !supportsNativeLanguage(lang)) {
 		return code.split("\n").map(line => (line === "" ? [] : [{ t: line }]));
 	}
 	const firstBreak = code.indexOf("\n");
@@ -273,7 +273,7 @@ function mapCachedBlock<T>(
 
 /** `code` highlighted for a terminal: one styled string per line (plain lines for unknown languages). */
 export function highlightCode(code: string, lang: string | undefined, theme: Theme): string[] {
-	if (lang === undefined || lang === "" || !nativeSupports(lang)) return code.split("\n");
+	if (lang === undefined || lang === "" || !supportsNativeLanguage(lang)) return code.split("\n");
 	const cache = highlightCache(theme);
 	const key = `${lang}\0${code}`;
 	let rows = cache.get(key);

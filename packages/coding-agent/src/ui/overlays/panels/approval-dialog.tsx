@@ -22,7 +22,6 @@ import {
 	effect,
 	type JSXNode,
 	type KeyEvent,
-	nativeSupports,
 	type PasteEvent,
 	onCleanup,
 	type ScrollRequest,
@@ -45,8 +44,6 @@ import {
 } from "../../../config/keybindings/matchers";
 import { actionKeyId, cancelKbd, kbdOf } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
-import { defaultShellVizPreferences } from "../../../tools/shell-viz";
-import { presentShellScript } from "../../tools/shell-viz";
 import { ActionButton } from "./common";
 
 /** A scope a grant choice approves (this session, or always once remembered). */
@@ -141,7 +138,6 @@ const HEADER_NOTE = /^(Origin|Reason): /;
 const SEGMENT = /^\s*[✓?]\s/;
 
 /** The prompt title's lead before the tool's name. */
-const TOOL_TITLE = "Allow tool: ";
 
 /** Details rows shown before they scroll. */
 const DETAIL_ROWS = 8;
@@ -178,11 +174,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		if (drafting()) navigated.set(false);
 	});
 	const current = () => (drafting() && !navigated() && !strict ? "deny" : selected());
-	// Drawn natively (Tern), Approve Once and Deny are the buttons and only the other scopes are
-	// rows: the highlight runs down the rows, then Approve, then Deny.
-	const native = () => nativeSupports("button");
 	const extras = ids.filter(id => id !== "once" && id !== "deny");
-	const nativeOrder = [...extras, "once", "deny"];
 	const onceLabel = grants.length > 0 ? "Approve Once" : "Approve";
 	const expandKey = actionKeyId("app.tools.expand", "ctrl+o");
 	const labelOf = (id: string): string => {
@@ -209,7 +201,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		else props.onApprove({ kind: "grant", index: Number(id.slice(5)), remember: untrack(remember) });
 	};
 	const move = (delta: number) => {
-		const order = untrack(native) ? nativeOrder : ids;
+		const order = ids;
 		const at = order.indexOf(untrack(selected));
 		selected.set(order[(at + delta + order.length) % order.length]!);
 		navigated.set(true);
@@ -229,27 +221,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		offset.set(0);
 	};
 	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
-	/** The header notes natively shown under the title (the same in the summary and the full prompt). */
-	const notes: string[] = [];
-	for (const line of summary.slice(1)) {
-		if (!HEADER_NOTE.test(line)) break;
-		notes.push(line);
-	}
-	// Natively the call reads as a small terminal: the tool's icon and name in its title strip, a
-	// shell call's command as the transcript draws it, after a `$`.
-	const tool = title.startsWith(TOOL_TITLE) ? title.slice(TOOL_TITLE.length) : undefined;
-	const shellCommand = options.shellCommand;
-	// What the shell command stands in for of the prompt: the rule each compound segment met.
-	const segments = shellCommand === undefined ? [] : (full ?? summary).filter(line => SEGMENT.test(line));
-	// Show all only where it shows more: the shell command is already whole.
-	const nativeExpandable =
-		shellCommand === undefined && full !== undefined && full.join("\n") !== summary.slice(1).join("\n");
-	const rowLabel = (id: string): TspSpan[] => {
-		if (id !== "remember") return [{ t: labelOf(id) }];
-		const on = remember();
-		const glyph = currentTheme().symbols.symbol(on ? "checkbox.checked" : "checkbox.unchecked");
-		return [{ s: on ? "accent" : "dim", t: `${glyph} ` }, { t: "Remember across sessions" }];
-	};
+	const notes = summary.slice(1).filter(line => HEADER_NOTE.test(line));
 	// The countdown: restarted by every key, it denies when it runs out.
 	const timeout = options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
 	let timer: Timer | undefined;
@@ -352,14 +324,6 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 							if (armed()) choose(untrack(selected));
 							return true;
 						// Natively, ←/→ move between the Deny and Approve buttons (Approve rightmost).
-						case "left":
-						case "right": {
-							const at = untrack(selected);
-							if (!untrack(native) || (at !== "once" && at !== "deny")) break;
-							selected.set(id === "left" ? "deny" : "once");
-							navigated.set(true);
-							return true;
-						}
 					}
 				if (draft && !bindings.matches(key, "tui.input.submit")) {
 					draft.handleInput(key);
@@ -380,168 +344,40 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				else if (act === "expand") toggle();
 			}}
 		>
-			{() =>
-				native() ? (
-					<col key="term" role="omp.approval.term">
-						<row key="bar" role="omp.approval.bar" align="center" gap="sm">
-							{tool !== undefined && (
-								<icon
-									key="icon"
-									role="omp.approval.icon"
-									name={`tool.${tool.replace(/_(\w)/g, (_, c: string) => c.toUpperCase())}`}
-								/>
-							)}
-							<text key="title" role="omp.approval.title" grow={1} truncate="end" text={tool ?? title} />
-							{options.timeout !== undefined && (
-								<row key="timer" role="omp.approval.timer">
-									<elapsed format="short" age={-options.timeout} />
-								</row>
-							)}
-							{nativeExpandable && (
-								<ActionButton
-									id="expand"
-									label={() => (expanded() ? "Show less" : "Show all")}
-									title={() =>
-										`${expanded() ? "Summarize" : "Show every detail of"} this call  ${keyTitle(expandKey)}`
-									}
-									keys={kbdOf(expandKey)}
-								/>
-							)}
-						</row>
-						{notes.length > 0 && (
-							<text
-								key="notes"
-								role="omp.approval.notes"
-								text={notes.map(note => `# ${note}`).join("\n")}
-								wrap="word"
-							/>
-						)}
-						{nativeBody()}
-					</col>
-				) : (
-					<text key="title" role="omp.approval.title" tone="accent" text={title} />
-				)
-			}
-			{() =>
-				!native() &&
-				details().length > 0 && (
-					<list key="details-scroll" max={{ lines: DETAIL_ROWS }}>
-						<col key="details" role="omp.approval.details" scroll={scroll}>
-							{() => {
-								const cut = !(expanded() && full);
-								return details().map((line, i) => {
-									const spans = segmentSpans(line);
-									return spans ? (
-										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} />
-									) : (
-										<text key={String(i)} text={line} truncate={cut ? "end" : undefined} />
-									);
-								});
-							}}
-						</col>
-					</list>
-				)
-			}
-			{() =>
-				native() ? (
-					extras.length > 0 && (
-						<list
-							key="choices"
-							role="omp.approval.choices"
-							selected={() => (extras.includes(current()) ? current() : null)}
-							onSelect={choose}
-							onActivate={choose}
-						>
-							{extras.map(id => (
-								<item key={id} role="omp.approval.choice" label={() => rowLabel(id)} />
-							))}
-						</list>
-					)
-				) : (
-					<list key="choices" role="omp.approval.choices" selected={current} onSelect={choose} onActivate={choose}>
-						{ids.map(id => (
-							<item
-								key={id}
-								role="omp.approval.choice"
-								tone={id === "deny" ? "error" : "accent"}
-								label={() => labelOf(id)}
-							/>
-						))}
-					</list>
-				)
-			}
-			{() => (native() ? nativeActions() : termActions())}
-		</col>
-	);
-
-	/** The native action bar: Details aside, then Deny and Approve, the highlighted one emphasized. */
-	function nativeActions(): JSXNode {
-		return (
-			<row key="actions" role="omp.actions" align="center" gap="sm">
-				<text
-					key="hint"
-					role="omp.approval.hint"
-					truncate="end"
-					text={() => (drafting() && !navigated() && !strict ? "Enter denies and sends your message" : "")}
-				/>
-				<spacer grow={1} />
-				<ActionButton
-					id="deny"
-					label="Deny"
-					title={`Deny this call  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
-					tone={() => (current() === "deny" ? "error" : undefined)}
-					keys={cancelKbd()}
-				/>
-				<ActionButton
-					id="approve"
-					label={onceLabel}
-					title={`Approve this call  ${keyTitle(appApproveKeys()[0] ?? "ctrl+enter")}`}
-					tone={() => (current() === "once" ? "accent" : undefined)}
-					keys={kbdOf(appApproveKeys()[0] ?? "ctrl+enter")}
-				/>
-			</row>
-		);
-	}
-
-	/** The terminal panel's body: a shell call's command after a `$` (its segments' rules under it), else the details. */
-	function nativeBody(): JSXNode {
-		if (shellCommand !== undefined) {
-			const presentation = nativeSupports("shell")
-				? presentShellScript(shellCommand, defaultShellVizPreferences(), false)
-				: undefined;
-			return (
-				<list key="details-scroll" role="omp.approval.code" max={{ lines: DETAIL_ROWS }}>
+			<text key="title" role="omp.approval.title" tone="accent" text={title} />
+			{details().length > 0 && (
+				<list key="details-scroll" max={{ lines: DETAIL_ROWS }}>
 					<col key="details" role="omp.approval.details" scroll={scroll}>
-						<row key="cmd" role="omp.approval.cmd" align="start" gap="sm">
-							<text key="ps1" role="omp.approval.ps1" text="$" />
-							{presentation ? (
-								<shell key="shell" role="omp.approval.shell" presentation={presentation} lang="bash" grow={1} />
-							) : (
-								<text key="shell" role="omp.approval.shell" text={shellCommand} wrap="word" grow={1} />
-							)}
-						</row>
-						{segments.map((line, i) => (
-							<text key={`segment${i}`} role="omp.approval.segment" spans={segmentSpans(line)} wrap="word" />
-						))}
+						{() => {
+							const cut = !(expanded() && full);
+							return details().map((line, i) => {
+								const spans = segmentSpans(line);
+								return spans ? (
+									<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} />
+								) : (
+									<text key={String(i)} text={line} truncate={cut ? "end" : undefined} />
+								);
+							});
+						}}
 					</col>
 				</list>
-			);
-		}
-		return () => {
-			const body = details().slice(notes.length);
-			return (
-				body.length > 0 && (
-					<list key="details-scroll" role="omp.approval.code" max={{ lines: DETAIL_ROWS }}>
-						<col key="details" role="omp.approval.details" scroll={scroll}>
-							{body.map((line, i) => (
-								<text key={String(i)} spans={codeSpans(line)} wrap="word" />
-							))}
-						</col>
-					</list>
-				)
-			);
-		};
-	}
+			)}
+			{extras.length > 0 && (
+				<list
+					key="choices"
+					role="omp.approval.choices"
+					selected={() => (extras.includes(current()) ? current() : null)}
+					onSelect={choose}
+					onActivate={choose}
+				>
+					{extras.map(id => (
+						<item key={id} role="omp.approval.choice" label={() => labelOf(id)} />
+					))}
+				</list>
+			)}
+			{termActions()}
+		</col>
+	);
 
 	function termActions(): JSXNode {
 		return (

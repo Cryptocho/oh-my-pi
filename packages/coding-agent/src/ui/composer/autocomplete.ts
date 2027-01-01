@@ -38,12 +38,6 @@ export interface AutocompleteItem extends Pick<LiveItem, "inlineAction"> {
 	readonly description?: string;
 	/** Type glyph supplied by the provider for the terminal's icon column. */
 	readonly icon?: string;
-	/** Icon drawn by name in Tern instead of the glyph. */
-	readonly iconName?: string;
-	/** Tern's detail when it differs from `description` (a command's static text, a file's parent directory). */
-	readonly nativeDetail?: string;
-	/** Live state Tern draws right-aligned (`parity/alpha`, `off`). */
-	readonly state?: string;
 	/** Matched only by its description (the typed name matches no part of it). */
 	readonly descriptionMatch?: boolean;
 	/** Dim ghost text at the line end while the item is selected (a command's argument hint). */
@@ -138,7 +132,7 @@ export interface Completion {
 	readonly mention?: MentionPaletteView;
 	/** Offset in the draft where the mention starts: `prefix` ran from it to the caret when the popup was set. */
 	readonly mentionStart?: number;
-	/** Interactive thinking-effort override chosen via Shift+←/→ or Tern's level slider. */
+	/** Interactive thinking-effort override chosen via Shift+←/→. */
 	readonly effortOverride?: Effort | "auto";
 	/** Timestamp when the query last changed, for 120ms anti-thrash focus stability. */
 	readonly openedAt?: number;

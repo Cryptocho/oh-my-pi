@@ -113,10 +113,9 @@ function buildSessionItem(entry: SessionSummary, tier: MatchTier): MentionItem {
 		appendSpace: true,
 		label: head.label,
 		description: age,
-		nativeDetail: detail,
-		state: age,
+
 		icon: head.glyph,
-		iconName: "message",
+
 		pickerItem: {
 			id: `session:${entry.id}`,
 			label: head.label,

@@ -1,14 +1,8 @@
 /**
  * The dock: live chrome under the transcript, as named slots.
  *
- * Both renderers show the same slots in different orders. In a plain
- * terminal everything stacks above the composer, most transient last, so it
- * reads next to the prompt; the draft's attachments go above the status row,
- * so the working row and its idle trailer stay put on the composer as cards
- * come and go. Tern leads with the HUD pills, shows queued messages above
- * the activity rows (progress, working row, jobs) so those stay on the
- * tray and composer, and flows the deferred shell runs, running tangents and
- * a waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
+ * Transient rows stack above the composer, with draft attachments above the
+ * status row so the working row stays in place as cards come and go.
  */
 import { type Accessor, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { Slot } from "./views";
@@ -31,8 +25,6 @@ export type DockSlot =
 	| "deferredCommand"
 	/** Judge batches and downloads, above the working row. */
 	| "progress"
-	/** Native only: running `/tan` tangents' cards, at the transcript's end. */
-	| "tangents"
 	/** The ask waiting for answers, over the working row and the composer. */
 	| "ask"
 	/** Working loader / transient status row. */
@@ -46,11 +38,7 @@ export type DockSlot =
 	| "approval"
 	/** The composer: editor, its chrome and the status line. */
 	| "composer"
-	| "widgetsBelow"
-	/** Native only: the HUD pills row. */
-	| "pills"
-	/** Native only: the tray. */
-	| "tray";
+	| "widgetsBelow";
 
 /** Terminal order, top to bottom. */
 export const TERMINAL_DOCK: readonly DockSlot[] = [
@@ -75,28 +63,6 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"composer",
 	"widgetsBelow",
 ];
-
-/** Tern order, top to bottom. */
-export const NATIVE_DOCK: readonly DockSlot[] = [
-	"pills",
-	"btw",
-	"omfg",
-	"cleanse",
-	"errorBanner",
-	"modelCycle",
-	"deferredCommand",
-	"pendingMessages",
-	"progress",
-	"widgetsAbove",
-	"status",
-	"jobs",
-	"tray",
-	"composer",
-	"widgetsBelow",
-];
-
-/** Slots Tern shows at the transcript's end rather than in the dock. */
-export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "tangents", "ask"];
 
 /**
  * Slots drawn over the live transcript in a plain terminal. The live rows they
@@ -124,11 +90,6 @@ export class Dock {
 			this.#slots.set(name, slot);
 		}
 		return slot;
-	}
-
-	/** The views of `order`'s slots, as a region template. */
-	views(order: readonly DockSlot[]): JSXNode {
-		return order.map(name => this.slot(name).view);
 	}
 
 	/** The terminal dock as a region template: {@link TERMINAL_DOCK}, the {@link COVERING} slots drawn over the transcript. */

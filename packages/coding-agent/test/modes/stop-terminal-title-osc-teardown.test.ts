@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -80,8 +81,7 @@ describe("InteractiveMode.stop() terminal title and OSC teardown", () => {
 		});
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+		const model = createMockModel();
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
@@ -177,8 +177,7 @@ describe("InteractiveMode.stop() terminal title and OSC teardown", () => {
 		await mode.init({ suppressWelcomeIntro: true, startupRun: true });
 		setRunStatus({ state: "working" });
 
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+		const model = createMockModel();
 		const otherSession = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
@@ -207,6 +206,23 @@ describe("InteractiveMode.stop() terminal title and OSC teardown", () => {
 		setRunStatus({ state: "done" });
 		const doneOut = driverOutputSince(doneOffset);
 		expect(doneOut).toContain(OSC_7501_DONE);
+	});
+
+	it("refreshes OSC 7577 with the new file when an idle session forks in place", async () => {
+		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+		session.sessionManager.appendMessage({ role: "user", content: "Continue on another branch", timestamp: 1 });
+		await session.sessionManager.ensureOnDisk();
+		await mode.init({ suppressWelcomeIntro: true });
+		const original = session.sessionManager.getSessionFile();
+		expect(original).toBeDefined();
+
+		const offset = term.memory.output.length;
+		expect(await session.fork()).toBe(true);
+		const forked = session.sessionManager.getSessionFile();
+		expect(forked).not.toBe(original);
+		const records = extractOsc7577(driverOutputSince(offset)).map(decodeOsc7577Argv);
+		expect(records.at(-1)).toContain("--restore");
+		expect(records.at(-1)).toContain(forked);
 	});
 
 	it("refreshes OSC 7577 with --restore before latching off on restart(), without clear=1", async () => {

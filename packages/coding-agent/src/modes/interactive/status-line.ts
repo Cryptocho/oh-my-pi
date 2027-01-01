@@ -13,9 +13,6 @@
  * ({@link SessionStatusLine.refreshVcs}); nothing polls the repository. Those
  * reads start at most {@link VCS_READ_INTERVAL_MS} apart: one skipped as too
  * soon runs on a timer once the run yields, so the bar never stays stale.
- * None of it happens while the terminal reads and shows the checkout itself
- * ({@link SessionStatusLine.setCheckoutHomed}: Tern's `checkout` event).
- *
  * Session state is not reactive, so the session's events bump a revision the
  * snapshot reads; {@link SessionStatusLine.refresh} does the same for changes
  * that emit no event (a model switch through the API, a settings edit).
@@ -190,8 +187,6 @@ export class SessionStatusLine implements StatusLineModel {
 	#vcsGeneration = 0;
 	/** Remote sessions follow status facts as their existing caches refresh, without requesting their own reads. */
 	readonly #remoteStatusListeners = new Set<() => void>();
-	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
-	#checkoutHomed = false;
 	readonly #defaultBranches = new Map<string, string>();
 	/** Pull request lookups by `cwd\0branch`, each kept for {@link PR_TTL_MS}. */
 	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
@@ -218,8 +213,6 @@ export class SessionStatusLine implements StatusLineModel {
 	/** The last Codex weekly/saved-reset snapshot per account (provider + identity, not model). */
 	readonly #codexResetSnapshots = new Map<string, CodexResetUsageSnapshot>();
 	#onCodexResetFireworks: ((event: CodexResetFireworksEvent) => void) | undefined;
-	#onPullRequest: ((pr: { number: number; url: string } | undefined) => void) | undefined;
-	#lastPr: { number: number; url: string } | undefined;
 	#disposed = false;
 	readonly #live: Signal<boolean>;
 	/** The context shown until startup reads begin (the prepainted bar's prediction); dropped on a session switch. */
@@ -327,11 +320,6 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#live.set(true);
 	}
 
-	/** Called with the first PR the active branch resolves to (terminal title). */
-	set onPullRequest(handler: ((pr: { number: number; url: string } | undefined) => void) | undefined) {
-		this.#onPullRequest = handler;
-	}
-
 	/** Called with a Claude saved-reset expiry warning. */
 	set onResetExpiryNotice(handler: ((notice: string) => void) | undefined) {
 		this.#onResetExpiryNotice = handler;
@@ -357,22 +345,6 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#markVcsStale();
 		// No run follows a user command to yield: settle now.
 		this.#settleVcs();
-		this.refresh();
-	}
-
-	/**
-	 * Follow whether the terminal reads and shows this session's checkout
-	 * itself (Tern's `checkout` event). While it does, git/jj and the branch's
-	 * pull request are read from it, so none is read here and the title's pull
-	 * request is released; turning it off reads again.
-	 */
-	setCheckoutHomed(homed: boolean): void {
-		if (homed === this.#checkoutHomed) return;
-		this.#checkoutHomed = homed;
-		this.#vcsGeneration++;
-		this.#vcs.set(undefined);
-		this.#lastPr = undefined;
-		this.#onPullRequest?.(undefined);
 		this.refresh();
 	}
 
@@ -609,10 +581,6 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#vcs.set(undefined);
 		this.#notifyRemoteStatus();
 		this.#vcsStale = true;
-		if (this.#lastPr) {
-			this.#lastPr = undefined;
-			this.#onPullRequest?.(undefined);
-		}
 		this.refresh();
 	}
 
@@ -911,8 +879,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** Git facts for the bar when a git segment shows; starts a refresh when the cached ones are stale. */
 	#vcsFacts(segments: readonly string[]): Pick<StatusFacts, "git" | "worktree" | "activeRepoRoot"> {
-		// Tern reads and shows the checkout itself: nothing to read here.
-		if (!this.#live() || this.#checkoutHomed) return {};
+		if (!this.#live()) return {};
 		const wantsGit = segments.includes("git") || segments.includes("pr");
 		const wantsPath = segments.includes("path");
 		if (!statusLineHost.gitEnabled() || (!wantsGit && !wantsPath)) return {};
@@ -1008,11 +975,6 @@ export class SessionStatusLine implements StatusLineModel {
 		if (!Bun.deepEquals(this.#vcs.peek(), next)) {
 			this.#vcs.set(next);
 			this.#notifyRemoteStatus();
-		}
-		const pr = next.pr ?? undefined;
-		if (pr?.url !== this.#lastPr?.url) {
-			this.#lastPr = pr;
-			this.#onPullRequest?.(pr);
 		}
 	}
 

@@ -161,22 +161,10 @@ describe("EventController loader recovery after overflow maintenance", () => {
 		expect(progress()).toEqual([true, false]);
 	});
 
-	it("reports OSC 9;4 activity to Tern even when the setting is off", async () => {
-		const program = Bun.env.TERM_PROGRAM;
-		try {
-			Bun.env.TERM_PROGRAM = "vscode";
-			const outside = createContext();
-			await outside.send(AGENT_START);
-			expect(outside.setProgress).not.toHaveBeenCalled();
-
-			Bun.env.TERM_PROGRAM = "tern";
-			const { progress, send } = createContext();
-			await send(AGENT_START);
-			await send(END);
-			expect(progress()).toEqual([true, false]);
-		} finally {
-			if (program === undefined) delete Bun.env.TERM_PROGRAM;
-			else Bun.env.TERM_PROGRAM = program;
-		}
+	it("does not report OSC 9;4 when the setting is off", async () => {
+		const { setProgress, send } = createContext();
+		await send(AGENT_START);
+		await send(END);
+		expect(setProgress).not.toHaveBeenCalled();
 	});
 });

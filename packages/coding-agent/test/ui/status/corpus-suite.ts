@@ -1,8 +1,8 @@
 /**
  * Corpus suite for screens driven by stage labels: a case builds its tree once,
  * then each stage's label replays a step on the screen's model before the
- * stage's rows (every width, rendered-cell parity) and native tree (unless the
- * corpus recorded none) are compared. Skips when the local corpus is absent.
+ * stage's rows (every width, rendered-cell parity) are compared. Skips when
+ * the local corpus is absent.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -10,14 +10,7 @@ import { describe, expect, test } from "bun:test";
 import { createRoot, type JSXNode, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	firstDiff,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 
 /** A screen under test: its tree for a case, and the step each stage label replays. */
 export interface StagedScreen {
@@ -26,7 +19,7 @@ export interface StagedScreen {
 	step(label: string, env: StaticEnvironment): void;
 }
 
-/** Differences of one stage: `native: …` and `rows@<width>: …` lines. */
+/** Differences of one stage: `rows@<width>: …` lines. */
 export interface StageResult {
 	readonly label: string;
 	readonly failures: readonly string[];
@@ -53,11 +46,6 @@ export function checkStagedCase(
 				if (index > 0) screen.step(stage.label, env);
 				const failures: string[] = [];
 				const tree = rootOf(nodes);
-				const native = stageNative(corpusCase, index);
-				if (native !== null) {
-					const diff = firstDiff(native, describeTree(tree, env));
-					if (diff) failures.push(`native: ${diff}`);
-				}
 				for (const width of corpusCase.widths) {
 					const diff = firstCellDiff(stage.rows[String(width)] ?? [], paintNode(env, tree, width).rows);
 					if (diff) failures.push(`rows@${width}: ${diff}`);

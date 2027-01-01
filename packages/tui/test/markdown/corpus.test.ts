@@ -4,8 +4,8 @@
  * rendered cells (text, colors, attributes, link targets).
  */
 import { describe, expect, it } from "bun:test";
-import { cellGrid, firstCellDiff, plainRows } from "../../src/testing/cells";
-import { type CorpusCase, hasCorpus, listCases, loadCase, stageNative } from "../../src/testing/corpus";
+import { firstCellDiff, plainRows } from "../../src/testing/cells";
+import { type CorpusCase, hasCorpus, listCases, loadCase } from "../../src/testing/corpus";
 import { type MarkdownOptions, renderMarkdown } from "../../src/text/markdown";
 import { loadThemeSync } from "../../src/theme";
 
@@ -77,85 +77,4 @@ describe("markdown streaming sample", async () => {
 				expectRows(renderMarkdown(text, Number(width), { ...options, stream: !done }), stage.rows[width]!));
 		}
 	});
-});
-
-interface NativeNode {
-	readonly k: string;
-	readonly p?: { readonly text?: string; readonly stream?: boolean; readonly role?: string };
-	readonly c?: readonly NativeNode[];
-}
-
-interface MarkdownBlock {
-	readonly text: string;
-	readonly stream: boolean;
-	readonly thinking: boolean;
-}
-
-/** The `md` nodes a transcript draws, in order (collapsed sections draw none). */
-function markdownBlocks(node: NativeNode, thinking = false, out: MarkdownBlock[] = []): MarkdownBlock[] {
-	if (node.k === "md") out.push({ text: node.p?.text ?? "", stream: node.p?.stream === true, thinking });
-	const inThinking = thinking || node.p?.role === "omp.thinking";
-	for (const child of node.c ?? []) markdownBlocks(child, inThinking, out);
-	return out;
-}
-
-/** Where `block` occurs as consecutive rows of `rows` at or after `from`, compared as cells; -1 when nowhere. */
-function findRows(rows: readonly string[], block: readonly string[], from: number): number {
-	const haystack = cellGrid(rows).map(row => JSON.stringify(row));
-	const needle = cellGrid(block).map(row => JSON.stringify(row));
-	for (let at = from; at + needle.length <= haystack.length; at++) {
-		if (needle.every((row, i) => row === haystack[at + i])) return at;
-	}
-	return -1;
-}
-
-/**
- * Transcript screens resolve relative link targets into the node's text but
- * keep showing the written href; that rewrite belongs to the screen. With
- * thinking hidden, the section draws a placeholder instead of its body.
- */
-const SCREEN_OWNED = new Set([
-	"relative link with resolved target|link targets resolved",
-	...[
-		"streaming 10%",
-		"streaming 30%",
-		"streaming 55%",
-		"streaming 80%",
-		"streaming 100%",
-		"final message",
-		"finalized",
-	].map(stage => `streaming with thinking hidden|${stage}`),
-]);
-
-describe("assistant message markdown", async () => {
-	const theme = loadThemeSync("dark");
-	for (const file of await listCases("transcript/assistant-message", "dark")) {
-		const corpusCase = await loadCase(file);
-		corpusCase.stages.forEach((stage, index) => {
-			const blocks = markdownBlocks(stageNative(corpusCase, index) as NativeNode);
-			if (blocks.length === 0) return;
-			const skip = SCREEN_OWNED.has(`${corpusCase.case}|${stage.label}`);
-			for (const width in stage.rows) {
-				const expected = stage.rows[width]!;
-				it.skipIf(skip)(`${corpusCase.case} / ${stage.label} width ${width}`, () => {
-					let from = 0;
-					for (const block of blocks) {
-						// Transcripts pad prose by one cell and draw code bodies literally at column 0.
-						const rows = renderMarkdown(block.text, Number(width), {
-							theme,
-							paddingX: 1,
-							codeIndent: 0,
-							stream: block.stream,
-							textStyle: block.thinking ? "muted em" : undefined,
-						});
-						if (rows.length === 0) continue;
-						const at = findRows(expected, rows, from);
-						if (at === -1) expect(firstCellDiff(expected.slice(from, from + rows.length), rows)).toBeNull();
-						expect(at).toBeGreaterThanOrEqual(from);
-						from = at + rows.length;
-					}
-				});
-			}
-		});
-	}
 });

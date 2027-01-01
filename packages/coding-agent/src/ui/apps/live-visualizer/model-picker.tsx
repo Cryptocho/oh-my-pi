@@ -20,7 +20,6 @@ export function LiveModelPicker(props: LiveModelPickerProps): JSXNode {
 			title="Voice model"
 			icon="voice"
 			noun="voice models"
-			anchor="composer"
 			items={props.items}
 			current={[props.current]}
 			term={{ title: "Voice model", hint: null }}

@@ -10,7 +10,6 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { activityClock } from "../../../src/ui/overlays/pickers/agent-hub-model";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
-import { nativeShell } from "../../helpers/native-shell";
 import { useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 import { assistantMessage } from "../../helpers/ucodingagen12";
 
@@ -195,34 +194,5 @@ describe("concise tool activity", () => {
 		expect(text(concise)).toContain(LIST_OUTPUT);
 		contextDisplay(concise).toolActivity.set("hidden");
 		expect(text(concise)).not.toContain("Listing files");
-	});
-
-	it("sends Tern a folded inline row that unfolds into the full card", async () => {
-		const { ctx, controller } = await streamed(testCall);
-		await using ui = await nativeShell(ctx.shell);
-		await start(controller, testCall);
-		expect(ui.node("tool").p).toMatchObject({ status: "running", frame: "inline", collapsed: true });
-
-		await end(controller, testCall, FAILURE, true);
-		const row = ui.node("tool");
-		// One row: the summary with the failure, no command and no body.
-		expect(row.p).toMatchObject({
-			status: "error",
-			frame: "inline",
-			collapsed: true,
-			preview: "none",
-			target: `Running tests — ${FAILURE}`,
-		});
-		expect(row.p.command).toBeUndefined();
-		expect(row.c).toHaveLength(0);
-
-		ui.send({ ev: "toggle", sf: ui.sf, id: row.id, collapsed: false });
-		// The bash card itself: its command and output body, open.
-		const card = ui.node("tool");
-		expect(card.p).toMatchObject({ status: "error", command: "bun test", collapsed: false, preview: "children" });
-		expect(JSON.stringify(ui.tree(card.id))).toContain("TESTS-FAILED-MARKER");
-
-		ui.send({ ev: "toggle", sf: ui.sf, id: card.id, collapsed: true });
-		expect(ui.node("tool").p).toMatchObject({ collapsed: true, preview: "none" });
 	});
 });

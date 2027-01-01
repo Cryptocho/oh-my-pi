@@ -3,14 +3,12 @@
  * previews, banners).
  *
  * A case records a screen built from fixture data and driven through steps
- * (UI events a Tern terminal would send, raw keys). The harness mounts the
- * screen's tree, replays each step the way the terminal backend would (keys
- * offer themselves to `onKey` handlers from the focused node up, then to the
+ * (UI events and raw keys). The harness mounts the screen's tree and replays
+ * each step through the terminal backend (keys offer themselves to `onKey`
+ * handlers from the focused node up, then to the
  * focused kind's widget; UI events bubble from the node their keypath
- * names), and compares every stage: the described native tree must equal the
- * recorded one (props the screen adds are allowed), and the painted rows
- * must equal the recorded rows cell by cell unless the stage is a listed
- * deviation (`../../deviations.ts`).
+ * names), and compares every stage's painted rows cell by cell unless the
+ * stage is a listed deviation (`../../deviations.ts`).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -31,13 +29,7 @@ import { decodeMouse } from "@oh-my-pi/pi-tui/driver/input/mouse";
 import { paintNode, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { type WidgetContext, widgetFor, widgetState } from "@oh-my-pi/pi-tui/term/widgets";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { captureStage, skipsAt } from "../../deviations";
 
 /** What a step may do to the mounted screen. */
@@ -80,8 +72,6 @@ export interface PanelScreen {
 	readonly dir: string;
 	/** Mount a case from its file name (without `.dark.json`) and recorded inputs. */
 	mount(caseName: string, corpusCase: CorpusCase): Mounted;
-	/** Cases recorded from a native-only face (no terminal rows): rows are not compared. */
-	nativeOnly?(caseName: string): boolean;
 }
 
 const KEY_CONTEXT = { kitty: false, backspaceIsCtrl: false };
@@ -205,44 +195,10 @@ function createDriver(
 	return driver;
 }
 
-/**
- * The first difference between a recorded native tree and the described one,
- * or null. Props the new tree adds (`p` keys the recording lacks) are allowed.
- */
-export function nativeDiff(expected: unknown, actual: unknown, at = "$"): string | null {
-	if (Object.is(expected, actual)) return null;
-	const show = (v: unknown) => JSON.stringify(v)?.slice(0, 400);
-	if (typeof expected !== typeof actual || expected === null || actual === null || typeof expected !== "object") {
-		return `${at}: expected ${show(expected)} got ${show(actual)}`;
-	}
-	if (Array.isArray(expected) !== Array.isArray(actual)) return `${at}: array vs object`;
-	if (Array.isArray(expected) && expected.length !== (actual as unknown[]).length) {
-		return `${at}: expected ${expected.length} entries, got ${(actual as unknown[]).length}: ${show(actual)}`;
-	}
-	const additive = at.endsWith(".p");
-	const keys = new Set([...Object.keys(expected as object), ...(additive ? [] : Object.keys(actual as object))]);
-	for (const key of keys) {
-		// Props on a node the recording described without any are additive too.
-		if (key === "p" && !additive && (expected as Record<string, unknown>).p === undefined) {
-			const diff = nativeDiff({}, (actual as Record<string, unknown>).p, `${at}.p`);
-			if (diff) return diff;
-			continue;
-		}
-		const diff = nativeDiff(
-			(expected as Record<string, unknown>)[key],
-			(actual as Record<string, unknown>)[key],
-			`${at}.${key}`,
-		);
-		if (diff) return diff;
-	}
-	return null;
-}
-
 /** Result of one stage. */
 export interface StageResult {
 	readonly index: number;
 	readonly label: string;
-	readonly native: string | null;
 	readonly rows: Readonly<Record<string, string | null>>;
 	readonly painted: Readonly<Record<string, readonly string[]>>;
 }
@@ -288,19 +244,14 @@ export async function runCase(screen: PanelScreen, file: string): Promise<StageR
 				painted[String(width)] = actual;
 				rows[String(width)] = firstCellDiff(expected, actual);
 			}
-			// A terminal-only face recorded no native tree.
-			const expectedNative = stageNative(corpusCase, index);
-			const described = expectedNative === null ? undefined : describeTree(rootOf(), env);
-			const native = described === undefined ? null : nativeDiff(expectedNative, described);
 			captureStage({
 				screen: screen.dir,
 				file: path.basename(file),
 				index,
 				label: stage.label,
 				rows: painted,
-				native: described,
 			});
-			results.push({ index, label: stage.label, native, rows, painted });
+			results.push({ index, label: stage.label, rows, painted });
 		}
 	} finally {
 		mounted.dispose?.();
@@ -354,12 +305,8 @@ export function panelSuite(screen: PanelScreen): void {
 			const caseName = path.basename(file).replace(/\.[a-z]+\.json$/, "");
 			test(caseName, async () => {
 				const results = await runCase(screen, file);
-				const compareRows = !screen.nativeOnly?.(caseName);
-				const nativeFailures: string[] = [];
 				const rowFailures: string[] = [];
 				for (const result of results) {
-					if (result.native) nativeFailures.push(`[${result.index}] ${result.label}: ${result.native}`);
-					if (!compareRows) continue;
 					const ref = { screen: screen.dir, case: caseName, index: result.index, label: result.label };
 					for (const width in result.rows) {
 						const diff = result.rows[width];
@@ -367,16 +314,12 @@ export function panelSuite(screen: PanelScreen): void {
 							rowFailures.push(`[${result.index}] ${result.label} @${width}: ${diff}`);
 					}
 				}
-				if (process.env.PANEL_SHOW && compareRows) showFirstFailure(file, results);
+				if (process.env.PANEL_SHOW) showFirstFailure(file, results);
 				if (process.env.PANEL_REPORT) {
 					const exact = (r: StageResult): boolean => Object.values(r.rows).every(d => !d);
-					const native = results.filter(r => !r.native).length;
 					const rows = results.filter(exact).length;
-					console.log(
-						`${screen.dir}/${caseName}: native ${native}/${results.length}, rows ${rows}/${results.length}`,
-					);
+					console.log(`${screen.dir}/${caseName}: rows ${rows}/${results.length}`);
 				}
-				expect(nativeFailures.slice(0, 5)).toEqual([]);
 				expect(rowFailures.slice(0, 5)).toEqual([]);
 			});
 		}

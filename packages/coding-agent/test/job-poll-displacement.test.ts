@@ -148,8 +148,6 @@ function attachTerminal(fixture: Fixture) {
 		retired: node => term.backend.retired(node),
 		contentInHistory: node => term.backend.contentInHistory(node),
 		replayHistory: () => replays++,
-		redescribe: () => {},
-		renew: () => {},
 	});
 	return {
 		term,

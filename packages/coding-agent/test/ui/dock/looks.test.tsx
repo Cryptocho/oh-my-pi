@@ -393,15 +393,13 @@ describe("job lines", () => {
 		built.onOpen = id => opened.push(id);
 		createRoot(dispose => {
 			const [root] = resolveChildren(<JobLines model={built} />)();
-			const click = (act: string, value?: string): void =>
-				root?.handlers.onAction?.(act, { type: "action", key: "", act, value, mods: [] });
-			// A terminal folds the job into the act; Tern sends it as the act's value.
+			const click = (act: string): void =>
+				root?.handlers.onAction?.(act, { type: "action", key: "", act, mods: [] });
 			click("jobs.open=bg_1");
-			click("jobs.open", "bg_2");
 			click("jobs.open");
 			dispose();
 		});
-		expect(opened).toEqual(["bg_1", "bg_2", undefined]);
+		expect(opened).toEqual(["bg_1", undefined]);
 	});
 
 	test("without a working row above the tree goes; with nothing above a blank row leads", () => {

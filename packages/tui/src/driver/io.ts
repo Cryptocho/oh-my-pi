@@ -93,19 +93,6 @@ export interface TerminalInput extends Pick<
 	readonly rearmsPaste: boolean;
 	/** The terminal went away (stdin ended, closed or failed) while started. */
 	onDisconnect(listener: (reason: string) => void): () => void;
-	/**
-	 * A Tern pane (`TERM_PROGRAM=tern`) got the TSP `hello` with the startup
-	 * probes: a host may render natively before the reply arrives. False
-	 * before `start()`, where the `hello` was not sent, and once its batch
-	 * settled without a reply (`TERM_PROGRAM` was inherited from a Tern shell).
-	 */
-	readonly tspExpected: boolean;
-	/**
-	 * `listener` runs when the startup batch that carried the TSP `hello`
-	 * settles (its DA1 answer, or the reply deadline): a `hello` reply not seen
-	 * by then is not coming. Never under tmux, which answers DA1 itself.
-	 */
-	onHelloSettled(listener: () => void): () => void;
 }
 
 export type { InputEvent, TerminalCapabilities };

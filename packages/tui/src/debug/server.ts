@@ -5,14 +5,13 @@
  *
  * {@link startHost} loads this module only when `OMP_TUI_DEBUG` names an
  * endpoint. Queries read what the host last rendered: the terminal
- * renderer's presented frames (`text`, `frame`), the surface tree (`tree`,
- * `values`, `doc`), and the TSP frames a native surface sent (`tsp`).
+ * renderer's presented frames (`text`, `frame`) and surface tree (`tree`,
+ * `values`, `doc`).
  * Injected input is encoded as terminal bytes, decoded by the driver's
  * {@link InputDecoder}, and delivered to the driver's input listeners, so it
  * takes the path real input takes (interceptors, focus routing, `onKey`).
  */
 import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
-import type { TspFrame } from "@oh-my-pi/pi-wire";
 import { keypathOf, pathTo } from "../dispatch";
 import type { FramePlan, TerminalDriver } from "../driver/contract";
 import type { ProcessTerminalDriver } from "../driver/index";
@@ -53,8 +52,6 @@ export interface DebugTree {
 export interface DebugTarget {
 	readonly surface: Surface;
 	readonly driver: ProcessTerminalDriver;
-	/** The surface renders natively (Tern): no terminal frames, TSP frames instead. */
-	readonly native: boolean;
 	readonly theme: Accessor<Theme>;
 	/** The terminal renderer's paint environment (canvas nodes describe through its caches). */
 	readonly environment?: PaintEnvironment;
@@ -64,9 +61,6 @@ export interface DebugTarget {
 
 type DebugRequest = Record<string, unknown> & { op?: unknown };
 type DebugResponse = { ok: boolean; [key: string]: unknown };
-
-/** TSP frames kept for the `tsp` op. */
-const TSP_LOG = 64;
 
 const SPECIAL_KEYS: Readonly<Record<string, string>> = {
 	enter: "\r",
@@ -250,7 +244,6 @@ export class DebugServer {
 	/** History rows the terminal acknowledged writing, in order (reset by a `replay` batch). */
 	#history: string[] = [];
 	#plan: FramePlan | undefined;
-	readonly #frames: TspFrame[] = [];
 	#environment: PaintEnvironment | undefined;
 
 	constructor(path: string) {
@@ -273,12 +266,6 @@ export class DebugServer {
 			return written;
 		};
 		return Object.create(driver, { present: { value: present } }) as TerminalDriver;
-	}
-
-	/** Record a TSP frame a native surface sent. */
-	sent(frame: TspFrame): void {
-		this.#frames.push(frame);
-		if (this.#frames.length > TSP_LOG) this.#frames.shift();
 	}
 
 	/** Serve `target`: bind the socket (a live peer or unusable path leaves the host unaffected). */
@@ -380,10 +367,7 @@ export class DebugServer {
 			case "text": {
 				const plan = this.#plan;
 				if (plan === undefined) {
-					return {
-						ok: false,
-						error: target.native ? "native surface: the terminal renders it" : "no frame painted yet",
-					};
+					return { ok: false, error: "no frame painted yet" };
 				}
 				const cursor = plan.cursor;
 				return {
@@ -397,23 +381,12 @@ export class DebugServer {
 			case "frame": {
 				const plan = this.#plan;
 				if (plan === undefined) {
-					return {
-						ok: false,
-						error: target.native ? "native surface: the terminal renders it" : "no frame painted yet",
-					};
+					return { ok: false, error: "no frame painted yet" };
 				}
 				return { ok: true, lines: [...this.#history, ...this.#screen(plan)] };
 			}
 			case "doc":
-				return { ok: true, native: target.native, doc: this.#doc(target) };
-			case "tsp": {
-				const count = typeof request.n === "number" && request.n > 0 ? Math.trunc(request.n) : undefined;
-				return {
-					ok: true,
-					native: target.native,
-					frames: count === undefined ? [...this.#frames] : this.#frames.slice(-count),
-				};
-			}
+				return { ok: true, doc: this.#doc(target) };
 			case "tree":
 				return { ok: true, tree: this.#tree(target) };
 			case "values":
@@ -426,7 +399,6 @@ export class DebugServer {
 					columns: target.driver.columns,
 					rows: target.driver.rows,
 					pid: process.pid,
-					native: target.native,
 					overlays: target.surface.layer().length,
 					focused: focused === null ? null : focused.kind,
 					focus: focused === null ? null : this.#keypath(target, focused),
@@ -558,7 +530,7 @@ export class DebugServer {
 		return values;
 	}
 
-	/** The surface as the native (TSP) trees its regions describe to, plus the focused node's keypath. */
+	/** The surface as the component tree describes its regions, plus the focused node's keypath. */
 	#doc(target: DebugTarget): Record<string, unknown> {
 		const env = (this.#environment ??= target.environment ?? staticEnvironment(target.theme()));
 		const cols = target.driver.columns;

@@ -168,7 +168,7 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		// Engines installed before omp recorded a version, and older releases, are updated.
 		expect(await installed(undefined)).toEqual({ engine: "new engine", requests: 4 });
 		expect(await installed("0.1.9")).toEqual({ engine: "new engine", requests: 4 });
-		// The newest build and a newer one (another omp's or Tern's) stay after the check; a local build asks nothing.
+		// The newest build and a newer one (another app's) stay after the check; a local build asks nothing.
 		expect(await installed(LATEST)).toEqual({ engine: "old engine", requests: 3 });
 		expect(await installed("999.0.0")).toEqual({ engine: "old engine", requests: 3 });
 		expect(await installed("dev")).toEqual({ engine: "old engine", requests: 0 });
@@ -181,7 +181,7 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		const idle = await versionFolder(engineDir, "0.1.0");
 		const running = await versionFolder(engineDir, "0.1.9");
 		await fs.symlink(running, engineDir);
-		// A host started from its version's real path, as omp and Tern start ABHost.
+		// A host started from its version's real path keeps using that version across an update.
 		await whileHostRuns(path.join(running, "ABHost"), async () => {
 			await installWebKitEngine(engineDir, { fetchImpl: await buildService(bytes, requests) });
 
@@ -253,9 +253,9 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 	it("leaves an outdated engine another app manages to that app", async () => {
 		const bytes = await archive({ "abkit/ABHost": "#!/bin/sh\n" });
 		const requests: string[] = [];
-		const root = path.join(temp.path(), "tern-abkit");
+		const root = path.join(temp.path(), "managed-abkit");
 		const version = path.join(root, "versions", "0.0.9");
-		await Bun.write(path.join(root, "manager.json"), JSON.stringify({ manager: "tern", name: "Tern" }));
+		await Bun.write(path.join(root, "manager.json"), JSON.stringify({ manager: "another-app", name: "Another App" }));
 		await executable(path.join(version, "ABHost"));
 		await Bun.write(path.join(version, ENGINE_VERSION_FILE), "0.0.9\n");
 		const engineDir = path.join(temp.path(), "lib", "abkit");

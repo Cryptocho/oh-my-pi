@@ -14,18 +14,13 @@
  *
  * Terminal looks: `src/ui/styles/messages/notice.ts`.
  */
-import { actionRef, type JSXNode, nativeRendering, type Reactive, read, signal } from "@oh-my-pi/pi-tui";
-import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
-import type { TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import { formatDuration } from "@oh-my-pi/pi-utils";
+import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { BackgroundTanDispatchDetails, TanResultDetails } from "../../../session/transcript/messages";
-import type { StatusDelivery } from "../../../modes/view-model/chrome/status-notice";
-import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
-import { TanNote, type TangentView } from "../../fleet/tangent";
 import type { NotificationRule } from "../../../session/transcript/ttsr-notification";
 import { expandKeyLabel } from "../../keys/hints";
-import { cardExpansion } from "../expansion";
 import { ansiSpans } from "./spans";
 
 export type NoticeTone = "info" | "success" | "warning" | "error";
@@ -113,44 +108,16 @@ export function NoticeLine(props: { tone: "warning" | "error"; message: string }
 	);
 }
 
-/** One status row: colored parts joined by spaces (absent parts skipped), and its native notice row. */
+/** One status row: colored parts joined by spaces (absent parts skipped). */
 export interface StatusRow {
 	readonly parts: readonly ({ readonly text: string; readonly color?: string } | undefined)[];
 	/** Cells before the row (and its wrapped continuations); default 1. */
 	readonly indent?: number;
-	readonly native: {
-		readonly tone: NoticeTone;
-		readonly icon?: string;
-		readonly message: readonly TspSpan[];
-		/** A body row: joins the notice row before it natively. */
-		readonly body?: boolean;
-	};
 }
 
-/** A block of status rows (background job lines, dispatch breadcrumbs). */
+/** A block of terminal status rows (background job lines, dispatch breadcrumbs). */
 export function StatusBlock(props: { rows: readonly StatusRow[] }): JSXNode {
-	const groups: { head: StatusRow; body: StatusRow[] }[] = [];
-	for (const row of props.rows) {
-		const last = groups.at(-1);
-		if (row.native.body && last) last.body.push(row);
-		else groups.push({ head: row, body: [] });
-	}
-	return (
-		<col role="omp.status-block" term={{ rows: props.rows }}>
-			{groups.map(group => (
-				<Notice
-					tone={group.head.native.tone}
-					icon={group.head.native.icon}
-					message={group.head.native.message}
-					body={
-						group.body.length > 0
-							? group.body.map(row => <text spans={row.native.message} wrap="word" />)
-							: undefined
-					}
-				/>
-			))}
-		</col>
-	);
+	return <col role="omp.status-block" term={{ rows: props.rows }} />;
 }
 
 /** Project a status onto the host without making the ANSI transcript depend on its delivery. */
@@ -159,31 +126,8 @@ export function StatusNotice(props: {
 	message: string;
 	/** Theme color the terminal draws the line in. */
 	color?: string;
-	/** An action the toast offers (Undo). */
-	action?: { act: string; label: string };
-	/** The native treatment selected by the status policy. */
-	delivery: StatusDelivery;
-	onAction?: (act: string) => void;
 }): JSXNode {
-	const term = { message: props.message, color: props.color };
-	if (props.delivery === "terminal") return <col role="omp.toast.status" hidden={nativeRendering} term={term} />;
-	if (props.delivery === "inline") {
-		return <Notice tone="info" message={ansiSpans(props.message)} term={{ status: term }} />;
-	}
-	const text = stripEscapes(props.message);
-	return props.action ? (
-		<toast
-			role="omp.toast.status"
-			tone={props.delivery}
-			text={text}
-			action={props.action.act}
-			label={props.action.label}
-			term={term}
-			onAction={act => props.onAction?.(act)}
-		/>
-	) : (
-		<toast role="omp.toast.status" tone={props.delivery} text={text} term={term} />
-	);
+	return <col role="omp.toast.status" term={{ message: props.message, color: props.color }} />;
 }
 
 /** The idle recap: where the session stands, written while the user was away. */
@@ -224,13 +168,7 @@ export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatch
 	const agentId = props.details?.agentId;
 	const work = props.details?.work ? previewWork(props.details.work) : undefined;
 	const symbols = currentTheme().symbols;
-	const message: TspSpan[] = [
-		{ t: "Tangent dispatched" },
-		{ t: " · ", s: "dim" },
-		{ t: agentId ?? `task ${jobId}`, s: "dim" },
-	];
-	if (work) message.push({ t: " · ", s: "dim" }, { t: work, s: "dim" });
-	const block = (
+	return (
 		<StatusBlock
 			rows={[
 				{
@@ -243,37 +181,21 @@ export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatch
 						{ text: agentId ?? jobId, color: "accent" },
 						work ? { text: `${symbols.symbol("format.dash")} ${work}`, color: "dim" } : undefined,
 					],
-					native: { tone: "info", icon: "output", message },
 				},
 			]}
 		/>
 	);
-	// Natively a named tangent is its card: live at the transcript's end, then its result's.
-	return agentId === undefined ? block : <col hidden={() => nativeRendering() || undefined}>{block}</col>;
 }
 
-/**
- * A finished `/tan` breadcrumb (or a tangent's reply to a message from Main), never shown to the
- * model: natively the tangent's card with its report in full ({@link TanNote}), one compact line
- * in a text terminal. The card folds in place; its other acts go to `tangents`.
- */
-export function TangentResult(props: { details?: Partial<TanResultDetails>; tangents?: TangentView }): JSXNode {
+/** A finished `/tan` breadcrumb (or a tangent's reply from Main), never shown to the model. */
+export function TangentResult(props: { details?: Partial<TanResultDetails> }): JSXNode {
 	const details = props.details;
 	const name = details?.agentId ?? details?.jobId ?? "unknown";
 	const work = details?.work ? previewWork(details.work) : undefined;
 	const duration = typeof details?.durationMs === "number" ? formatDuration(details.durationMs) : undefined;
 	const failed = details?.failed === true;
 	const title = failed ? "Tangent failed" : "Tangent finished";
-	const report = details?.report ?? "";
-	const meta = [
-		duration,
-		details?.tokens ? `${formatNumber(details.tokens)} tok` : undefined,
-		details?.cost ? formatCost(details.cost) : undefined,
-	]
-		.filter(Boolean)
-		.join(" · ");
 	const symbols = currentTheme().symbols;
-	// The terminal reads only the parts (`paintStatusBlock`); natively the card stands for the row.
 	const parts: StatusRow["parts"] = [
 		{
 			text: `${symbols.symbol(failed ? "status.error" : "status.success")} ${title}`,
@@ -283,41 +205,7 @@ export function TangentResult(props: { details?: Partial<TanResultDetails>; tang
 		work ? { text: `${symbols.symbol("format.dash")} ${work}`, color: "dim" } : undefined,
 		duration ? { text: `(${duration})`, color: "dim" } : undefined,
 	];
-	const folded = signal(false);
-	const onAction = (act: string, value: string | undefined): void => {
-		const { name: verb, ref } = actionRef(act, value);
-		switch (verb) {
-			case "tan.fold":
-				folded.set(true);
-				return;
-			case "tan.expand":
-				folded.set(false);
-				return;
-			case "tan.copy":
-				props.tangents?.copy(report);
-				return;
-			default:
-				props.tangents?.act(verb, ref);
-		}
-	};
-	return (
-		<col role="omp.status-block" term={{ rows: [{ parts }] }} onAction={(act, event) => onAction(act, event.value)}>
-			{() => (
-				<TanNote
-					card={{
-						key: name,
-						id: name,
-						status: failed ? "failed" : "done",
-						work: details?.work ?? "",
-						meta,
-						body: { kind: "report", text: report },
-						folded: folded(),
-						focused: props.tangents?.focused() === name,
-					}}
-				/>
-			)}
-		</col>
-	);
+	return <StatusBlock rows={[{ parts }]} />;
 }
 
 /** What a boxed notice draws in a text terminal. */
@@ -328,16 +216,6 @@ export interface NoticeBox {
 	readonly icon?: string;
 	/** Body texts under a blank row. */
 	readonly body?: readonly string[];
-}
-
-/** Native presentation of a boxed notice. */
-export interface NoticeNative {
-	readonly head: TspText;
-	readonly body?: JSXNode;
-	/** Body clamp while collapsed; makes the card collapsible. */
-	readonly preview?: TspPreview;
-	/** An inline notice (an icon and one line, the body a disclosure under it) instead of a toned card. */
-	readonly inline?: { readonly icon: string };
 }
 
 /** A boxed transcript notice (tool activity: hidden with it). */
@@ -353,20 +231,9 @@ export interface MessageNoticeProps {
 	readonly expanded: Reactive<boolean>;
 	/** Tool activity shown (default true). */
 	readonly visible?: Reactive<boolean>;
-	readonly onToggle?: (expanded: boolean) => void;
 	/** The terminal box for the expansion state. */
 	readonly box: (expanded: boolean) => NoticeBox;
-	readonly native: Reactive<NoticeNative>;
 }
-
-const SEVERITY_TONE: Readonly<Record<string, TspTone>> = {
-	error: "error",
-	warning: "warning",
-	success: "success",
-	accent: "accent",
-	dim: "muted",
-	muted: "muted",
-};
 
 /** The box facts the terminal look reads. */
 function boxTerm(props: MessageNoticeProps, expanded: () => boolean): () => Record<string, unknown> {
@@ -380,61 +247,8 @@ function boxTerm(props: MessageNoticeProps, expanded: () => boolean): () => Reco
 
 /** A boxed notice. */
 export function MessageNotice(props: MessageNoticeProps): JSXNode {
-	const native = (): NoticeNative => read(props.native);
 	const hidden = (): true | undefined => (props.visible === undefined || read(props.visible) ? undefined : true);
-	const tone = SEVERITY_TONE[props.severity ?? "warning"] ?? "warning";
-	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
-	const term = boxTerm(props, expanded);
-	const view = untrackedNative(props);
-	if (view.inline) {
-		const icon = view.inline.icon;
-		const hasBody = (): boolean => {
-			const body = native().body;
-			return Array.isArray(body) ? body.length > 0 : body !== undefined && body !== null && body !== false;
-		};
-		return (
-			<section
-				role={props.role}
-				tone={tone}
-				collapsible={hasBody}
-				collapsed={() => (hasBody() ? !expanded() : undefined)}
-				hidden={hidden}
-				term={term}
-				onToggle={toggle}
-			>
-				<row key="head" gap="sm">
-					<icon name={icon} />
-					<text spans={() => headSpans(native().head)} truncate="end" />
-				</row>
-				{() => native().body}
-			</section>
-		);
-	}
-	const collapsible = view.preview !== undefined;
-	return (
-		<card
-			role={props.role}
-			tone={tone}
-			head={() => native().head}
-			collapsible={collapsible}
-			collapsed={() => (collapsible ? !expanded() : undefined)}
-			preview={() => native().preview}
-			hidden={hidden}
-			term={term}
-			onToggle={toggle}
-		>
-			{() => native().body}
-		</card>
-	);
-}
-
-function untrackedNative(props: MessageNoticeProps): NoticeNative {
-	const native = props.native;
-	return typeof native === "function" ? native() : native;
-}
-
-function headSpans(head: TspText): readonly TspSpan[] {
-	return typeof head === "string" ? [{ t: head }] : head;
+	return <col role={props.role} hidden={hidden} term={boxTerm(props, () => read(props.expanded))} />;
 }
 
 /** Rules a collapsed multi-rule notice lists before eliding the rest. */
@@ -492,45 +306,15 @@ export function TtsrNotice(props: {
 	rules: Reactive<readonly NotificationRule[]>;
 	expanded: Reactive<boolean>;
 	visible?: Reactive<boolean>;
-	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	const rules = (): readonly NotificationRule[] => read(props.rules);
 	return (
-		<col>
-			<MessageNotice
-				role="omp.notice.ttsr"
-				expanded={props.expanded}
-				visible={props.visible}
-				onToggle={props.onToggle}
-				box={expanded => ttsrBox(rules(), expanded)}
-				native={() => {
-					const list = rules();
-					const single = list.length === 1 ? list[0] : undefined;
-					const head: TspSpan[] = single
-						? [
-								{ t: "Rule applied: ", s: "warning" },
-								{ t: single.name, s: "mono strong" },
-							]
-						: [
-								{ t: `${list.length} rules applied: `, s: "warning" },
-								{
-									t: list.map(rule => rule.name).join(", "),
-									s: "mono strong",
-								},
-							];
-					const body = list.flatMap(rule => {
-						const desc = ruleDescription(rule);
-						if (single)
-							return desc ? [<text propKey={rule.name} spans={[{ t: desc, s: "em" }]} wrap="word" />] : [];
-						const spans: TspSpan[] = desc
-							? [{ t: rule.name, s: "strong" }, { t: ": " }, { t: desc, s: "em" }]
-							: [{ t: rule.name, s: "strong" }];
-						return [<text propKey={rule.name} spans={spans} wrap="word" />];
-					});
-					return { head, body, inline: { icon: "shield-alert" } };
-				}}
-			/>
-		</col>
+		<MessageNotice
+			role="omp.notice.ttsr"
+			expanded={props.expanded}
+			visible={props.visible}
+			box={expanded => ttsrBox(rules(), expanded)}
+		/>
 	);
 }
 
@@ -540,14 +324,7 @@ export interface ReminderTodo {
 	readonly status: string;
 }
 
-const CHECKLIST_STATUS: Readonly<Record<string, TspChecklistItem["status"]>> = {
-	pending: "pending",
-	in_progress: "active",
-	completed: "done",
-	abandoned: "dropped",
-};
-
-/** The agent stopped with open todos: a reminder checklist natively, a warning box in the terminal. */
+/** The agent stopped with open todos: a warning box in the transcript. */
 export function TodoReminder(props: {
 	todos: readonly ReminderTodo[];
 	attempt: number;
@@ -560,21 +337,7 @@ export function TodoReminder(props: {
 	const unchecked = currentTheme().symbols.symbol("checkbox.unchecked");
 	const list = props.todos.map(todo => `  ${unchecked} ${todo.content}`).join("\n");
 	return (
-		<checklist
-			mode="reminder"
-			phases={[
-				{
-					id: "p0",
-					title: "",
-					collapsed: false,
-					items: props.todos.map((todo, index) => ({
-						id: `p0.${index}`,
-						text: todo.content,
-						status: CHECKLIST_STATUS[todo.status] ?? "pending",
-					})),
-				},
-			]}
-			note={note}
+		<col
 			role="omp.notice.todo"
 			hidden={() => (props.visible === undefined || read(props.visible) ? undefined : true)}
 			term={{

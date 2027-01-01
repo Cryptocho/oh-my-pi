@@ -38,9 +38,8 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
 /**
  * Value flags that keep the frame valid; the value follows as the next token or
  * after `=`. `--append-system-prompt` only reaches the model, never the first
- * frame (terminal hosts such as Tern pass it on every launch);
- * `--config` overlays are checked once read (`overlaysKeepPrepaint`);
- * `--prepaint` picks the mode.
+ * frame. `--config` overlays are checked once read (`overlaysKeepPrepaint`),
+ * and `--prepaint` picks the mode.
  */
 const PREPAINT_VALUE_FLAGS: Record<string, true> = {
 	"--append-system-prompt": true,

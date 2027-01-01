@@ -33,8 +33,6 @@ import { relayEndpointsToSearch } from "./relay/discovery";
 import { isRelayOnly, type RelayKind } from "./relay/kind";
 import { relayExtensionNotice, resolveWslRelay } from "./relay/probe";
 import { getWslNetworkingMode } from "./relay/wsl-networking";
-import { describeTernTargets, listTernBlocks, type TernTarget, ternTargets } from "./tern/blocks";
-import { isTernUnavailable } from "./tern/wire";
 import { WebKitUnavailableError } from "./webkit/host";
 import { installWebKitEngine, webKitEngineToInstall } from "./webkit/install";
 import { VIEWER_PLATFORMS } from "./webkit/kind";
@@ -56,8 +54,6 @@ import {
 	sameAllowedDomains,
 	type TabOpener,
 	type TabSession,
-	type TernTabSession,
-	ternBlocksTaken,
 } from "./tab-supervisor";
 import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
 import { actInTab, expectInTab, type TabActOptions } from "./act";
@@ -97,12 +93,10 @@ const browserSchema = type({
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
-		"browser to drive: 'relay' (the user's Chrome), 'tern' (Tern picture-in-picture), 'webkit', 'chromium' (managed), 'own' (omp's own browser: WebKit if installed, else Chromium), 'auto' (default choice without the relay), a CDP endpoint URL to attach to, or an executable path to spawn",
+		"browser to drive: 'relay' (the user's Chrome), 'webkit', 'chromium' (managed), 'own' (omp's own browser: WebKit if installed, else Chromium), 'auto' (default choice without the relay), a CDP endpoint URL to attach to, or an executable path to spawn",
 	),
 	"argv?": type("string[]").describe("extra cli args when app is an executable path"),
-	"target?": type("string").describe(
-		"URL/title substring picking the page to drive; inside Tern, adopts the user's browser block (or its id)",
-	),
+	"target?": type("string").describe("URL/title substring picking the page to drive"),
 	"viewport?": viewportSchema,
 	"wait_until?": type("'load' | 'domcontentloaded' | 'networkidle' | 'networkidle0' | 'networkidle2'").describe(
 		"navigation wait condition",
@@ -361,24 +355,22 @@ export async function invokeBrowser(
 }
 
 /**
- * `parameters` with an object `app` (`{tern: false}`, `{relay: true, target}`, `{cdp_url}`, `{path, args}`), the
- * shape `app` had before it became one string, read as the string call that means the same: its `target` and
- * `args` go top-level unless given there too.
+ * Read supported legacy browser selectors as their string equivalents. Do not let an unsupported
+ * explicit selector silently use the default browser, which can be the user's Chrome.
  */
 function withStringApp(parameters: unknown): unknown {
 	if (!isRecord(parameters) || !isRecord(parameters.app)) return parameters;
 	const legacy = parameters.app;
 	const { app: _, ...rest } = parameters;
 	const cdpUrl = legacy.cdp_url ?? legacy.cdpUrl;
-	let app: string | undefined;
+	let app: string;
 	if (typeof cdpUrl === "string") app = cdpUrl;
 	else if (typeof legacy.path === "string") app = legacy.path;
 	else if (legacy.relay === true) app = "relay";
-	else if (legacy.tern === true) app = "tern";
 	else if (legacy.tern === false) app = "own";
-	else if (legacy.relay === false) app = "auto";
-	const normalized: Record<string, unknown> = { ...rest };
-	if (app !== undefined) normalized.app = app;
+	else if (legacy.relay === false && !("tern" in legacy)) app = "auto";
+	else throw new ToolError('Unsupported browser app option. Pass a string, for example app: "own".');
+	const normalized: Record<string, unknown> = { ...rest, app };
 	const argv = legacy.args ?? legacy.argv;
 	if (normalized.argv === undefined && Array.isArray(argv)) normalized.argv = argv;
 	if (normalized.target === undefined && typeof legacy.target === "string") normalized.target = legacy.target;
@@ -399,10 +391,6 @@ function puppeteerViewport(viewport: EmulationViewport): Viewport {
 /**
  * Open (or reuse) a tab, falling back when the browser chosen automatically
  * cannot host it, and saying so in the result:
- * - A Tern PiP (not forced with `app: "tern"`) that Tern cannot show — no
- *   window, an unsupported platform, a refused or failed connection — goes to
- *   omp's own browser, as an open outside Tern would. Adopting a Tern block
- *   (`target`) never falls back: no other browser has that page.
  * - omp's WebKit host (not forced with `app: "webkit"`) that cannot start,
  *   cannot open its first tab, or could not be downloaded
  *   ({@link installWebKitForOpen}) goes to managed Chromium.
@@ -426,16 +414,13 @@ async function openBrowser(
 	if (held) claimTabName(held, opener, replacesTab(held, params) ? "replace" : "reuse");
 	const webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
 	const resolved = await resolveBrowserKind(params, session);
-	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;
 	const autoWebKit = params.app !== "webkit";
 	const existing = getTab(name);
 	// cmux is only ever chosen automatically; a live cmux tab under the name stays there.
 	const autoCmux = resolved.kind === "cmux" && existing?.kindTag !== "cmux";
 	const existingKind = existing?.browser.kind;
 	let kind = resolved;
-	if (autoTern && existing && existing.kindTag !== "tern") {
-		kind = existing.browser.kind;
-	} else if (
+	if (
 		existingKind?.kind === "headless" &&
 		params.headed === undefined &&
 		(!params.insecure || existingKind.insecure) &&
@@ -481,7 +466,7 @@ async function openBrowser(
 	}
 	const startedAt = performance.now();
 	/** Why each browser tried before `kind` could not take the open. */
-	const failures: Array<{ backend: "tern" | "webkit" | "cmux"; reason: string }> =
+	const failures: Array<{ backend: "webkit" | "cmux"; reason: string }> =
 		webkitDownloadFailure === undefined ? [] : [{ backend: "webkit", reason: webkitDownloadFailure }];
 	// The WebKit engine always checks HTTPS certificates and has no mobile or touch emulation: such an open needs Chromium.
 	const chromiumOnly = params.insecure
@@ -499,11 +484,9 @@ async function openBrowser(
 		}
 		const opened = kind.kind === "webkit" ? "omp's WebKit browser" : "Chromium";
 		const notes = failures.map(failure =>
-			failure.backend === "tern"
-				? `Tern cannot show a browser here (${failure.reason}); opened ${opened} instead. Pass app: "own" to skip Tern, or app: "tern" to require it.`
-				: failure.backend === "cmux"
-					? `cmux could not open a browser surface here (${failure.reason}); opened ${opened} instead. Pass app: "own" to skip cmux.`
-					: `omp's WebKit browser could not take this open (${failure.reason}); opened Chromium instead. Pass app: "chromium" to skip it, or app: "webkit" to require it.`,
+			failure.backend === "cmux"
+				? `cmux could not open a browser surface here (${failure.reason}); opened ${opened} instead. Pass app: "own" to skip cmux.`
+				: `omp's WebKit browser could not take this open (${failure.reason}); opened Chromium instead. Pass app: "chromium" to skip it, or app: "webkit" to require it.`,
 		);
 		const remainingMs = Math.max(1, timeoutMs - (performance.now() - startedAt));
 		try {
@@ -511,10 +494,7 @@ async function openBrowser(
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			let next: BrowserKind;
-			if (kind.kind === "tern" && autoTern && isTernUnavailable(error)) {
-				failures.push({ backend: "tern", reason: error.message });
-				next = ownBrowserKind(params, session);
-			} else if (kind.kind === "webkit" && autoWebKit && error instanceof WebKitUnavailableError) {
+			if (kind.kind === "webkit" && autoWebKit && error instanceof WebKitUnavailableError) {
 				failures.push({ backend: "webkit", reason: error.message });
 				next = chromiumKind(params, session);
 			} else if (kind.kind === "cmux" && autoCmux && error instanceof CmuxUnavailableError) {
@@ -523,7 +503,7 @@ async function openBrowser(
 			} else {
 				throw error;
 			}
-			// A Tern, WebKit or cmux tab under this name whose window or host went away still holds the
+			// A WebKit or cmux tab under this name whose host or surface went away still holds the
 			// name: release that one (and only that one) so the next browser's tab can take it. Another
 			// agent may have opened it meanwhile: that tab is not this open's to release.
 			const stale = getTab(name);
@@ -838,13 +818,9 @@ async function openOnKind(
 		let opened = `${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`;
 		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${details.url}`;
 		if (title) opened += `, titled ${JSON.stringify(title)}`;
-		const lines = [
-			opened,
-			...(tab.backend === "tern" ? ternNotes(tab, params.viewport) : []),
-			...notes,
-			result.note,
-			relayNotice,
-		].filter((line): line is string => typeof line === "string");
+		const lines = [opened, ...notes, result.note, relayNotice].filter(
+			(line): line is string => typeof line === "string",
+		);
 		return toolResult(details).text(lines.join("\n")).done();
 	} catch (error) {
 		// Caller cancellation stays a ToolAbortError; the requested timeout
@@ -856,11 +832,7 @@ async function openOnKind(
 	}
 }
 
-/**
- * The pages `target` can adopt, from the browser an open with `target` would drive: a Tern window's browser
- * blocks, the relay's Chrome pages, or the pages of an attached CDP endpoint. The relay and Tern are acquired as
- * an open does (the loopback relay starts on demand) and released again; a CDP endpoint answers its `/json` list.
- */
+/** Pages `target` can adopt: relay tabs or pages of an attached CDP endpoint. */
 async function listTargets(
 	session: ToolSession,
 	params: BrowserParams,
@@ -868,11 +840,10 @@ async function listTargets(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	// Resolve as an open naming a target: inside Tern that selects Tern even when the `browser.tern` setting is off.
 	const resolved = await resolveBrowserKind({ ...params, target: params.target ?? "" }, session);
-	if (resolved.kind !== "tern" && resolved.kind !== "relay" && resolved.kind !== "connected") {
+	if (resolved.kind !== "relay" && resolved.kind !== "connected") {
 		throw new ToolError(
-			`No pages to adopt here (the browser would be ${describeKind(resolved)}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: "relay" or the browser.relay setting), or at a CDP endpoint (app: "http://127.0.0.1:9222" or the browser.cdpUrl setting).`,
+			`No pages to adopt here (the browser would be ${describeKind(resolved)}): targets exist with the omp relay (app: "relay" or the browser.relay setting), or at a CDP endpoint (app: "http://127.0.0.1:9222" or the browser.cdpUrl setting).`,
 		);
 	}
 	details.browser = resolved.kind;
@@ -894,17 +865,12 @@ async function listTargets(
 		);
 		holdBrowser(browser);
 		try {
-			let targets: TernTarget[] | CdpTarget[];
+			let targets: CdpTarget[];
 			let text: string;
 			if (kind.kind === "relay") {
 				({ targets, text } = await untilAborted(listSignal, () =>
 					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session, kind), listSignal),
 				));
-			} else if ("tern" in browser) {
-				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
-				const taken = ternBlocksTaken();
-				targets = ternTargets(blocks, taken);
-				text = describeTernTargets(blocks, taken);
 			} else {
 				throw new ToolError(`${describeKind(kind)} has no pages to adopt.`);
 			}
@@ -1144,13 +1110,8 @@ async function runBrowser(
 }
 
 function describeBrowser(tab: TabSession): string {
-	if (tab.backend === "tern") {
-		const adopted = tab.ternTab.adopted;
-		if (!adopted) return `Tern browser picture-in-picture (pane ${tab.browser.kind.pane})`;
-		return `the user's Tern browser block ${adopted.block} (${adopted.owner === null ? "docked" : "picture-in-picture"})`;
-	}
 	if (tab.backend === "webkit") {
-		return tab.browser.webkit.isShown(tab.ternTab.block)
+		return tab.browser.webkit.isShown(tab.webkitTab.block)
 			? "omp's WebKit browser (in a window)"
 			: "omp's headless WebKit browser";
 	}
@@ -1172,37 +1133,6 @@ function describeBrowser(tab: TabSession): string {
 	}
 }
 
-/** Where a Tern tab's page is for the user: whose block it is, whether it is on screen, and whether it got the size asked for. */
-function ternNotes(tab: TernTabSession, requested: { width: number; height: number } | undefined): string[] {
-	const notes: string[] = [];
-	const adopted = tab.ternTab.adopted;
-	// Tern sizes a PiP to fit its pane: the page may get less room than the open asked for.
-	const actual = tab.info.viewport;
-	if (
-		!adopted &&
-		requested &&
-		actual &&
-		(Math.abs(actual.width - requested.width) > 1 || Math.abs(actual.height - requested.height) > 1)
-	) {
-		notes.push(
-			`Tern sized the picture-in-picture ${Math.round(actual.width)}x${Math.round(actual.height)}, not the requested ${requested.width}x${requested.height}; pass app: "own" for a page at exactly that size.`,
-		);
-	}
-	if (adopted) {
-		notes.push(
-			`This is the user's own Tern browser block ${adopted.block} (${JSON.stringify(tab.info.title ?? "")} at ${tab.info.url}); closing the tab releases it to the user without closing it.`,
-		);
-	}
-	if (tab.ternTab.shown === false) {
-		notes.push(
-			adopted
-				? `Not on screen: the user is viewing another Tern tab or session. Block ${adopted.block} shows once they switch to the tab holding it; tell them where it is.`
-				: `Not on screen: the user hid pictures in picture (⌃⌥⌘P), or this Tern shows them only in the tab holding this omp pane (block ${tab.browser.kind.pane}); tell them where it is.`,
-		);
-	}
-	return notes;
-}
-
 function describeKind(kind: BrowserKind): string {
 	switch (kind.kind) {
 		case "headless":
@@ -1215,8 +1145,6 @@ function describeKind(kind: BrowserKind): string {
 			return browserKey(kind);
 		case "cmux":
 			return `cmux:${kind.surface ?? "split"}`;
-		case "tern":
-			return `tern:pane ${kind.pane}`;
 		case "webkit":
 			return "omp's headless WebKit";
 	}

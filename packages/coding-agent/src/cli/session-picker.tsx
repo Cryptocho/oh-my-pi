@@ -64,10 +64,8 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					pinnedIds={pinnedIds}
 					title={options.title}
 					terminalRows={screen.rows}
-					showOverlay={(view, options) => screen.shell.overlays.show(view, options)}
 					fillHeight
 					standalone
-					windowed={() => screen.shell.native() && screen.shell.host?.feature("window") === true}
 					projectName={path.basename(getProjectDir())}
 					onSelect={session => done.resolve(session as T)}
 					onCancel={() => done.resolve(null)}

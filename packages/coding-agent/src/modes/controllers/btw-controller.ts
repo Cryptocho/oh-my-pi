@@ -1,7 +1,6 @@
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { jsx, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import { jsx, type KeyEvent, type PasteEvent } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "../../utils/text-width";
-import type { TspMenuEntry } from "@oh-my-pi/pi-wire";
 import { logger, toError, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	type BtwHistoryRecord,
@@ -24,17 +23,15 @@ import {
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { copyToClipboard } from "../../utils/clipboard";
-import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
+import { BtwHistoryPanel } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
 import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
-import { BtwNote } from "../../ui/overlays/panels/btw-note";
-import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
+import type { OverlayHandle } from "../../ui/shell";
 import { actionKey } from "../../ui/keys/hints";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import "../../ui/styles/apps/screen/look";
-import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
-import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
+import type { BtwInjectState } from "../view-model/overlays/btw-inject";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { RemoteBtwTopic } from "../../remote/protocol";
@@ -61,15 +58,6 @@ interface BtwRequest extends BtwTurnStart {
 	injectEnabled: boolean;
 	/** Set when the request completed while active with visible text: what copy and branch act on. */
 	completed?: { copyText: string; assistantMessage: AssistantMessage };
-}
-
-/** A topic's transcript note (Tern): its signals outlive the block, which a rebuild may drop. */
-interface BtwNoteView {
-	readonly record: Signal<BtwHistoryRecord>;
-	readonly folded: Signal<boolean>;
-	/** Bumped when the host's answers (menu, inject states) changed. */
-	readonly revision: Signal<number>;
-	block: TranscriptBlock | undefined;
 }
 
 function assistantMessageWithReplyText(assistantMessage: AssistantMessage, replyText: string): AssistantMessage {
@@ -122,16 +110,6 @@ export class BtwController {
 	#storeKey: string | undefined;
 	#historyPanel: BtwHistoryModel | undefined;
 	#historyOverlay: OverlayHandle | undefined;
-	/** Tern's transcript notes of the store's topics on the shown branch, by topic id. */
-	#notes = new Map<string, BtwNoteView>();
-	/** The topic whose note the composer talks to (Tern): drafts become its follow-ups (reactive: the composer follows). */
-	readonly #focus = signal<string | undefined>(undefined);
-	readonly #noteHost: BtwNoteHost = {
-		menu: (record, folded) => this.#noteMenu(record, folded),
-		injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
-		canQuote: record => this.#canQuote(record),
-		run: (record, action) => this.#runNoteAction(record, action),
-	};
 	readonly #writes = new Set<Promise<boolean>>();
 	readonly #remoteListeners = new Set<(topic: RemoteBtwTopic) => void>();
 	readonly #failedWrites = new Map<BtwRequest, Error>();
@@ -147,8 +125,6 @@ export class BtwController {
 	readonly #droppedSends = new Map<string, (prompt: DroppedPrompt) => void>();
 	/** Quote status per latest turn; a new follow-up gets a new key and may be quoted again. */
 	readonly #quotes = new Map<string, "sending" | "sent">();
-	/** The newest /btw note: the one the fold key acts on. */
-	readonly #latestEntry = signal<BtwNoteView | undefined>(undefined);
 
 	constructor(
 		private readonly ctx: InteractiveModeContext,
@@ -157,8 +133,6 @@ export class BtwController {
 		this.#remoteMain = options.remoteMain === true;
 		this.#remoteOnly = options.remoteOnly === true;
 	}
-
-	readonly #showImages = () => this.ctx.assistantImagesVisible;
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
 	get #sessionManager(): AgentViewSessionManager {
@@ -197,29 +171,18 @@ export class BtwController {
 		return this.#activeRequest !== undefined && isRunning(this.#activeRequest.record);
 	}
 
-	/** Whether /btw owns Escape: the inline panel, or a note the composer talks to. */
+	/** Whether /btw owns Escape: its inline panel or history overlay. */
 	hasActiveRequest(): boolean {
-		return this.#visible || this.#focus() !== undefined;
-	}
-
-	/** Whether the composer talks to a note: its drafts go to {@link submitFollowUp}. */
-	isFocused(): boolean {
-		return this.#focus() !== undefined;
-	}
-
-	/** Sends a composer draft to the focused note's topic; false when no follow-up started. */
-	submitFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
-		const id = this.#focus.peek();
-		return id === undefined ? Promise.resolve(false) : this.startFollowUp(id, question, undefined, images);
+		return this.#visible || this.#historyOverlay !== undefined;
 	}
 
 	canBranch(): boolean {
 		return this.#branchUnavailableReason() === undefined;
 	}
 
-	/** The answer lives in the inline panel, or in Tern's open history sheet. */
+	/** The answer lives in the inline panel or the open history overlay. */
 	#answerShown(): boolean {
-		return this.#visible || (this.ctx.shell.native() && this.#historyOverlay !== undefined);
+		return this.#visible || this.#historyOverlay !== undefined;
 	}
 
 	/** Whether plain `b` is currently reserved for a completed or pending branch action. */
@@ -237,7 +200,7 @@ export class BtwController {
 			return "a /btw prompt is still sending";
 		if (this.#transitionCount > 0) return "a session operation is in progress";
 		const request = this.#activeRequest;
-		const shown = this.#answerShown() || (request !== undefined && this.#notes.has(request.record.id));
+		const shown = this.#answerShown();
 		if (!shown || !request || !isCopyable(request.panel)) return "the answer is not ready";
 		if (request.session !== this.ctx.session || this.ctx.focusedAgentId)
 			return "only main-session answers can be branched";
@@ -312,10 +275,6 @@ export class BtwController {
 			this.#hint("/btw branch is in progress");
 			return true;
 		}
-		if (this.#focus.peek() !== undefined) {
-			this.#focus.set(undefined);
-			return true;
-		}
 		if (!this.#visible) return false;
 		if (!this.handleCancel()) this.#hideInline();
 		return true;
@@ -369,22 +328,6 @@ export class BtwController {
 		return state && turnIndex === getBtwTurns(record).length - 1 ? "pending" : undefined;
 	}
 
-	/** The fold key: minimizes or opens the newest /btw note on screen. */
-	handleFoldKey(): boolean {
-		const view = this.#latestEntry.peek();
-		if (view) {
-			const { id } = view.record.peek();
-			if (this.#notes.get(id) === view) {
-				const fold = !view.folded.peek();
-				view.folded.set(fold);
-				// A folded note no longer takes the composer's drafts.
-				if (fold && this.#focus.peek() === id) this.#focus.set(undefined);
-				return true;
-			}
-		}
-		return this.#hint("No /btw answer to minimize");
-	}
-
 	/** Takes back a dropped prompt that was a /btw send in flight, so it can be retried; returns whether it was. */
 	reclaimDroppedPrompt(prompt: DroppedPrompt): boolean {
 		const reclaim = this.#droppedSends.get(prompt.text);
@@ -408,8 +351,6 @@ export class BtwController {
 			const request = this.#activeRequest;
 			if (request && getBtwTurnKey(request.record) === key) request.panel.setInjected(sent);
 			this.#refreshHistory();
-			const note = this.#notes.get(record.id);
-			if (note) note.revision.set(note.revision.peek() + 1);
 			if (sent) return;
 			if (reason) {
 				this.#error(`Cannot inject /btw prompt: ${reason}`);
@@ -443,13 +384,8 @@ export class BtwController {
 		const conversation = this.#conversation(record);
 		if (!conversation) return;
 		const key = getBtwTurnKey(record);
-		const refresh = (): void => {
-			const note = this.#notes.get(record.id);
-			if (note) note.revision.set(note.revision.peek() + 1);
-			this.#refreshHistory();
-		};
 		this.#quotes.set(key, "sending");
-		refresh();
+		this.#refreshHistory();
 		const images = getBtwTurns(record).flatMap(turn => turn.images ?? []);
 		await this.#sendToMain(
 			renderBtwSteerPrompt(conversation),
@@ -457,7 +393,7 @@ export class BtwController {
 			(sent, reason) => {
 				if (sent) this.#quotes.set(key, "sent");
 				else this.#quotes.delete(key);
-				refresh();
+				this.#refreshHistory();
 				if (sent) this.ctx.showStatus("Quoted the /btw conversation to Main", feedback.receipt);
 				else if (reason) this.#error(`Cannot quote /btw to Main: ${reason}`);
 				else this.#hint("/btw conversation not sent");
@@ -545,8 +481,6 @@ export class BtwController {
 			await this.flush();
 			this.#historyOverlay?.close();
 			if (!this.#remoteOnly) this.#hideInline();
-			this.#focus.set(undefined);
-			this.#notes.clear();
 			this.#activeRequest?.panel.close();
 			this.#activeRequest = undefined;
 			this.#store = undefined;
@@ -706,12 +640,7 @@ export class BtwController {
 				sessionId !== this.#sessionManager.getSessionId();
 			if (stale()) return false;
 			if (!trimmedQuestion) {
-				const panel = this.#showHistory(store);
-				// Tern: reopening lands on the side question put away while it answered.
-				const active = this.#activeRequest;
-				if (this.ctx.shell.native() && active?.store === store && this.#isActiveRequest(active)) {
-					panel.showRecord(active.record.id);
-				}
+				this.#showHistory(store);
 				return true;
 			}
 			// A just-cancelled/completed turn may still be publishing its checkpoint.
@@ -741,9 +670,7 @@ export class BtwController {
 				injectEnabled: !this.#remoteOnly && this.#injectEnabled(),
 			};
 			this.#activeRequest = request;
-			// Tern draws the topic as a note in its transcript; the text renderer keeps the inline panel.
-			const native = this.ctx.shell.native();
-			this.#visible = !this.#remoteOnly && !native && (!previous || !this.#historyOverlay);
+			this.#visible = !this.#remoteOnly && (!previous || !this.#historyOverlay);
 			if (this.#visible) this.#mountInline(request);
 			else if (!this.#remoteOnly) this.ctx.shell.dock.slot("btw").clear();
 			if (!(await this.#persist(request))) {
@@ -768,15 +695,6 @@ export class BtwController {
 			}
 			this.#refreshHistory();
 			this.#notifyRemote(request.record);
-			const note = native ? this.#notes.get(request.record.id) : undefined;
-			if (note) {
-				note.record.set(request.record);
-				note.folded.set(false);
-			} else if (native && !previous && !this.#remoteOnly) {
-				const created = this.#createNote(request.record, false);
-				this.#latestEntry.set(created);
-				this.#mountNote(created);
-			}
 			void this.#answer(request);
 			return true;
 		} catch (error) {
@@ -797,8 +715,6 @@ export class BtwController {
 		const isActive = (record: BtwHistoryRecord): boolean => record.id === this.#activeRequest?.record.id;
 		const panel = new BtwHistoryModel({
 			records: this.#historyRecords(store),
-			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
-			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
@@ -834,15 +750,15 @@ export class BtwController {
 				: undefined,
 			injectKey: injectKey === undefined ? undefined : canonicalKeyId(injectKey),
 			terminalRows: () => this.ctx.shell.size().rows,
-			// Tern has no inline panel: Esc puts the sheet away, `x` cancels.
-			escapeHides: this.ctx.shell.native(),
+			escapeHides: false,
 		});
 		this.#historyPanel = panel;
 		// The sheet rebuilds its node on every change, so the overlay (stable) holds focus and feeds the model.
 		const handle = this.ctx.shell.overlays.show(
 			() =>
 				jsx("overlay", {
-					...(this.ctx.shell.native() ? btwHistorySheet(panel) : { size: "full", role: "omp.app.screen" }),
+					size: "full",
+					role: "omp.app.screen",
 					onKey: (key: KeyEvent) => panel.key(key),
 					onPaste: (paste: PasteEvent) => {
 						if (!panel.composer) return false;
@@ -853,7 +769,7 @@ export class BtwController {
 				}),
 			// The terminal sheet covers the whole screen: a prompt that asks for the keys meanwhile
 			// (an ask, an approval) gets them when the sheet closes, not while it hides that prompt.
-			{ onClose: () => this.#historyClosed(handle), blockUnderlyingFocus: !this.ctx.shell.native() },
+			{ onClose: () => this.#historyClosed(handle), blockUnderlyingFocus: true },
 		);
 		this.#historyOverlay = handle;
 		// Image pastes (Ctrl+V, dropped paths) attach to the follow-up being written.
@@ -880,24 +796,19 @@ export class BtwController {
 		if (this.#historyPanel && this.#store) this.#historyPanel.update(this.#historyRecords(this.#store));
 	}
 
-	/** The history sheet closed (Esc, Close, or the shell closing every overlay); focus went back where it was. */
+	/** The history page closed (Esc, Close, or the shell closing every overlay); focus went back where it was. */
 	#historyClosed(handle: OverlayHandle): void {
 		if (this.#historyOverlay !== handle) return;
 		this.#historyOverlay = undefined;
 		this.#historyPanel?.dispose();
 		this.#historyPanel = undefined;
 		if (this.ctx.promptPasteTarget?.node === handle.node) this.ctx.promptPasteTarget = undefined;
-		// Closing while a BTW still answers keeps it running: text mode returns
-		// to its inline panel; Tern answers in its note, or says how to get back.
+		// Closing while a BTW still answers keeps it running and returns to its inline panel.
 		const request = this.#activeRequest;
 		if (!request || !this.#isActiveRequest(request) || !isRunning(request.record)) return;
-		if (!this.ctx.shell.native()) {
-			request.panel.setAnswer(getBtwLatestTurn(request.record).answer);
-			this.#visible = true;
-			this.#mountInline(request);
-		} else if (!this.#notes.has(request.record.id)) {
-			this.#hint("/btw is still answering in the background · /btw to reopen it");
-		}
+		request.panel.setAnswer(getBtwLatestTurn(request.record).answer);
+		this.#visible = true;
+		this.#mountInline(request);
 	}
 
 	#mountInline(request: BtwRequest): void {
@@ -905,7 +816,7 @@ export class BtwController {
 			BtwPanel({
 				question: btwQuestionText(request),
 				images: request.images,
-				showImages: this.#showImages,
+				showImages: () => this.ctx.assistantImagesVisible,
 				state: request.panel,
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
@@ -951,7 +862,6 @@ export class BtwController {
 
 	#publish(request: BtwRequest): void {
 		this.#refreshHistory();
-		this.#notes.get(request.record.id)?.record.set(request.record);
 		this.#notifyRemote(request.record);
 	}
 
@@ -1002,12 +912,6 @@ export class BtwController {
 			if (this.#isActiveRequest(request)) {
 				request.panel.setAnswer(replyText);
 				request.panel.markComplete();
-				// Tern: an answer folded away or left only in history says it is ready.
-				if (!this.#remoteOnly && this.ctx.shell.native() && !this.#historyOverlay) {
-					const note = this.#notes.get(request.record.id);
-					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
-					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
-				}
 				if (isCopyable(request.panel)) {
 					request.completed = {
 						copyText: visibleAnswer(request.panel),
@@ -1039,169 +943,6 @@ export class BtwController {
 		this.#visible = false;
 		if (wasVisible) this.ctx.shell.dismissDock("btw");
 		else this.ctx.shell.dock.slot("btw").clear();
-	}
-
-	#createNote(record: BtwHistoryRecord, folded: boolean): BtwNoteView {
-		const note: BtwNoteView = {
-			record: signal(record),
-			folded: signal(folded),
-			revision: signal(0),
-			block: undefined,
-		};
-		this.#notes.set(record.id, note);
-		return note;
-	}
-
-	/** Mounts `note` live (it changes as its topic does) before `before`, else at the transcript's end. */
-	#mountNote(note: BtwNoteView, before?: TranscriptBlock): void {
-		const id = note.record.peek().id;
-		// The note swaps its face (folded line, open column) inside the block's own stable node.
-		note.block = this.ctx.present(
-			() =>
-				BtwNote({
-					record: note.record,
-					showImages: this.#showImages,
-					folded: note.folded,
-					foldKey: () => (this.#latestEntry() === note ? actionKey("app.btw.fold", this.ctx.keybindings) : ""),
-					active: () => this.#focus() === id,
-					revision: note.revision,
-					host: this.#noteHost,
-				}),
-			{ live: true, ...(before ? { before } : {}) },
-		);
-	}
-
-	/** A note's right-click entries: what can be done with its topic now; a press re-checks. */
-	#noteMenu(record: BtwHistoryRecord, folded: boolean): TspMenuEntry[] {
-		const entries: TspMenuEntry[] = [];
-		const status = getBtwLatestTurn(record).status;
-		if (status !== "running" && this.#focus.peek() !== record.id)
-			entries.push({ id: "btw-reply", label: "Follow up", icon: "corner-down-right" });
-		if (this.#canQuote(record))
-			entries.push({ id: "btw-quote", label: "Quote conversation to Main", icon: "message" });
-		if (this.#canSend(record)) entries.push({ id: "btw-inject", label: BTW_INJECT_LABEL });
-		if (getBtwCopyText(record) !== undefined) entries.push({ id: "btw-copy", label: "Copy answer", icon: "copy" });
-		if (this.#conversation(record) !== undefined)
-			entries.push({ id: "btw-copy-conversation", label: "Copy conversation", icon: "copy" });
-		if (this.#activeRequest?.record.id === record.id) {
-			if (status === "running") entries.push({ id: "btw-stop", label: "Stop answer", icon: "stop" });
-			else if (status === "complete" && !record.followUps?.length) {
-				entries.push({ id: "btw-branch", label: "Branch into chat", icon: "branch" });
-			}
-		}
-		entries.push(
-			{ id: "btw-history", label: "Open in BTW history", icon: "history" },
-			"-",
-			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Minimize" },
-		);
-		return entries;
-	}
-
-	/** A note's `<inject>` block: pending while a turn asked with the instruction streams, else as history shows it. */
-	#noteInjectState(record: BtwHistoryRecord, turnIndex: number): BtwInjectState | undefined {
-		if (getBtwTurns(record)[turnIndex]?.status !== "running") return this.#injectState(record, turnIndex);
-		const request = this.#activeRequest;
-		return request?.record.id === record.id && request.injectEnabled ? "pending" : undefined;
-	}
-
-	#runNoteAction(record: BtwHistoryRecord, action: BtwNoteAction): void {
-		const focused = this.#focus.peek() === record.id;
-		switch (action) {
-			case "btw-focus":
-				this.#focus.set(focused ? undefined : record.id);
-				return;
-			case "btw-blur":
-				// A press outside the note; Tern sends one per press, so only the note still focused lets go.
-				if (focused) this.#focus.set(undefined);
-				return;
-			case "btw-expand":
-			case "btw-reply":
-				this.#notes.get(record.id)?.folded.set(false);
-				this.#focus.set(record.id);
-				return;
-			case "btw-fold":
-				this.#notes.get(record.id)?.folded.set(true);
-				if (focused) this.#focus.set(undefined);
-				return;
-			case "btw-copy": {
-				const answer = getBtwCopyText(record);
-				if (answer !== undefined) void this.#copyAnswer(answer);
-				return;
-			}
-			case "btw-copy-conversation": {
-				const conversation = this.#conversation(record);
-				if (conversation !== undefined) void this.#copyAnswer(conversation, undefined, "conversation");
-				return;
-			}
-			case "btw-inject":
-				if (this.#canSend(record)) void this.#inject(record);
-				return;
-			case "btw-quote":
-				if (this.#canQuote(record)) void this.#quote(record);
-				return;
-			case "btw-branch":
-				void this.handleBranch();
-				return;
-			case "btw-stop":
-				if (this.#activeRequest?.record.id === record.id) this.handleCancel();
-				return;
-			case "btw-history":
-				if (this.#store) this.#showHistory(this.#store).showRecord(record.id);
-				return;
-		}
-	}
-
-	/**
-	 * Tern: after a rebuild, puts the branch's topics back before the first newer message, folded
-	 * unless already shown. Opens the view's history if needed, unless that would cancel a question
-	 * answering in another view. Never rejects.
-	 */
-	async placeNotes(): Promise<void> {
-		if (!this.ctx.shell.native()) return;
-		if (this.#store && this.#storeKey === this.#viewStoreKey()) {
-			this.#placeNotes(this.#store);
-			return;
-		}
-		if (this.#answering() || this.#starting || this.#transitionCount > 0) return;
-		const sessionId = this.#sessionManager.getSessionId();
-		try {
-			const store = await this.#loadHistory();
-			if (store === this.#store && sessionId === this.#sessionManager.getSessionId()) this.#placeNotes(store);
-		} catch (error) {
-			logger.warn("BTW notes not restored", { error: toError(error).message });
-		}
-	}
-
-	#placeNotes(store: BtwHistoryStore): void {
-		const shown = new Set(untrack(this.ctx.shell.transcript.blocks));
-		const onBranch = new Set<string>();
-		// Message blocks in transcript order with when their message was created.
-		const anchors: { at: number; block: TranscriptBlock }[] = [];
-		for (const entry of this.#sessionManager.getBranch()) {
-			onBranch.add(entry.id);
-			if (entry.type !== "message") continue;
-			const block = this.ctx.transcriptBlocks.get(entry.message);
-			if (block && shown.has(block)) anchors.push({ at: entry.message.timestamp, block });
-		}
-		const notes = new Map<string, BtwNoteView>();
-		const inserts: { before: TranscriptBlock | undefined; at: number; note: BtwNoteView }[] = [];
-		for (const record of this.#historyRecords(store)) {
-			if (record.leafId !== null && !onBranch.has(record.leafId)) continue;
-			const existing = this.#notes.get(record.id);
-			const note = existing ?? this.#createNote(record, true);
-			if (existing) note.record.set(record);
-			notes.set(record.id, note);
-			// Still in the transcript (a rebuild that kept it): it stays where it is.
-			if (note.block && shown.has(note.block)) continue;
-			const before = anchors.find(anchor => anchor.at > record.createdAt)?.block;
-			inserts.push({ before, at: record.createdAt, note });
-		}
-		// Oldest first: notes before one anchor keep their order, each landing right before it.
-		inserts.sort((a, b) => a.at - b.at);
-		for (const { before, note } of inserts) this.#mountNote(note, before);
-		this.#notes = notes;
-		const focus = this.#focus.peek();
-		if (focus !== undefined && !notes.has(focus)) this.#focus.set(undefined);
 	}
 
 	/** The request is current and its own session is still loaded, whichever view is on screen. */

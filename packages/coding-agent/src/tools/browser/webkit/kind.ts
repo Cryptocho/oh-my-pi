@@ -1,8 +1,8 @@
 /**
  * WebKit mode: omp's own browser engine, ABKit (a patched WPE WebKit), whose
- * host executable runs headless web views and answers Tern's browser protocol
+ * host executable runs headless web views and answers the shared browser protocol
  * over its standard streams (`host.ts`). The engine directory is installed as
- * `~/.o2/lib/abkit`, where Tern looks for it too, and holds the host as
+ * `~/.o2/lib/abkit`, and holds the host as
  * `ABHost` (`ABHost.exe` on Windows). It is the browser an open gets when
  * nothing else is selected and the engine is installed; Chromium takes over
  * when it is not, and for a visible window where the engine ships no viewer.
@@ -79,13 +79,12 @@ function viewerOf(executable: string): string | undefined {
  * `PI_BROWSER_WEBKIT_PATH` and the `browser.webkitPath` setting that is set,
  * else from where the engine is installed ({@link getWebKitHostPath}): a
  * location that is set but holds no executable does not fall through to the
- * next. Like `resolveTernKind`, the
- * setting opts in and the env flag is the final override in both directions.
+ * next. The setting opts in and the env flag is the final override in both directions.
  * `platform` picks the executable's file name inside an engine directory.
  *
  * The path is the executable's real path: the engine finds its helper
  * processes beside its library as loaded, so a host started through a link
- * (Tern links `~/.o2/lib/abkit` to a version) keeps its own version's helpers
+ * keeps its own version's helpers
  * when the link moves on.
  */
 export function resolveWebKitKind(

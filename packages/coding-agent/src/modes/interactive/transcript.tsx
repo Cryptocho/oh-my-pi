@@ -518,7 +518,7 @@ export class TranscriptPresenter {
 		const factory = () => {
 			const fold = cardExpansion(display.toolOutputExpanded);
 			const visible = () => display.toolActivity() !== "hidden";
-			return eventFace(event, fold, visible);
+			return eventFace(event, fold.expanded, visible);
 		};
 		const block = this.#mount(factory, {});
 		this.#settle(block);
@@ -1001,11 +1001,7 @@ export class TranscriptPresenter {
 }
 
 /** omp's own notice for `event`, folding with `fold`; a TTSR notice lists the rules `event` has now. */
-function eventFace(
-	event: Accessor<TranscriptEvent>,
-	fold: { readonly expanded: Accessor<boolean>; readonly toggle: (collapsed: boolean) => void },
-	visible: Accessor<boolean>,
-): JSXNode {
+function eventFace(event: Accessor<TranscriptEvent>, expanded: Accessor<boolean>, visible: Accessor<boolean>): JSXNode {
 	const first = untrack(event);
 	if (first.type === "todo_reminder")
 		return (
@@ -1015,14 +1011,7 @@ function eventFace(
 		const current = event();
 		return current.type === "ttsr_triggered" ? current.rules : first.rules;
 	};
-	return (
-		<TtsrNotice
-			rules={rules}
-			expanded={fold.expanded}
-			onToggle={expanded => fold.toggle(!expanded)}
-			visible={visible}
-		/>
-	);
+	return <TtsrNotice rules={rules} expanded={expanded} visible={visible} />;
 }
 
 /**

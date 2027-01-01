@@ -11,7 +11,7 @@
 import { ToolError } from "../../tool-errors";
 import { isRecord, logger, readLines } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
-import type { TernInputStep } from "../tern/keys";
+import type { WebKitInputStep } from "./keys";
 
 /** How long a viewer may take to check in its Mach service and say so. */
 const READY_TIMEOUT_MS = 5_000;
@@ -19,7 +19,7 @@ const READY_TIMEOUT_MS = 5_000;
 /** What a viewer reports to the host object that started it. */
 export interface WebKitViewerEvents {
 	/** The user's mouse, wheel and keys in `block`'s window, as steps of the host's `input` op. */
-	input(block: number, events: TernInputStep[]): void;
+	input(block: number, events: WebKitInputStep[]): void;
 	/** `block`'s window is gone: the user closed it (`byUser`), or the host stopped presenting the block. */
 	closed(block: number, byUser: boolean): void;
 	/** The viewer process ended; every window went with it. */
@@ -65,7 +65,7 @@ export class WebKitViewer {
 					if (isRecord(message.ready) && typeof message.ready.mach === "string") ready.resolve(message.ready.mach);
 					else if (isRecord(message.input) && typeof message.input.block === "number") {
 						if (Array.isArray(message.input.events)) {
-							events.input(message.input.block, message.input.events as TernInputStep[]);
+							events.input(message.input.block, message.input.events as WebKitInputStep[]);
 						}
 					} else if (isRecord(message.closed) && typeof message.closed.block === "number") {
 						events.closed(message.closed.block, true);

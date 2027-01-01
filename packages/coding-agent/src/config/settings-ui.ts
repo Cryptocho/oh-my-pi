@@ -17,7 +17,6 @@ import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
 import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
-import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 
 /** Condition over the global settings; hidden (false) until they are initialized. */
@@ -28,7 +27,6 @@ function whenSettings(test: (settings: Settings) => boolean): () => boolean {
 const CONDITIONS: Record<string, () => boolean> = {
 	macOS: () => process.platform === "darwin",
 	hasImageProtocol: () => terminalCapabilities().images !== null,
-	nativeRendering: () => nativeRendering(),
 	advisorEnabled: whenSettings(s => cfgAdvisorEnabled.get(s) === true),
 	vimModeEnabled: whenSettings(s => cfgTuiVimMode.get(s) === true),
 	composerPredictionsEnabled: whenSettings(s => cfgComposerPredictions.get(s) === true),

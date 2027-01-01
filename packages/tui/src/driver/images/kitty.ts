@@ -330,7 +330,6 @@ const PLACEHOLDER_TERMINALS: Record<string, true> = {
 	ghostty: true,
 	rio: true,
 	otty: true,
-	tern: true,
 	monstar: true,
 	rex: true,
 };

@@ -1,13 +1,10 @@
 /**
  * The events a node receives, whichever backend renders it.
  *
- * A Tern terminal sends UI events over the Surface Protocol; the terminal
- * backend synthesizes the same events from keys and mouse. Either way a node
+ * The terminal backend synthesizes UI events from keys and mouse, so a node
  * sees one event model: {@link UiEvent} for semantic actions and
  * {@link KeyEvent} for keys its widget did not consume.
  */
-
-import type { TspPicture } from "@oh-my-pi/pi-wire";
 
 /** A semantic UI event, addressed to the node it names (`key` is that node's keypath in its root). */
 export type UiEvent =
@@ -39,8 +36,6 @@ export type UiEvent =
 			readonly item: string;
 			readonly value: boolean | number | string | readonly string[] | null;
 	  }
-	/** An `image` node's annotated picture or edited pasted-text content for a paste chip. */
-	| { readonly type: "change"; readonly key: string; readonly value: TspPicture | string }
 	/** An edit over the selection of an `editor`/`input` (see {@link TextEdit}). */
 	| ({ readonly type: "edit"; readonly key: string } & TextEdit)
 	/** Undo the last change to an `editor`/`input`'s text. */
@@ -94,9 +89,8 @@ export interface TextEdit {
 }
 
 /**
- * The name and ref of an `<act>=<ref>` control's action. Tern sends them apart (`act`, `value`);
- * a terminal synthesizing the event sends `act=value` in one string. `ref` is empty when neither
- * carries one.
+ * The name and ref of an `<act>=<ref>` control's action. `act=value` is accepted
+ * as one string; `ref` is empty when no value is present.
  */
 export function actionRef(act: string, value: string | undefined): { readonly name: string; readonly ref: string } {
 	const split = value === undefined ? act.indexOf("=") : -1;

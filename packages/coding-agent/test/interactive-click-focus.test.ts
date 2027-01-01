@@ -24,7 +24,6 @@ describe("inline click-to-focus geometry", () => {
 	let term: ModeTerminal;
 	let eventBus: EventBus;
 	/** Whether the shell renders natively (Tern took the screen). */
-	const native = signal(false);
 	let modelRegistry: ModelRegistry;
 
 	beforeAll(() => {
@@ -47,9 +46,7 @@ describe("inline click-to-focus geometry", () => {
 		});
 		term = createModeTerminal({ columns: 120, rows: 32 });
 		eventBus = new EventBus();
-		native.set(false);
 		mode = new InteractiveMode(session, "test", () => {}, undefined, eventBus, term.frame);
-		vi.spyOn(mode.shell, "native").mockImplementation(() => native());
 	});
 	afterEach(async () => {
 		vi.restoreAllMocks();

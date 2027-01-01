@@ -1,6 +1,6 @@
 /**
- * `picker` input: what a Tern terminal's picker does with keys and the
- * pointer, as the events it sends. The program owns `selected`, the query
+ * `picker` input: how the terminal widget handles keys and the pointer,
+ * as semantic events. The program owns `selected`, the query
  * and every item; the widget only reports intent:
  *
  * - ↑/↓ move to the neighbouring item (wrapping unless `term.wrap` is

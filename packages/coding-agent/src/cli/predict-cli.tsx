@@ -14,15 +14,7 @@
  * after the typed text, confidence and latency), and the action bar (Tab
  * accepts the first lane's word, Enter clears, Esc quits).
  */
-import {
-	type Accessor,
-	batch,
-	type JSXNode,
-	type KeyEvent,
-	nativeSupports,
-	signal,
-	type UiNode,
-} from "@oh-my-pi/pi-tui";
+import { type Accessor, batch, type JSXNode, type KeyEvent, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { closeDaemonClient } from "../daemon/client";
 import {
@@ -162,46 +154,17 @@ class PredictCompare {
 	}
 }
 
-function ActionButton(props: {
-	act: string;
-	label: string;
-	keys: string;
-	tone?: "accent";
-	native: Accessor<boolean>;
-}): JSXNode {
-	return () =>
-		nativeSupports("button") ? (
-			<button
-				key={props.act}
-				role="omp.btn"
-				text={props.label}
-				actions={{ click: props.act }}
-				title={`${props.label}  ${formatTooltipKey(props.keys)}`}
-				keys={[props.keys]}
-				variant={props.tone === "accent" ? "primary" : undefined}
-				tone={props.tone}
-			/>
-		) : (
-			<row key={props.act} role="omp.btn" align="center" gap="xs" actions={{ click: props.act }} title={props.label}>
-				<text spans={[props.tone ? { s: props.tone, t: props.label } : { t: props.label }]} />
-				{() =>
-					props.native() ? (
-						<kbd keys={[props.keys]} />
-					) : (
-						<text spans={[{ s: "dim", t: formatKeyHint(props.keys) }]} />
-					)
-				}
-			</row>
-		);
+function ActionButton(props: { act: string; label: string; keys: string; tone?: "accent" }): JSXNode {
+	return (
+		<row key={props.act} role="omp.btn" align="center" gap="xs" actions={{ click: props.act }} title={props.label}>
+			<text spans={[props.tone ? { s: props.tone, t: props.label } : { t: props.label }]} />
+			<text spans={[{ s: "dim", t: formatKeyHint(props.keys) }]} />
+		</row>
+	);
 }
 
-function PredictPage(props: {
-	readonly page: PredictCompare;
-	readonly native: Accessor<boolean>;
-	readonly inputRef: (node: UiNode) => void;
-}): JSXNode {
+function PredictPage(props: { readonly page: PredictCompare; readonly inputRef: (node: UiNode) => void }): JSXNode {
 	const page = props.page;
-	const native = props.native;
 	const head = (
 		<row key="head" role="omp.app.head" justify="between" align="center">
 			<row role="omp.app.where" gap="sm" align="center">
@@ -265,10 +228,10 @@ function PredictPage(props: {
 				rows={rows}
 			/>
 			<row key="actions" role="omp.actions" gap="sm" align="center">
-				<ActionButton act="accept" label={`Accept ${ENGINES[0]}`} keys="tab" tone="accent" native={native} />
-				<ActionButton act="clear" label="Clear" keys="enter" native={native} />
+				<ActionButton act="accept" label={`Accept ${ENGINES[0]}`} keys="tab" tone="accent" />
+				<ActionButton act="clear" label="Clear" keys="enter" />
 				<spacer grow={1} />
-				<ActionButton act="quit" label="Quit" keys="escape" native={native} />
+				<ActionButton act="quit" label="Quit" keys="escape" />
 			</row>
 		</col>
 	);
@@ -281,7 +244,7 @@ export async function runPredictCompare(): Promise<void> {
 			const page = new PredictCompare();
 			let input: UiNode | undefined;
 			return {
-				view: () => <PredictPage page={page} native={screen.shell.native} inputRef={node => (input = node)} />,
+				view: () => <PredictPage page={page} inputRef={node => (input = node)} />,
 				focus: root => input ?? root,
 				done: page.done,
 			};

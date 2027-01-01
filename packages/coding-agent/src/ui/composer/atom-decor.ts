@@ -3,8 +3,8 @@ import { type AtomSymbols, formatAtomChip } from "../../atoms";
 import type { PositionedAtom } from "./atom-doc";
 import { draftImageBlob } from "./attachments";
 
-/** An owned display range as Tern edits and copies it. Both endpoints are UTF-16 offsets. */
-export function nativeAtomDecoration(
+/** An owned display range in an editor; both endpoints are UTF-16 offsets. */
+export function atomEditorDecoration(
 	{ from, to, data, image }: PositionedAtom,
 	symbols?: AtomSymbols,
 	loading = false,

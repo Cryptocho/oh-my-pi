@@ -30,7 +30,7 @@ import type {
 	TerminalPort,
 	TerminalStdinListenerMap,
 } from "../io";
-import { isTernPane, TERMINAL_PROFILES } from "../caps/identity";
+import { TERMINAL_PROFILES } from "../caps/identity";
 import { windowsTerminalCellAspect } from "../caps/windows-terminal";
 import {
 	type Env,
@@ -41,14 +41,7 @@ import {
 	type MultiplexerId,
 	multiplexerOwnsColorScheme,
 } from "../mux/detect";
-import {
-	setTmuxPaneApcTitles,
-	spawnTmux,
-	type TmuxRunner,
-	tmuxClientRendersSixel,
-	tmuxSessionSpeaksTsp,
-	wrapPassthrough,
-} from "../mux/tmux";
+import { spawnTmux, type TmuxRunner, tmuxClientRendersSixel, wrapPassthrough } from "../mux/tmux";
 
 /** The stdin surface the input half needs (process.stdin satisfies it). */
 export interface TtyInput {
@@ -93,8 +86,6 @@ export interface ProcessInputOptions {
 	readonly probeTimeoutMs?: number;
 	/** A probe batch without its DA1 answer expires after this long. */
 	readonly replyTimeoutMs?: number;
-	/** An encoded TSP `q hello` to send with the startup probes; its `r hello` answer sets `capabilities.tsp`. */
-	readonly hello?: string;
 	/** Event-loop stall probe for raw multi-line bursts. */
 	readonly isLoopStalled?: () => boolean;
 	/** Runs tmux for the client identity and passthrough lookups. */
@@ -236,7 +227,6 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #nativeConsole: boolean;
 	readonly #probeTimeoutMs: number;
 	readonly #replyTimeoutMs: number;
-	readonly #hello: string | undefined;
 	readonly #decoder: InputDecoder;
 	readonly #multiplexer: MultiplexerId | null;
 	readonly #tmux: TmuxRunner;
@@ -255,21 +245,14 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #resizeListeners = new Set<(columns: number, rows: number) => void>();
 	readonly #capabilityListeners = new Set<(capabilities: TerminalCapabilities) => void>();
 	readonly #disconnectListeners = new Set<(reason: string) => void>();
-	readonly #helloSettledListeners = new Set<() => void>();
 
 	#identity: TerminalIdentity;
 	#capabilities: TerminalCapabilities;
 	#started = false;
-	#drain: { promise: Promise<void>; activity(): void; da1(): void; finish(): void } | undefined;
+	#drain: { promise: Promise<void>; activity(): void; finish(): void } | undefined;
 	#wasRaw = false;
-	/** The `hello` went out with this start's mode probes. */
-	#helloSent = false;
-	/** The batch carrying the `hello` settled without its reply: no TSP terminal reads this pane. */
-	#helloUnanswered = false;
 	#size: { columns: number; rows: number };
 	#sentinels: Sentinel[] = [];
-	/** Counts sent queries until the actual reply, even if its probe owner already timed out. */
-	#unansweredDa1 = 0;
 	#cancels = new Set<() => void>();
 
 	// Keyboard negotiation.
@@ -287,8 +270,6 @@ export class ProcessTerminalInput implements TerminalInput {
 	#rearmPaste = false;
 	/** Glyph Protocol handshake step awaiting a reply. */
 	#glyphPhase: "idle" | "support" | "confirm" = "idle";
-	/** tmux pane APC titles were turned off for TSP (restored on stop). */
-	#tmuxApcTitlesOff = false;
 	/** Console input mode to put back (native Windows console). */
 	#savedConsoleMode: number | null = null;
 	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
@@ -358,7 +339,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#clock = options.clock ?? systemClock;
 		this.#probeTimeoutMs = options.probeTimeoutMs ?? 250;
 		this.#replyTimeoutMs = options.replyTimeoutMs ?? 5000;
-		this.#hello = options.hello;
 		const env = this.#env;
 		const detected = detectTerminal(env, { platform: this.#platform, conpty: options.conpty, tmux: options.tmux });
 		this.#wsl = detected.wsl;
@@ -428,15 +408,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		return () => this.#disconnectListeners.delete(listener);
 	}
 
-	get tspExpected(): boolean {
-		return this.#started && this.#helloSent && !this.#helloUnanswered && isTernPane(this.#env);
-	}
-
-	onHelloSettled(listener: () => void): () => void {
-		this.#helloSettledListeners.add(listener);
-		return () => this.#helloSettledListeners.delete(listener);
-	}
-
 	async start(): Promise<void> {
 		if (this.#started) return;
 		this.#started = true;
@@ -493,19 +464,13 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#startup = false;
 	}
 
-	/**
-	 * Leave echo off and keep consuming bytes after the last frame and surface close.
-	 * Only TSP has asynchronous frame acks: fence it with DA1, behind all older
-	 * probe sentinels. A plain terminal needs no new query (or reply) on exit.
-	 */
+	/** Leave echo off and keep consuming bytes after the last frame. */
 	drainInput(flush: () => Promise<void>): Promise<void> {
 		if (this.#drain) return this.#drain.promise;
 		if (!this.#started || !this.#stdin.isTTY) {
 			this.stop();
 			return flush();
 		}
-		const fence = this.#capabilities.tsp || this.tspExpected;
-		let pending = fence ? this.#unansweredDa1 + 1 : 0;
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let flushed = false;
 		let finished = false;
@@ -518,20 +483,16 @@ export class ProcessTerminalInput implements TerminalInput {
 		};
 		let cancelDeadline: (() => void) | undefined;
 		const activity = (): void => {
-			if (!flushed || finished || pending > 0) return;
+			if (!flushed || finished) return;
 			cancelIdle?.();
 			cancelIdle = this.#clock.schedule(DRAIN_IDLE_MS, finish);
 		};
 		this.#drain = {
 			promise,
 			activity,
-			da1: () => {
-				if (pending > 0 && --pending === 0) activity();
-			},
 			finish,
 		};
 		this.#quiesce();
-		if (fence) this.#port.write(DA1);
 		void flush().then(() => {
 			if (finished) return;
 			// The driver bounds the flush. Only now can the last DA1 have reached the terminal.
@@ -552,7 +513,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#reportedDark = null;
 		this.#cancelHerdrSettle = null;
 		while (this.#sentinels.length) this.#sentinels[0]!.settle();
-		this.#unansweredDa1 = 0;
 		this.#backgroundQuery = null;
 		this.#backgroundQueued = false;
 		this.#startup = false;
@@ -604,10 +564,6 @@ export class ProcessTerminalInput implements TerminalInput {
 			if (this.#platform !== "win32") this.#events.off("SIGWINCH", this.#onOsResize);
 			this.#events.off("exit", this.#onExit);
 			try {
-				if (this.#tmuxApcTitlesOff) {
-					setTmuxPaneApcTitles(true, this.#env, this.#tmux);
-					this.#tmuxApcTitlesOff = false;
-				}
 				if (this.#savedConsoleMode !== null) {
 					this.#consoleMode.restore(this.#savedConsoleMode);
 					this.#savedConsoleMode = null;
@@ -632,7 +588,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#sixelGeometry = false;
 		this.#notifyProbe = null;
 		this.#glyphPhase = "idle";
-		this.#helloSent = false;
 		this.#graphemeClustering = false;
 		this.#alternateScroll = false;
 		this.#alternate = false;
@@ -938,14 +893,6 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
-		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
-			try {
-				const reply = JSON.parse(event.body) as { r?: unknown };
-				if (reply.r === "hello") this.#update({ tsp: true });
-			} catch {
-				// Not JSON: not a hello reply.
-			}
-		}
 		for (const listener of this.#inputListeners) listener(event);
 	}
 
@@ -968,7 +915,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		};
 		const cancelExpiry = this.#schedule(this.#replyTimeoutMs, () => sentinel.settle());
 		this.#sentinels.push(sentinel);
-		this.#unansweredDa1++;
 		this.#port.write(queries + DA1);
 		return promise;
 	}
@@ -997,44 +943,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#glyphPhase = "support";
 			out += GLYPH_SUPPORT_QUERY;
 		}
-		if (this.#hello) {
-			const blocker = this.#tspBlocker();
-			if (blocker === null) {
-				if (this.#multiplexer === "tmux") {
-					setTmuxPaneApcTitles(false, this.#env, this.#tmux);
-					this.#tmuxApcTitlesOff = true;
-				}
-				out += this.#hello;
-				this.#helloSent = true;
-			} else {
-				logger.debug("TSP: hello not sent", { reason: blocker });
-			}
-		}
 		return out;
-	}
-
-	/** Why a TSP `hello` cannot reach the terminal from here, or null when it can. */
-	#tspBlocker(): string | null {
-		const env = this.#env;
-		const override = env.PI_TUI_NATIVE;
-		if (override === "0") return "PI_TUI_NATIVE=0";
-		// Tern's own per-run switch, which its SDKs and agent CLI wrappers honor too; `PI_TUI_NATIVE=1` doesn't override it.
-		if (env.TERN_TSP === "0") return "TERN_TSP=0";
-		// tmux makes APC bodies the pane title unless the hosting terminal asked for TSP through `@tern-tsp`.
-		if (env.TMUX) {
-			return tmuxSessionSpeaksTsp(env, this.#tmux) ? null : "inside a tmux session without the @tern-tsp option";
-		}
-		if (override === "1") return null;
-		// In a Tern pane only a session marker counts (Tern panes often inherit a multiplexer TERM).
-		const tern = isTernPane(env);
-		const gridOwner = tern
-			? (["herdr", "screen", "zellij", "cmux", "wmux"] as const).find(id => hasMultiplexerSession(id, env))
-			: insideMultiplexer(env)
-				? this.#multiplexer
-				: undefined;
-		if (gridOwner) return `inside a ${gridOwner} session, which swallows APC`;
-		if (env.DEVENV_RELOAD_FILE) return "inside devenv's reloading shell, which redraws the pane and drops APC";
-		return null;
 	}
 
 	/** Advance the Glyph Protocol handshake; true when `raw` was one of its replies. */
@@ -1064,36 +973,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		// The batch's DA1 arrived first: no OSC 99 report is coming.
 		this.#notifyProbe = null;
 		if (this.#glyphPhase === "support") this.#glyphPhase = "idle";
-		// Tern answers the `hello` ahead of DA1; tmux answers DA1 itself, so its DA1 says nothing.
-		if (this.#helloSent && this.#multiplexer !== "tmux") {
-			if (!this.#capabilities.tsp) this.#onHelloUnanswered();
-			for (const listener of this.#helloSettledListeners) listener();
-		}
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
 		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
 		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
-	}
-
-	/**
-	 * No Tern reads this pane: a `TERM_PROGRAM=tern` here was inherited by an
-	 * emulator launched from a Tern shell (an editor's xterm.js terminal), which
-	 * must not get Tern's profile (Kitty Unicode placeholders, OSC 99). Identify
-	 * it without that name; what the probes reported stands.
-	 */
-	#onHelloUnanswered(): void {
-		this.#helloUnanswered = true;
-		if (this.#identity.id !== "tern") return;
-		const detected = detectTerminal(this.#env, {
-			platform: this.#platform,
-			conpty: this.#conpty,
-			tmux: this.#tmux,
-			inheritedProgram: true,
-		});
-		this.#identity = { ...detected.identity, version: this.#identity.version };
-		this.#baseline = detected.capabilities;
-		const { truecolor, colors, hyperlinks, textSizing, images, styledUnderlines } = detected.capabilities;
-		this.#update({ truecolor, colors, hyperlinks, textSizing, images, styledUnderlines });
 	}
 
 	/** Whether to measure the U+FE0F advance: an unknown profile that 2027 did not settle, still in startup. */
@@ -1222,12 +1105,10 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onReply(reply: TerminalReply): void {
 		if (!this.#started) {
-			if (reply.type === "da1") this.#drain?.da1();
 			return;
 		}
 		switch (reply.type) {
 			case "da1": {
-				if (this.#unansweredDa1 > 0) this.#unansweredDa1--;
 				if (reply.attrs.includes(4)) {
 					this.#sixelAdvertised = true;
 					this.#decideSixel();

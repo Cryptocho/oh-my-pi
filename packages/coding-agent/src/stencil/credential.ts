@@ -1,14 +1,13 @@
 import { STREAM_AUTH_ENV, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import type { AuthStorage } from "../session/auth-storage";
-import { ternStencilToken, ternStencilTokenState } from "./tern";
 
 /** Synchronous view of whether a Stencil credential is available without performing I/O. */
-export type StencilAuthPeek = { status: "present"; token?: string } | { status: "unknown" } | { status: "missing" };
+export type StencilAuthPeek = { status: "present"; token?: string } | { status: "missing" };
 
 /**
  * Synchronously inspect whether Stencil auth exists (`STENCIL_API_KEY`, an
- * active `stencil` credential in `authStorage`, or a Tern pane token).
+ * active `stencil` credential in `authStorage`).
  *
  * Returns `token` when synchronously readable so callers can check per-account
  * Spotlight denials without hitting the network.
@@ -27,21 +26,15 @@ export function peekStencilAuth(
 			return { status: "present", token };
 		}
 	}
-	const tern = ternStencilTokenState(env);
-	if (tern.state === "token") return { status: "present", token: tern.token };
-	if (tern.state === "unknown") return { status: "unknown" };
 	return { status: "missing" };
 }
 
 /**
  * Bearer credential presented to Stencil services (`omp stream`, `omp clip`,
- * `omp skill`, Spotlight).
- *
- * `STENCIL_API_KEY` wins outright (debug and CI: `STENCIL_API_KEY=test omp
- * stream …`); otherwise the stencil.so credential stored by `/login` is used,
- * else, in a Tern pane, the account Tern is signed in to ({@link ternStencilToken}).
- * Re-resolved on every call so a refreshed access token is sent after a
- * reconnect. `resolve()` returns null when none exists.
+ * `omp skill`, Spotlight). `STENCIL_API_KEY` wins outright (debug and CI:
+ * `STENCIL_API_KEY=test omp stream …`); otherwise the stencil.so credential
+ * stored by `/login` is used. Re-resolved on every call so a refreshed access
+ * token is sent after a reconnect. `resolve()` returns null when none exists.
  */
 export class StencilCredential {
 	/** Borrowed session store (never closed by {@link close}). */
@@ -71,13 +64,12 @@ export class StencilCredential {
 				throw error;
 			}
 		}
-		const token = (await storage.keys.get(STREAM_AUTH_PROVIDER))?.trim();
-		return token || (await ternStencilToken());
+		return (await storage.keys.get(STREAM_AUTH_PROVIDER))?.trim() || null;
 	}
 
 	/** Human guidance for a missing credential. */
 	static get missingMessage(): string {
-		return `a stencil.so account is required: run omp and use /login → Stencil, sign in to Stencil in Tern, or set ${STREAM_AUTH_ENV}`;
+		return `a stencil.so account is required: run omp and use /login → Stencil, or set ${STREAM_AUTH_ENV}`;
 	}
 
 	/** Releases an owned auth store, once it has opened if a call is still opening it. */

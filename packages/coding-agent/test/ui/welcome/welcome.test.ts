@@ -20,7 +20,7 @@ stagedSuite("composer/welcome", (corpusCase, env) => {
 	const inputs = corpusCase.inputs as WelcomeInputs;
 	const rolls = typeof inputs.random === "number" ? { nagRoll: inputs.random, tipRoll: inputs.random } : inputs.random;
 	// Captured on macOS (modifier keycaps) under the unicode symbol preset, classic renderer.
-	const tip = welcomeTip({ ...rolls, preset: "unicode", tern: false });
+	const tip = welcomeTip({ ...rolls, preset: "unicode" });
 	const model = new WelcomeModel(inputs.version);
 	const steps = new Map<string, () => void>([
 		["prerelease version", () => model.version.set("14.2.0-beta.1")],

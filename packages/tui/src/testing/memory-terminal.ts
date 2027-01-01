@@ -7,7 +7,7 @@
  * @example
  * ```ignore
  * const term = memoryTerminal({ columns: 80, rows: 24 });
- * const host = await startHost({ surface, theme, native: false, driver: term.options });
+ * const host = await startHost({ surface, theme, driver: term.options });
  * term.feed("hi");
  * ```
  */

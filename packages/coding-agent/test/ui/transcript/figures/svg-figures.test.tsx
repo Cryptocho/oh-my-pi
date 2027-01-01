@@ -1,14 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import {
-	createRoot,
-	isUiNode,
-	nativeRendering,
-	setNativeRenderingForTest,
-	signal,
-	type UiNode,
-} from "@oh-my-pi/pi-tui";
-import { blobId, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { createRoot, isUiNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { blobId, getBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { propsOf } from "../../../../src/ui/styles/messages/fill";
 import {
@@ -233,45 +226,7 @@ figureSuite("embed-figure", corpusCase => {
 	};
 });
 
-test("a native SVG embed sends the SVG itself; only the terminal gets a raster", async () => {
-	const restore = nativeRendering();
-	setNativeRenderingForTest(true);
-	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="32"><rect width="40" height="32"/></svg>`;
-	const embed = signal<Embed | undefined>(undefined);
-	let col!: UiNode;
-	const dispose = createRoot(dispose => {
-		col = single(
-			<col>
-				<EmbedFigure embed={embed} showImages={true} cell={cell} />
-			</col>,
-		);
-		return dispose;
-	});
-	const shown = () => {
-		const [image] = col.children();
-		const props = image && propsOf<{ blob: string; w: number }>(image);
-		return { ...(props?.blob ? getBlob(props.blob) : undefined), w: props?.w };
-	};
-	try {
-		embed.set({ kind: "img", src: `data:image/svg+xml,${encodeURIComponent(svg)}`, label: "box" });
-		await figureWorkSettled();
-		const native = shown();
-		expect(native.mime).toBe("image/svg+xml");
-		expect(new TextDecoder().decode(native.bytes)).toBe(svg);
-		expect(native.w).toBeUndefined();
-
-		setNativeRenderingForTest(false);
-		await figureWorkSettled();
-		expect(shown()).toMatchObject({ mime: "image/png", w: 40 });
-	} finally {
-		dispose();
-		setNativeRenderingForTest(restore);
-	}
-});
-
-test("a terminal SVG embed does not retain the native-only source blob", async () => {
-	const restore = nativeRendering();
-	setNativeRenderingForTest(false);
+test("an SVG embed rasterizes without retaining its source markup as an image blob", async () => {
 	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="32"><rect width="40" height="32"/></svg>`;
 	const originalId = blobId(Buffer.from(svg, "utf8"));
 	const embed = signal<Embed | undefined>({
@@ -296,13 +251,10 @@ test("a terminal SVG embed does not retain the native-only source blob", async (
 		expect(getBlob(originalId)).toBeUndefined();
 	} finally {
 		dispose();
-		setNativeRenderingForTest(restore);
 	}
 });
 
 test("an aborted embed load never registers pixels for an unmounted image", async () => {
-	const restore = nativeRendering();
-	setNativeRenderingForTest(false);
 	const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 	const id = blobId(Buffer.from(image, "base64"));
 	const embed = signal<Embed | undefined>({
@@ -325,6 +277,5 @@ test("an aborted embed load never registers pixels for an unmounted image", asyn
 		expect(getBlob(id)).toBeUndefined();
 	} finally {
 		fixture.dispose();
-		setNativeRenderingForTest(restore);
 	}
 });

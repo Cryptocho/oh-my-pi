@@ -3,13 +3,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { createRoot, setNativeRenderingForTest, type UiNode } from "@oh-my-pi/pi-tui";
-import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
+import { createRoot } from "@oh-my-pi/pi-tui";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import {
 	arbitrateMentions,
 	ChatMentionSource,
@@ -560,18 +558,7 @@ describe("UnifiedMentionEngine async streaming", () => {
 	});
 });
 
-describe("mention scope bar in Composer", () => {
-	afterEach(() => setNativeRenderingForTest(false));
-
-	function findPicker(node: UiNode): UiNode<"picker"> | undefined {
-		if (node.kind === "picker") return node as UiNode<"picker">;
-		for (const child of node.children()) {
-			const hit = findPicker(child);
-			if (hit) return hit;
-		}
-		return undefined;
-	}
-
+describe("mention scope controls in Composer", () => {
 	const fileSource = staticSource("files", "Files", [
 		fakeItem("files", "@src/index.ts", "index.ts", MATCH_TIER.Exact),
 	]);
@@ -585,12 +572,6 @@ describe("mention scope bar in Composer", () => {
 		),
 	]);
 	const chatSource = staticSource("chat", "Chat", [], { available: false });
-	/** Predicts with nothing typed and matches nothing once something is. */
-	const unmatched = (source: MentionSource): MentionSource => ({
-		...source,
-		querySync: query => (query.query === "" ? source.querySync(query) : res(source.id, [])),
-	});
-
 	/** A composer over `sources`: by default one file, one model with thinking levels, and an empty Chat scope. */
 	function mentionComposer(
 		sources: readonly MentionSource[] = [fileSource, modelSource, chatSource],
@@ -617,13 +598,9 @@ describe("mention scope bar in Composer", () => {
 		});
 		const env = corpusEnvironment("dark");
 		paintNode(env, composer.node, 80);
-		const picker = (): TspPickerProps | undefined => findPicker(composer.node)?.props();
 		const press = (id: string, raw = "") => composer.handleDraftKey({ id, kind: "press", raw });
-		const act = (act: string, value?: string) =>
-			bubbleEvent([findPicker(composer.node)!], { type: "action", key: "", act, value, mods: [] });
 		return {
 			composer,
-			picker,
 			press,
 			type: (text: string) => {
 				for (const char of text) sendKey(composer.node, composer.field, key(char));
@@ -635,12 +612,10 @@ describe("mention scope bar in Composer", () => {
 			tab: () => press("tab", "\t"),
 			shiftTab: () => press("shift+tab", "\x1b[Z"),
 			backspace: () => sendKey(composer.node, composer.field, key("\x7f")),
-			clear: () => act("clear"),
-			click: (scope: string) => act("scope", scope),
 			/** The rows painted under the field: the scope strip, then the list. */
 			popup: (width = 80) => plainRows(paintNode(env, composer.node, width).rows).slice(2),
-			/** The draft, and the scope the open popup reports (`closed` without one). */
-			state: () => ({ text: composer.text(), scope: composer.completing() ? picker()?.scope : "closed" }),
+			/** The visible draft and whether its completion popup is open. */
+			state: () => ({ text: composer.text(), open: composer.completing() }),
 		};
 	}
 
@@ -671,26 +646,26 @@ describe("mention scope bar in Composer", () => {
 		createRoot(() => {
 			const ui = mentionComposer();
 			ui.type("@");
-			expect(ui.state()).toEqual({ text: "@", scope: undefined });
-			const steps: [() => void, string, string][] = [
-				[ui.tab, "@", "files"], // Files has no token: the `@` itself is pinned to it.
-				[ui.tab, "@m:", "models"],
-				[ui.tab, "@chat:", "chat"], // A scope that lists nothing stays open.
-				[ui.tab, "@", "files"],
-				[ui.shiftTab, "@chat:", "chat"],
-				[ui.shiftTab, "@m:", "models"],
+			expect(ui.state()).toEqual({ text: "@", open: true });
+			const steps: [() => void, string][] = [
+				[ui.tab, "@"], // Files has no token: the `@` itself is pinned to it.
+				[ui.tab, "@m:"],
+				[ui.tab, "@chat:"], // A scope that lists nothing stays open.
+				[ui.tab, "@"],
+				[ui.shiftTab, "@chat:"],
+				[ui.shiftTab, "@m:"],
 			];
-			for (const [step, text, scope] of steps) {
+			for (const [step, text] of steps) {
 				step();
-				expect(ui.state()).toEqual({ text, scope });
-				if (scope === "chat") expect(ui.popup().join("\n")).toContain("No matching mentions");
+				expect(ui.state()).toEqual({ text, open: true });
+				if (text === "@chat:") expect(ui.popup().join("\n")).toContain("No matching mentions");
 			}
 			ui.composer.undo();
 			expect(ui.composer.text()).toBe("@chat:");
 			// From no scope, Shift+Tab enters the last.
 			ui.retype("@");
 			ui.shiftTab();
-			expect(ui.state()).toEqual({ text: "@chat:", scope: "chat" });
+			expect(ui.state()).toEqual({ text: "@chat:", open: true });
 		});
 	});
 
@@ -700,7 +675,7 @@ describe("mention scope bar in Composer", () => {
 			ui.type("@");
 			ui.press("down", "\x1b[B");
 			ui.tab();
-			expect(ui.state()).toEqual({ text: "@src/index.ts ", scope: "closed" });
+			expect(ui.state()).toEqual({ text: "@src/index.ts ", open: false });
 		});
 	});
 
@@ -749,8 +724,8 @@ describe("mention scope bar in Composer", () => {
 			]);
 			ui.type("/switch c");
 			expect(ui.popup().join("\n")).toContain("Claude Opus 4.6");
-			// No scope bar: switching scope would rewrite the argument into an `@` token.
-			expect(ui.picker()?.scopes).toEqual([]);
+			// Model-argument completions have no `@` scope controls.
+			expect(ui.popup().join("\n")).not.toContain("Files");
 			ui.press("shift+right");
 			ui.press("shift+right");
 			ui.tab();
@@ -768,36 +743,18 @@ describe("mention scope bar in Composer", () => {
 			ui.tab();
 			ui.tab();
 			ui.type("c");
-			const steps: [() => void, string, string | undefined][] = [
-				[ui.backspace, "@m:", "models"],
-				[ui.backspace, "@", undefined],
+			const steps: [() => void, string, boolean][] = [
+				[ui.backspace, "@m:", true],
+				[ui.backspace, "@", true],
 				// The files lock has no token to delete: one press clears it, the next deletes the `@`.
-				[ui.tab, "@", "files"],
-				[ui.backspace, "@", undefined],
-				[ui.backspace, "", "closed"],
+				[ui.tab, "@", true],
+				[ui.backspace, "@", true],
+				[ui.backspace, "", false],
 			];
-			for (const [step, text, scope] of steps) {
+			for (const [step, text, open] of steps) {
 				step();
-				expect(ui.state()).toEqual({ text, scope });
+				expect(ui.state()).toEqual({ text, open });
 			}
-		});
-	});
-
-	it("enters a scope on its bar button keeping the typed query, and leaves the active one", () => {
-		createRoot(() => {
-			const ui = mentionComposer();
-			ui.type("@op");
-			for (const [scope, expected] of [
-				["models", { text: "@m:op", scope: "models" }],
-				["models", { text: "@op", scope: undefined }],
-				["files", { text: "@op", scope: "files" }],
-			] as const) {
-				ui.click(scope);
-				expect(ui.state()).toEqual(expected);
-			}
-			expect(ui.popup().join("\n")).not.toContain("Claude Opus 4.6");
-			ui.click("models");
-			expect(ui.state()).toEqual({ text: "@m:op", scope: "models" });
 		});
 	});
 
@@ -811,86 +768,13 @@ describe("mention scope bar in Composer", () => {
 		ui.type("@");
 		ui.tab();
 		ui.tab();
-		expect(ui.state()).toEqual({ text: "@ssh:", scope: "ssh" });
-		expect(ui.picker()?.state).toBe("loading");
+		expect(ui.state()).toEqual({ text: "@ssh:", open: true });
 		expect(ui.popup().join("\n")).not.toContain("No matching mentions");
 
 		hosts.resolve(res("ssh", [fakeItem("ssh", "ssh://prod/", "prod", MATCH_TIER.Medium)]));
 		// The rows reach the popup over promise hops alone: yield to those, no clock involved.
-		for (let i = 0; i < 100 && ui.picker()?.state === "loading"; i++) await Promise.resolve();
-		expect(ui.picker()?.state).toBeUndefined();
+		for (let i = 0; i < 100 && !ui.popup().join("\n").includes("prod"); i++) await Promise.resolve();
 		expect(ui.popup().join("\n")).toContain("prod");
-	});
-
-	it("tells the native picker the scopes, the active scope and the query in every state", () => {
-		createRoot(() => {
-			const ui = mentionComposer();
-			const bar = () => {
-				const { layout, search, scope, query, placeholder } = ui.picker() ?? {};
-				return { layout, search, scope, query, placeholder };
-			};
-			ui.type("@");
-			expect(bar()).toEqual({ layout: "rows", search: "bar", scope: undefined, query: "", placeholder: "Search" });
-			expect(ui.picker()?.scopes).toEqual([
-				{ id: "files", label: "Files", icon: "file", count: 1 },
-				{ id: "models", label: "Models", icon: "cpu", count: 1 },
-				{ id: "chat", label: "Chat", icon: "message" },
-			]);
-			ui.type("i");
-			expect(bar()).toMatchObject({ scope: undefined, query: "i", placeholder: "Search" });
-			ui.backspace();
-			ui.tab();
-			ui.tab();
-			expect(bar()).toMatchObject({ scope: "models", query: "", placeholder: "Models" });
-			ui.type("c");
-			expect(bar()).toMatchObject({ scope: "models", query: "c", placeholder: "Models" });
-
-			// `^` only reports its category: Tab completes even before anything is typed.
-			ui.retype("^");
-			expect(bar()).toEqual({ layout: "rows", search: "bar", scope: "models", query: "", placeholder: "Models" });
-			ui.tab();
-			expect(ui.composer.richText()).toEqual([
-				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6" }),
-				" ",
-			]);
-		});
-	});
-
-	it("tells the native picker what is typed for the mention, which stays in the draft", () => {
-		createRoot(() => {
-			const ui = mentionComposer();
-			const query = () => ui.picker()?.query;
-			ui.type("look at @");
-			// No range of the draft goes to the picker's bar: the message keeps its text and caret.
-			expect(ui.picker()?.anchor).toEqual({ caret: "line/input" });
-			expect(query()).toBe("");
-			ui.type("fo");
-			expect(query()).toBe("fo");
-			ui.backspace();
-			expect(query()).toBe("f");
-			// Neither a scope's token nor `^` is part of the query: what follows it is.
-			ui.retype("look at @m:op");
-			expect(query()).toBe("op");
-			ui.retype("^cl");
-			expect(query()).toBe("cl");
-		});
-	});
-
-	it("reads natively up from the bar, which completes the query with the highlighted row", () => {
-		const files = staticSource("files", "Files", [
-			fakeItem("files", "@crates/", "crates/", MATCH_TIER.Strong),
-			fakeItem("files", "@docs/crate.md", "crate.md", MATCH_TIER.Weak),
-		]);
-		createRoot(() => {
-			setNativeRenderingForTest(true);
-			const ui = mentionComposer([files]);
-			ui.type("@crat");
-			expect(ui.picker()).toMatchObject({ flow: "up", query: "crat", completion: "es/" });
-			// Up walks away from the bar, to the second row, which does not extend what is typed.
-			ui.press("up", "\x1b[A");
-			expect(ui.picker()?.selected).toBe("files:@docs/crate.md");
-			expect(ui.picker()?.completion).toBeUndefined();
-		});
 	});
 
 	it("follows a keystroke in the picker's query while its rows are still being looked up", () => {
@@ -904,55 +788,9 @@ describe("mention scope bar in Composer", () => {
 			ui.type("@");
 			for (const typed of ["i", "in", "ind"]) {
 				ui.type(typed.at(-1)!);
-				expect(ui.picker()?.query).toBe(typed);
+				expect(ui.composer.text()).toBe(`@${typed}`);
+				expect(ui.popup().join("\n")).toContain("index.ts");
 			}
-		});
-	});
-
-	it("keeps an unmatched mention open natively until Space, and closes it in a terminal", () => {
-		createRoot(() => {
-			const ui = mentionComposer([unmatched(fileSource)]);
-			ui.type("@zz");
-			expect(ui.composer.completing()).toBe(false);
-
-			setNativeRenderingForTest(true);
-			ui.retype("@");
-			expect(ui.picker()?.items).toHaveLength(1);
-			ui.type("zz");
-			expect(ui.picker()).toMatchObject({ items: [], query: "zz", empty: "No matching mentions" });
-			expect(ui.picker()?.state).toBeUndefined();
-			// A match brings the rows back into the same picker.
-			ui.backspace();
-			ui.backspace();
-			expect(ui.picker()?.items).toHaveLength(1);
-			ui.type("zz ");
-			expect(ui.composer.completing()).toBe(false);
-			expect(ui.composer.text()).toBe("@zz ");
-		});
-	});
-
-	it("clears what is typed on the native picker's clear action, keeping the mention and its scope", () => {
-		createRoot(() => {
-			setNativeRenderingForTest(true);
-			const ui = mentionComposer([unmatched(fileSource), unmatched(modelSource)]);
-			ui.type("look at @zzqx");
-			expect(ui.picker()).toMatchObject({ items: [], query: "zzqx" });
-			ui.clear();
-			expect(ui.state()).toEqual({ text: "look at @", scope: undefined });
-			expect(ui.picker()?.query).toBe("");
-			expect(ui.picker()?.items?.map(item => item.label)).toEqual(["index.ts"]);
-			// One undo step brings the query back.
-			ui.composer.undo();
-			expect(ui.composer.text()).toBe("look at @zzqx");
-
-			ui.retype("@m:zz");
-			expect(ui.picker()).toMatchObject({ items: [], scope: "models", query: "zz" });
-			ui.clear();
-			expect(ui.state()).toEqual({ text: "@m:", scope: "models" });
-			expect(ui.picker()?.items?.map(item => item.label)).toEqual(["Claude Opus 4.6"]);
-			// Nothing typed: nothing to clear.
-			ui.clear();
-			expect(ui.state()).toEqual({ text: "@m:", scope: "models" });
 		});
 	});
 });

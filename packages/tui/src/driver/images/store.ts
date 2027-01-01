@@ -41,7 +41,7 @@ import { encodeSixelAsync } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { TerminalCapabilities } from "../contract";
 import type { ImageSequences, Screen } from "../output/writer";
-import { type BlobFiles, blobFiles, blobId, getBlob } from "../../native/blobs";
+import { type BlobFiles, blobFiles, blobId, getBlob } from "../../images/blobs";
 import { type Accessor, batch, getOwner, onCleanup, type Signal, signal } from "../../reactive";
 import { truncate, visibleWidth } from "../../text/width";
 import { anchoredRows, RESERVED_ROW, reservedRows } from "./anchor";

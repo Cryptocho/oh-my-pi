@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } fro
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { ExtensionRuntime } from "../../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import type { Extension, ExtensionContext } from "../../src/extensibility/extensions/types";
@@ -15,7 +16,6 @@ import type { RemoteActionAuthorization, RemoteActor } from "@oh-my-pi/pi-coding
 import { executeBuiltinSlashCommand } from "../../src/slash-commands/builtin-registry";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
-import { nativeShell } from "../helpers/native-shell";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
 import { useControllerEnv } from "../helpers/ucodingagen14";
 import { withBuiltinRunner } from "../../src/session/agent-session-internal";
@@ -74,16 +74,10 @@ describe("session teardown ordering", () => {
 		try {
 			const setTerminalProgressSpy = spyOn(h.mode, "setTerminalProgress");
 			const setRunStatusSpy = spyOn(runStatus, "setRunStatus");
-			const prevTermProgram = Bun.env.TERM_PROGRAM;
-			Bun.env.TERM_PROGRAM = "tern";
-			try {
-				Object.defineProperty(h.session, "isRunActive", { configurable: true, value: true });
-				h.mode.eventController.reconcileTerminalProgress();
-				expect(setTerminalProgressSpy).toHaveBeenCalledWith(true);
-			} finally {
-				if (prevTermProgram === undefined) delete Bun.env.TERM_PROGRAM;
-				else Bun.env.TERM_PROGRAM = prevTermProgram;
-			}
+			cfgTerminalShowProgress.set(h.mode.settings, true);
+			Object.defineProperty(h.session, "isRunActive", { configurable: true, value: true });
+			h.mode.eventController.reconcileTerminalProgress();
+			expect(setTerminalProgressSpy).toHaveBeenCalledWith(true);
 			h.mode.hud.status.background.run.set({ label: "Compacting", startedAt: Date.now() });
 
 			h.mode.clearTransientSessionUi({ sessionReplaced: true });
@@ -109,15 +103,9 @@ describe("session teardown ordering", () => {
 			} as unknown as typeof h.mode.viewSession;
 			Object.defineProperty(h.mode, "viewSession", { configurable: true, get: () => subagentView });
 
-			const prevTermProgram = Bun.env.TERM_PROGRAM;
-			Bun.env.TERM_PROGRAM = "tern";
-			try {
-				h.mode.eventController.retargetView(subagentView, true);
-				expect(setTerminalProgressSpy).toHaveBeenCalledWith(true);
-			} finally {
-				if (prevTermProgram === undefined) delete Bun.env.TERM_PROGRAM;
-				else Bun.env.TERM_PROGRAM = prevTermProgram;
-			}
+			cfgTerminalShowProgress.set(h.mode.settings, true);
+			h.mode.eventController.retargetView(subagentView, true);
+			expect(setTerminalProgressSpy).toHaveBeenCalledWith(true);
 
 			setTerminalProgressSpy.mockClear();
 			setRunStatusSpy.mockClear();
@@ -253,10 +241,12 @@ describe("session teardown ordering", () => {
 	});
 
 	it("/remote setup masks the activation code before it reaches the activation request", async () => {
-		const h = await createModeHarness({ model: createMockModel({ provider: "openai", id: "gpt-test" }) });
+		const h = await createModeHarness({
+			model: createMockModel({ provider: "openai", id: "gpt-test" }),
+			startTerminal: true,
+		});
 		const agentDir = vi.spyOn(h.mode.settings, "getAgentDir").mockReturnValue(h.dir);
 		try {
-			await using ui = await nativeShell(h.mode.shell);
 			const addressPrompt = Promise.withResolvers<void>();
 			const fallbackPrompt = Promise.withResolvers<void>();
 			const activationPrompt = Promise.withResolvers<boolean>();
@@ -287,8 +277,8 @@ describe("session teardown ordering", () => {
 			const setup = executeBuiltinSlashCommand("/remote setup", { ctx: h.mode, draftDetached: true });
 			try {
 				await addressPrompt.promise;
-				ui.type("127.0.0.1");
-				ui.type("\r");
+				h.term.type("127.0.0.1");
+				h.term.press("enter");
 				inputOpen = false;
 				await fallbackPrompt.promise;
 				expect(confirmSpy).toHaveBeenCalledWith(
@@ -297,21 +287,20 @@ describe("session teardown ordering", () => {
 					undefined,
 					{ kind: "permission" },
 				);
-				ui.type("\r");
+				h.term.press("enter");
 				expect(await activationPrompt.promise).toBe(true);
 				const code = "01234567890123456789012345678901";
-				ui.type(code);
-				expect(ui.node("input").p.text).toBe("•".repeat(code.length));
-				expect(JSON.stringify(ui.tree("dock"))).not.toContain(code);
-				ui.type("\r");
+				h.term.type(code);
+				expect(h.term.text()).not.toContain(code);
+				h.term.press("enter");
 				inputOpen = false;
 				await labelPrompt.promise;
-				ui.type("Test desktop");
-				ui.type("\r");
+				h.term.type("Test desktop");
+				h.term.press("enter");
 				inputOpen = false;
 				await namePrompt.promise;
-				ui.type("Test owner");
-				ui.type("\r");
+				h.term.type("Test owner");
+				h.term.press("enter");
 				inputOpen = false;
 				await setup;
 				expect(runtimeSetup).toHaveBeenCalledWith(
@@ -331,7 +320,7 @@ describe("session teardown ordering", () => {
 					{ key: "remote-credential" },
 				);
 			} finally {
-				if (inputOpen) ui.type("\x1b[27u");
+				if (inputOpen) h.term.press("escape");
 				await setup.catch(() => {});
 				inputSpy.mockRestore();
 				confirmSpy.mockRestore();
@@ -519,8 +508,7 @@ describe("session teardown ordering", () => {
 
 	it("does not re-enable terminal progress on clearTransientSessionUi after idle handoff auto_compaction_end", async () => {
 		const h = await createModeHarness();
-		const prevTermProgram = Bun.env.TERM_PROGRAM;
-		Bun.env.TERM_PROGRAM = "tern";
+		cfgTerminalShowProgress.set(h.mode.settings, true);
 		try {
 			await h.mode.init({ suppressWelcomeIntro: true });
 			const setTerminalProgressSpy = spyOn(h.mode, "setTerminalProgress");
@@ -554,8 +542,6 @@ describe("session teardown ordering", () => {
 			expect(setTerminalProgressSpy).not.toHaveBeenCalledWith(true);
 			await h.mode.eventController.runSerialized(async () => {});
 		} finally {
-			if (prevTermProgram === undefined) delete Bun.env.TERM_PROGRAM;
-			else Bun.env.TERM_PROGRAM = prevTermProgram;
 			await h.dispose();
 		}
 	});

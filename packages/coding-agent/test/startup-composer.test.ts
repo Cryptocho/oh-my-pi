@@ -19,7 +19,6 @@ import { assistantMsg, createTestSession, userMsg } from "./utilities";
 import {
 	cfgAutocompleteMaxVisible,
 	cfgComposerShape,
-	cfgComposerTokenRate,
 	cfgStartupQuiet,
 	cfgTuiImeSafeCursor,
 	cfgTuiResizeScrollback,
@@ -44,19 +43,22 @@ describe("guarded prepaint shutdown", () => {
 				process.execPath,
 				"-e",
 				`import * as fs from "node:fs";
-				import { withHostGuard, ExtensionExitError } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
-				import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
-				import { takeStartupComposerLease } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
-				import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+				import { beginStartupComposer } from ${JSON.stringify(Bun.resolveSync("../src/modes/startup-composer", import.meta.dir))};
+				import { takeStartupComposerLease } from ${JSON.stringify(Bun.resolveSync("../src/modes/startup-frame", import.meta.dir))};
+				import { NATIVE_PROCESS_EXIT } from ${JSON.stringify(Bun.resolveSync("@oh-my-pi/pi-utils/postmortem", import.meta.dir))};
+				import { memoryTerminal } from ${JSON.stringify(Bun.resolveSync("@oh-my-pi/pi-tui/testing/memory-terminal", import.meta.dir))};
 				const term = memoryTerminal({ columns: 80, rows: 24 });
 				beginStartupComposer({ driver: term.options, cache: false });
 				await takeStartupComposerLease().ready;
 				if (!term.options.stdin.isRaw) throw new Error("prepaint did not claim the terminal");
 				process.on("exit", () => fs.writeSync(1, JSON.stringify({ raw: term.options.stdin.isRaw })));
-				await withHostGuard(async () => {
-					try { process.exit(99); } catch (error) { if (!(error instanceof ExtensionExitError)) throw error; }
-					term.feed(${JSON.stringify(input)});
-				});
+				for (const name of ["reallyExit", "exit"]) {
+					if (typeof process[name] !== "function") continue;
+					const guarded = () => { throw new Error("guarded " + name); };
+					Reflect.set(guarded, NATIVE_PROCESS_EXIT, process[name]);
+					Reflect.set(process, name, guarded);
+				}
+				term.feed(${JSON.stringify(input)});
 				throw new Error("startup interrupt did not exit");`,
 			],
 			{ stdin: "ignore", stdout: "pipe", stderr: "pipe" },
@@ -114,14 +116,12 @@ describe("startup prepaint frame", () => {
 			version?: string;
 			preferences?: Partial<StartupPreferences>;
 			status?: StatusPrediction;
-			/** Answer the TSP hello: the frame renders natively, as under Tern. */
-			tern?: boolean;
 		} = {},
 	): Promise<ComposerLease> {
 		term = createModeTerminal({ columns: options.columns ?? 100, rows: options.rows ?? 32 });
 		exit = vi.fn();
 		beginStartupComposer({
-			driver: options.tern ? { ...term.memory.options, env: { PI_TUI_NATIVE: "1" } } : term.memory.options,
+			driver: term.memory.options,
 			version: options.version ?? "test",
 			cache: false,
 			exit,
@@ -130,7 +130,6 @@ describe("startup prepaint frame", () => {
 		});
 		const lease = takeStartupComposerLease();
 		if (!lease) throw new Error("no prepaint lease");
-		if (options.tern) term.feed('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
 		await lease.ready;
 		await term.settle();
 		return lease;
@@ -352,10 +351,8 @@ describe("startup prepaint frame", () => {
 		expect(term.screen().findLastIndex(row => row.trim() !== "")).toBe(prepaintComposerRow);
 	});
 
-	it.each([false, true])("hands the predicted status bar to the live session (Tern=%s)", async tern => {
-		if (tern) cfgComposerTokenRate.set(settings, true);
+	it("hands the predicted status bar to the live session", async () => {
 		const lease = await prepaint({
-			tern,
 			status: {
 				settings: { preset: "default" },
 				facts: {
@@ -367,11 +364,10 @@ describe("startup prepaint frame", () => {
 				},
 			},
 		});
-		if (tern) expect(lease.frame.shell.native()).toBe(true);
-		else await term.waitFor(rows => rows.some(row => row.includes("Prophet 9")));
+		await term.waitFor(rows => rows.some(row => row.includes("Prophet 9")));
 		const { mode } = await adopt(lease);
 		await mode.init({ suppressWelcomeIntro: true });
-		if (!tern) await term.waitFor(rows => !rows.some(row => row.includes("Prophet 9")));
+		await term.waitFor(rows => !rows.some(row => row.includes("Prophet 9")));
 	});
 
 	it("keeps the predicted context on the meter until the session reads its own", async () => {

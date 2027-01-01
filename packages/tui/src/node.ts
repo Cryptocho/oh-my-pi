@@ -1,30 +1,28 @@
 /**
- * The node model: one retained tree both backends render.
+ * The node model: one retained tree rendered by the terminal backend.
  *
- * A lowercase JSX tag creates a {@link UiNode}: a TSP kind (or `canvas`)
- * with reactive props and children. The native backend describes it to a
- * Tern terminal as-is; the terminal backend paints it with the kind's
- * painter. Nothing in application code renders rows or describes nodes by
- * hand.
+ * A lowercase JSX tag creates a {@link UiNode}: a shared component kind (or
+ * `canvas`) with reactive props and children. The terminal backend paints it
+ * with the kind's painter. Nothing in application code renders rows or
+ * describes nodes by hand.
  *
  * `props()` and `children()` are cached: they return the same object until
  * something they read changes, so backends can cache by identity and only
  * revisit changed paths.
  */
 import { TSP_TEXT_KINDS, type TspCommonProps, type TspKind, type TspProps } from "@oh-my-pi/pi-wire";
-import { retainBlob } from "./native/blobs";
+import { retainBlob } from "./images/blobs";
 import { resolveChildren } from "./children";
 import type { MouseEvent } from "./driver/contract";
 import type { KeyEvent, PasteEvent, UiEvent } from "./events";
 import { type Accessor, computed, getOwner, onCleanup, type Reactive, read, signal, structural } from "./reactive";
 
-/** Every kind a node may be: the TSP vocabulary plus the terminal-only `canvas`. */
+/** Every kind a node may be: the shared component vocabulary plus `canvas`. */
 export type UiKind = TspKind | "canvas";
 
 /**
- * Drawing TSP cannot express (a powerline bar, a gradient lockup, a minimap).
- * The terminal backend calls `paint`; a native terminal receives the same
- * rows as a `rows` node. Reactive reads inside `paint` repaint it.
+ * Custom terminal drawing a component kind cannot express (a powerline bar,
+ * a gradient lockup, a minimap). Reactive reads inside `paint` repaint it.
  */
 export interface CanvasProps extends TspCommonProps {
 	/** Rows at `width`; no row may exceed it. */
@@ -435,8 +433,8 @@ export function isUiNode(value: unknown): value is UiNode {
 }
 
 /**
- * Whether `node` is a shown modal `overlay`: Tern keeps the pointer from what it covers, and the
- * shell's overlay stack holds focus requests for what it covers until it closes.
+ * Whether `node` is a shown modal `overlay`: the shell's overlay stack holds
+ * focus requests for what it covers until it closes.
  */
 export function isModalOverlay(node: UiNode): boolean {
 	if (node.kind !== "overlay") return false;

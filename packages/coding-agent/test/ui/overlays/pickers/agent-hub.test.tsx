@@ -1,7 +1,4 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { expect, test } from "bun:test";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
-import { nativeShell } from "../../../helpers/native-shell";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { AgentActivityRow } from "../../../../src/modes/view-model/overlays/agent-activity";
 import type { AgentRecordLike } from "../../../../src/registry/agent-hub-types";
@@ -113,43 +110,6 @@ const VARIANTS: Record<string, Variant> = {
 };
 
 const ev = (event: Record<string, unknown>) => (d: Driver) => void d.emit({ key: "", mods: [], ...event } as never);
-
-test("Clear search restores the roster and activity results on their respective tabs", async () => {
-	await using ui = await nativeShell();
-	const agents = roster();
-	const activity = activityRows();
-	ui.shell.overlays.show(() => (
-		<AgentHub
-			registry={{ list: () => agents, get: id => agents.find(agent => agent.id === id), onChange: () => () => {} }}
-			observers={{ getSessions: () => [], getSession: () => undefined, onChange: () => () => {} }}
-			activity={{
-				setLive: () => {},
-				sync: async () => {},
-				query: ({ search }) => activity.filter(row => !search || row.title.includes(search)),
-				recent: () => [],
-			}}
-			irc={{ unreadCount: () => 0 }}
-			lifecycle={() => ({ ensureLive: async () => {}, release: async () => false })}
-			loadPersisted={async () => {}}
-			hubKeys={[]}
-			rows={() => 30}
-			onDone={() => {}}
-		/>
-	));
-	const picker = ui.node("picker");
-	const shown = (): TspPickerProps => ui.node("picker").p;
-	for (const tab of ["agents", "activity"]) {
-		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "tab", value: tab });
-		const initial = shown().items!.map(item => item.id);
-		expect(initial.length).toBeGreaterThan(0);
-		const filter = shown().actions!.find(action => action.keys?.includes("/"))!;
-		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: filter.id });
-		ui.type("zzzz");
-		expect(shown().items).toEqual([]);
-		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "clear" });
-		expect(shown().items!.map(item => item.id)).toEqual(initial);
-	}
-});
 
 pickerSuite({
 	dir: "overlays/agent-hub",

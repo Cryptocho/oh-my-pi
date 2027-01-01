@@ -77,7 +77,6 @@ const toolResult = (toolCallId: string, toolName: string, result: object): ToolR
 
 describe("EventController async update finalization", () => {
 	const sealed: PendingTool[] = [];
-	let native = false;
 
 	beforeEach(async () => {
 		resetSettingsForTest();
@@ -92,7 +91,6 @@ describe("EventController async update finalization", () => {
 
 	function setup(isStreaming = false) {
 		const ctx = createInteractiveModeContext({ session: { isStreaming: true }, viewSession: { isStreaming } });
-		vi.spyOn(ctx.shell, "native").mockImplementation(() => native);
 		const controller = new EventController(ctx);
 		const pending = ctx.pendingTools;
 		/** Replays through `UiHelpers` the way a session rebuild does. */
@@ -218,8 +216,6 @@ describe("EventController async update finalization", () => {
 			retired: node => term.backend.retired(node),
 			contentInHistory: node => term.backend.contentInHistory(node),
 			replayHistory: () => replays++,
-			redescribe: () => {},
-			renew: () => {},
 		});
 		const frame = async (...events: object[]) => {
 			await fixture.feed(...events);
@@ -278,56 +274,6 @@ describe("EventController async update finalization", () => {
 			transcript.attach(undefined);
 			term.dispose();
 		}
-	});
-
-	describe("native rendering", () => {
-		beforeEach(() => {
-			native = true;
-		});
-		afterEach(() => {
-			native = false;
-		});
-
-		/** Runs `events` against a started background Bash card and checks it settled. */
-		async function settledBash(...events: object[]) {
-			const fixture = setup();
-			const card = await fixture.start("tc-bash", "bash", { command: "hyperfine bench" });
-			await fixture.feed(...events);
-			expect(fixture.pending.has("tc-bash")).toBe(false);
-			expect(isSettled(card.block.node)).toBe(true);
-			return { card, text: blockText(card.block) };
-		}
-
-		it("keeps filling a backgrounded Bash card with its job's output until the job settles", async () => {
-			const fixture = setup();
-			const card = await fixture.start("tc-bash", "bash", { command: "hyperfine bench" });
-			await fixture.feed(
-				bashEnd(`Benchmark 1\n\n${formatBackgroundNotice("bash-1", 300)}`),
-				jobFrame("Benchmark 1\nBenchmark 2"),
-			);
-			expect(blockText(card.block)).toContain("Benchmark 2");
-			expect(fixture.pending.get("tc-bash")).toBe(card);
-
-			await fixture.feed(jobFrame("Benchmark 1\nBenchmark 2\nSummary", "failed", 1));
-			expect(blockText(card.block)).toContain("Summary");
-			// The failed job's frame is the call's result.
-			expect(card.call?.status()).toBe("error");
-			expect(fixture.pending.has("tc-bash")).toBe(false);
-			expect(isSettled(card.block.node)).toBe(true);
-		});
-
-		it("seals a backgrounded Bash card as cancelled when its job is killed, keeping its output", async () => {
-			const { card, text } = await settledBash(bashEnd(), jobFrame("[cancelled]\nBenchmark 1", "cancelled"));
-			expect(text).toContain("Benchmark 1");
-			expect(text).not.toContain("In background");
-			expect(card.call?.status()).toBe("cancelled");
-		});
-
-		it("settles a Bash card whose job finished before the call returned", async () => {
-			const { text } = await settledBash(jobFrame("all done", "completed", 0), bashEnd());
-			expect(text).toContain("all done");
-			expect(text).not.toContain("In background");
-		});
 	});
 
 	it("settles an early wait result while another reported job remains running", async () => {

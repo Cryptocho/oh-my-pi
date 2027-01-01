@@ -18,9 +18,8 @@ export function BtwImages(
 ): JSXNode {
 	const { images } = props;
 	if (!images?.length) return null;
-	return () => {
-		if (props.showImages?.() === false) return null;
-		return (
+	return () =>
+		props.showImages?.() !== false && (
 			<row gap="sm" wrap align="start" role="omp.user.images">
 				{images.map((image, i) => {
 					if (!image.mimeType.startsWith("image/")) return null;
@@ -29,5 +28,4 @@ export function BtwImages(
 				})}
 			</row>
 		);
-	};
 }

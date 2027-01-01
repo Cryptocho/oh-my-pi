@@ -27,9 +27,6 @@ function setup(options: TokenizerOptions = {}) {
 // Rest parameters keep the callback's arity at zero, so bun never mistakes `options` for a done callback.
 const cases = (rows: Case[]) => it.each(rows)("%s", (...[, steps, options]: Case) => setup(options).run(...steps));
 
-const ack = (s: number) => `\x1b_tsp;e;{"ev":"ack","sf":"s:1","s":${s}}\x1b\\`;
-const CONPTY_ACK = '\x1b]877;tsp;e;{"ev":"ack","sf":"s:1","s":10}\x07';
-
 const FAMILIES: [string, string][] = [
 	["CSI arrow", "\x1b[A"],
 	["CSI tilde", "\x1b[3;2~"],
@@ -45,8 +42,6 @@ const FAMILIES: [string, string][] = [
 	["OSC 11 with ST", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"],
 	["DCS XTVERSION", "\x1bP>|kitty(0.39.1)\x1b\\"],
 	["APC kitty graphics", "\x1b_Gi=31;OK\x1b\\"],
-	["APC TSP", ack(3)],
-	["ConPTY TSP", CONPTY_ACK],
 	["meta CSI", "\x1b\x1b[A"],
 	["alt chord", "\x1bp"],
 ];
@@ -108,7 +103,7 @@ describe("InputTokenizer timeouts", () => {
 		["abandons a partial report when a new escape interrupts it", ["\x1b[?62", "\x1b[A", ["\x1b[?62", "\x1b[A"]]],
 		["flushes ESC [ alone as an Alt chord head", ["\x1b[", 20, ["\x1b["]]],
 		["resolves an Alt+] chord plus typing when no reply follows", ["\x1b]a", 100, ["\x1b]", "a"]]],
-		["resolves Alt+_ diverging from a TSP opener as a chord plus typing", ["\x1b_t", "x", 200, ["\x1b_", "t", "x"]]],
+		["resolves Alt+_ followed by typing as a chord plus text", ["\x1b_t", "x", 200, ["\x1b_", "t", "x"]]],
 	]);
 });
 
@@ -131,28 +126,10 @@ describe("InputTokenizer bracketed paste", () => {
 			"keeps escapes and partial end markers inside paste content",
 			[`\x1b[200~${escapes}`, "\x1b[201~", [`<paste:${escapes}>`]],
 		],
-		[
-			"routes TSP messages out of an open paste, even split at every byte",
-			["\x1b[200~before", ...ack(9), ...CONPTY_ACK, "after\x1b[201~", [ack(9), CONPTY_ACK, "<paste:beforeafter>"]],
-		],
 		["consumes a doubled start marker", ["\x1b[200~\x1b[200~text\x1b[201~", ["<paste:text>"]]],
 		[
 			"delivers what it has when the end marker is lost",
 			["\x1b[200~lost marker", 499, [], 1, "x", ["<paste:lost marker>", "x"]],
-			{ pasteTimeout: 500 },
-		],
-		[
-			"does not let terminal messages keep a lost paste alive",
-			[
-				"\x1b[200~pasted",
-				...[1, 2, 3, 4].flatMap(() => [200, ack(1)]),
-				[ack(1), ack(1), "<paste:pasted>", ack(1), ack(1)],
-			],
-			{ pasteTimeout: 500 },
-		],
-		[
-			"keeps an unfinished TSP message on the report path when the watchdog fires",
-			[`\x1b[200~pasted${ack(2).slice(0, -1)}`, 1000, "\\x", ["<paste:pasted>", ack(2), "x"]],
 			{ pasteTimeout: 500 },
 		],
 		[
@@ -224,15 +201,6 @@ describe("InputTokenizer keys behind an Enter", () => {
 		[
 			"delivers an Enter that ends its read at once, and the next read with it",
 			["\x1b[A\r", "\x1b[B", ["\x1b[A", "\r", "\x1b[B"]],
-		],
-		[
-			"lets the terminal's own messages through and starts the wait at the next key",
-			[
-				`\x1b[B\r${ack(3)}${ack(3)}\x1b[A${ack(3)}`,
-				["\x1b[B", "\r", ack(3), ack(3)],
-				0,
-				["\x1b[B", "\r", ack(3), ack(3), "\x1b[A", ack(3)],
-			],
 		],
 		["flush delivers everything that waited", ["\x1b[A\rab", "c", t => t.flush(), ["\x1b[A", "\r", "a", "b", "c"]]],
 		["clear drops what waited", ["\x1b[A\rab", t => t.clear(), 0, ["\x1b[A", "\r"]]],

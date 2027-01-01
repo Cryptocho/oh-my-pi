@@ -1,7 +1,7 @@
 /**
  * The JSX factory.
  *
- * - A lowercase tag is a node kind (a TSP kind or `canvas`): it builds a
+ * - A lowercase tag is a shared component kind (or `canvas`): it builds a
  *   {@link UiNode} whose props and children stay reactive.
  * - Any other function is a component: called once, untracked, with its props
  *   as given (accessors stay accessors, so forwarding keeps them reactive).

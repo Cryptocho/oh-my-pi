@@ -1,7 +1,7 @@
 /**
  * JSON values as terminal tree rows: the `json` painter, and the JSON bodies
  * omp's tool looks draw (a tool's args, a JSON result), laid out by the rules
- * of Tern's `json` element.
+ * of the shared `json` component.
  *
  * The root's entries are bullets (`└ • key: value`, then `  • key: value`); a
  * scalar root is one hooked row. A container whose one-line form fits

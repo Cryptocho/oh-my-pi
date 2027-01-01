@@ -1,4 +1,4 @@
-Drive real Chromium tabs from JavaScript or Python Eval with the global `browser` object. This is the core; the full reference has every helper's options, application modes (relay, Tern, CDP, app paths) and platform notes.
+Drive real Chromium tabs from JavaScript or Python Eval with the global `browser` object. This is the core; the full reference has every helper's options, application modes (relay, CDP, app paths) and platform notes.
 
 <instruction>
 - Static content? Use `read`. Use `browser` for JavaScript execution, authenticated sessions, and interactive actions.

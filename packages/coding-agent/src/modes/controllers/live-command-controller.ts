@@ -21,7 +21,6 @@ import {
 import { LIVE_VOICE_MODELS, liveModelPickerItems, type LiveVoiceModel } from "../../live/models";
 import { LIVE_MODEL } from "../../live/protocol";
 import { listHostAudioDevices } from "../../live/devices";
-import { remoteAudioEndpoints } from "../../live/remote-audio";
 import {
 	type HostAudioDevices,
 	type LiveDeviceKind,
@@ -44,7 +43,6 @@ type LiveStartOutcome = { session: LiveSessionController } | { error: Error };
 
 /** How the live bar names the microphone and speaker of `route`. */
 function routeDevices(route: LiveRoute, host: HostAudioDevices): LiveCallDevices {
-	if (route.kind === "remote") return { input: `Remote: ${route.label}`, output: `Remote: ${route.label}` };
 	const name = (devices: HostAudioDevices["inputs"], id: string | undefined): string =>
 		(devices.find(device => device.id === id) ?? devices.find(device => device.isDefault))?.name ?? "System default";
 	return { input: name(host.inputs, route.inputDevice), output: name(host.outputs, route.outputDevice) };
@@ -313,8 +311,7 @@ export class LiveCommandController {
 			this.#ctx.showStatus("This call's audio runs on the app that started it");
 			return;
 		}
-		const remote = remoteAudioEndpoints.state();
-		const { items, current } = liveDevicePickerItems(kind, listHostAudioDevices(), remote, route);
+		const { items, current } = liveDevicePickerItems(kind, listHostAudioDevices(), route);
 		this.#showPicker("live-device", close =>
 			LiveDevicePicker({
 				kind,
@@ -335,13 +332,12 @@ export class LiveCommandController {
 		const current = session?.voiceModel;
 		// No model to pick: the call is not up yet, or its server picks (the panel shows no button then).
 		if (!session || !current) return;
-		const { route } = session;
-		if (!route) {
+		if (!session.route) {
 			this.#ctx.showStatus("This call's audio runs on the app that started it");
 			return;
 		}
 		const { authStorage } = this.#ctx.session.modelRegistry;
-		const items = liveModelPickerItems(route, {
+		const items = liveModelPickerItems({
 			codex: hasCodexLogin(authStorage),
 			stencil: peekStencilAuth(authStorage).status !== "missing",
 		});
@@ -358,12 +354,12 @@ export class LiveCommandController {
 		);
 	}
 
-	/** Shows a live-bar picker: Tern places its own sheet, the terminal gets a bottom one. */
+	/** Shows the live-bar picker in a terminal bottom sheet. */
 	#showPicker(key: string, picker: (close: () => void) => JSXNode): void {
 		const handle = this.#ctx.shell.overlays.show(
 			() => {
 				const view = picker(() => handle.close());
-				return this.#ctx.shell.native() ? view : bottomSheetView(key, view);
+				return bottomSheetView(key, view);
 			},
 			{ focus: root => firstOfKind(root, "picker") },
 		);
@@ -396,7 +392,6 @@ export class LiveCommandController {
 			kind,
 			id,
 			session.route,
-			remoteAudioEndpoints.state(),
 			listHostAudioDevices(),
 			liveHostDeviceChoice(this.#ctx.settings),
 		);

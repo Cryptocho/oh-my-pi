@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { createRoot, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";

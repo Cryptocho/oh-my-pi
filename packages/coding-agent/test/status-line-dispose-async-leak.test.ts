@@ -5,7 +5,7 @@
  * hitting the settings proxy and throwing "Settings not initialized".
  *
  * Contract: after `dispose()`, a background read that resolves later neither
- * reports to the host (`onPullRequest`) nor publishes new facts.
+ * publishes new facts nor accesses the old settings.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -33,8 +33,7 @@ async function disposeDuringLookup(
 		return result;
 	});
 	const line = statusLine(statusSession(), bar(["git", "pr"]));
-	const onPullRequest = vi.fn();
-	line.onPullRequest = onPullRequest;
+
 	lineText(line);
 	await ghStarted.promise;
 	const before = line.facts();
@@ -42,23 +41,23 @@ async function disposeDuringLookup(
 	afterDispose();
 	releaseGh.resolve();
 	await flushStatus();
-	return { line, before, onPullRequest };
+	return { line, before };
 }
 
 describe("status line dispose guards background reads", () => {
 	it("drops a PR lookup that resolves after dispose()", async () => {
-		const { line, before, onPullRequest } = await disposeDuringLookup(PR_7);
-		expect(onPullRequest).not.toHaveBeenCalled();
+		const { line, before } = await disposeDuringLookup(PR_7);
+
 		expect(line.facts()).toBe(before);
 	});
 
 	it("drops a PR lookup that resolves after the file reset the global settings", async () => {
 		try {
-			const { onPullRequest } = await disposeDuringLookup(
+			const { line, before } = await disposeDuringLookup(
 				{ exitCode: 1, stdout: "", stderr: "" },
 				resetSettingsForTest,
 			);
-			expect(onPullRequest).not.toHaveBeenCalled();
+			expect(line.facts()).toBe(before);
 		} finally {
 			await Settings.init({ inMemory: true });
 		}

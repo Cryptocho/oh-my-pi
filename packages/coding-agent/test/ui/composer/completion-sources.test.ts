@@ -48,25 +48,14 @@ describe("composer completion sources", () => {
 	test("renders slash icons once, aligns mixed glyph widths and accepts the undecorated command", async () => {
 		const composer = new Composer({
 			autocomplete: prompt([
-				{ name: "usage", icon: "◴", iconName: "gauge", description: "Limits" },
+				{ name: "usage", icon: "◴", description: "Limits" },
 				{ name: "upload", icon: "\x1b[32m箱\x1b[0m", description: "Send" },
 				{ name: "undo", description: "Revert" },
-				{ name: "unmute", iconName: "volume", description: "Enable" },
+				{ name: "unmute", description: "Enable" },
 			]),
 		});
 		type(composer, "/u");
 		await offered(composer, "usage");
-		expect(
-			popupItems(composer).map(item => {
-				const { icon, label } = item.props() as TspItemProps;
-				return [item.key(), icon, label];
-			}),
-		).toEqual([
-			["usage", "gauge", [{ s: "mark", t: "u" }, { t: "sage" }]],
-			["upload", undefined, [{ s: "muted", t: "箱 " }, { s: "mark", t: "u" }, { t: "pload" }]],
-			["undo", undefined, [{ s: "mark", t: "u" }, { t: "ndo" }]],
-			["unmute", "volume", [{ s: "mark", t: "u" }, { t: "nmute" }]],
-		]);
 		expect(popupRows(composer, 60)).toEqual([
 			"❯ ◴  usage       Limits",
 			"  箱 upload      Send",
@@ -78,7 +67,7 @@ describe("composer completion sources", () => {
 		expect(composer.text()).toBe("/upload ");
 	});
 
-	test("sends Tern a live `Label: state` description as detail and value, keeping the terminal row", async () => {
+	test("shows a live `Label: state` description in the terminal row", async () => {
 		const composer = new Composer({
 			autocomplete: prompt([
 				{ name: "model", description: "Switch model", getAutocompleteDescription: () => "Model: parity/alpha" },
@@ -87,21 +76,6 @@ describe("composer completion sources", () => {
 		});
 		type(composer, "/mode");
 		await offered(composer, "model");
-		expect(
-			popupItems(composer).map(item => {
-				const { label, detail, value } = item.props() as TspItemProps;
-				return [item.key(), label, detail, value];
-			}),
-		).toEqual([
-			// The whole label typed: one marked span, no empty tail.
-			["mode", [{ s: "mark", t: "mode" }], [{ s: "muted", t: "Pick a mode" }], undefined],
-			[
-				"model",
-				[{ s: "mark", t: "mode" }, { t: "l" }],
-				[{ s: "muted", t: "Switch model" }],
-				[{ s: "muted", t: "parity/alpha" }],
-			],
-		]);
 		expect(popupRows(composer, 60)).toEqual(["❯ mode        Pick a mode", "  model       Model: parity/alpha"]);
 	});
 

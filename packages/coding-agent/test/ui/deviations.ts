@@ -5,15 +5,15 @@
  *
  * An entry names the corpus screen dir, the case (`"*"`: every case), the
  * stages (indices or labels; all when omitted), the widths (all when
- * omitted), what differs (`rows` or the `native` tree), why, and a category.
- * Each suite decides how a listed stage is checked (most skip it; some fail
- * when a listed stage starts matching, so the list cannot go stale).
+ * omitted), which rows differ, why, and a category. Each suite decides how a
+ * listed stage is checked (most skip it; some fail when a listed stage starts
+ * matching, so the list cannot go stale).
  */
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-export type DeviationKind = "rows" | "native";
+export type DeviationKind = "rows";
 
 /**
  * - `capture artifact`: the capture clocked or drove something differently than the running app does;
@@ -38,8 +38,6 @@ export interface Deviation {
 	readonly reason: string;
 	/** Rows: only the recorded rows whose plain text contains this are covered; the rest of the stage is compared. */
 	readonly rowsContaining?: string;
-	/** Native: applied to the recorded tree before it is compared; it changes exactly what the deviation covers. */
-	readonly normalize?: (recorded: unknown) => unknown;
 }
 
 /** A stage of a corpus case. */
@@ -70,20 +68,10 @@ const STALE_SPINNER =
 	"old non-animated renderers drew the spinner frame current at their last unrelated repaint; the transcript holds non-animated looks at their still glyph";
 const OLD_COMPACT_ROW =
 	"the old compact row's seconds stayed cached until the next allocation, and the capture ticked a spinner that never runs in production";
-const TASK_GENERIC_NATIVE =
-	"the capture's block drew the task card in the terminal but described the generic card natively (its built-in describe hooks were off for a tool carrying its own renderers); the block now shows the task view on both sides";
-
 const MCP_MERGE =
 	"the capture's MCP tool fixture lacked `mergeCallAndResult`, which production `MCPTool` sets: the finished card is the result view alone (frameless), not the call and result views combined";
 
 const TOOLS: Deviation[] = [
-	...["tools/mcp", "transcript/tool/mcp"].map((screen): Deviation => ({
-		screen,
-		case: "*",
-		kind: "native",
-		category: "capture artifact",
-		reason: MCP_MERGE,
-	})),
 	// Stages with a (partial) result: the call's pending head row gives way to the result's.
 	...Object.entries({
 		"cancelled-while-running": ["partial result", "elapsed 4.2s", "sealed"],
@@ -177,13 +165,6 @@ const TOOLS: Deviation[] = [
 		category: "capture artifact",
 		reason: OLD_COMPACT_ROW,
 	},
-	{
-		screen: "transcript/tool/task",
-		case: "*",
-		kind: "native",
-		category: "old bug",
-		reason: TASK_GENERIC_NATIVE,
-	},
 ];
 
 // ── apps ───────────────────────────────────────────────────────────────────
@@ -266,30 +247,8 @@ const PANELS: Deviation[] = [
 
 // ── overlays: pickers ──────────────────────────────────────────────────────
 
-/**
- * The capture's `message` activity rows are of no kind the hub knows: the
- * old hub drew their glyph as the text `undefined` (a `null` span natively);
- * the new one draws none.
- */
-function withoutUnknownGlyph(native: unknown): unknown {
-	if (Array.isArray(native)) return native.map(withoutUnknownGlyph);
-	if (!native || typeof native !== "object") return native;
-	const node = native as Record<string, unknown>;
-	const out: Record<string, unknown> = {};
-	for (const key in node) {
-		const value = node[key];
-		out[key] =
-			key === "spans" && Array.isArray(value) && value.length === 1 && value[0] === null
-				? []
-				: withoutUnknownGlyph(value);
-	}
-	return out;
-}
-
 const UNKNOWN_ACTIVITY_GLYPH =
-	"the capture's activity rows are of a kind (`message`) the hub does not know: the old hub drew their glyph as the text `undefined` (a `null` span natively); the new one draws none";
-const STALE_KILL_NOTICE =
-	"the old hub re-described only on a repaint request, which `x` on a running agent does not make before its release settles: its native tree kept the cleared notice";
+	"the capture's activity rows are of a kind (`message`) the hub does not know: the old hub drew their glyph as the text `undefined`; the new one draws none";
 const PENDING_SPEND =
 	"the old screen dropped the pending spend silently when an unknown account was selected (stage 3) and kept drawing the stale confirm strip, so its `cancel` closed the sheet; ours keeps the pending spend until `cancel` drops it";
 
@@ -298,25 +257,9 @@ const PICKERS: Deviation[] = [
 		screen: "overlays/reset-usage-selector",
 		case: "many",
 		stages: [5],
-		kind: "native",
-		category: "old bug",
-		reason: PENDING_SPEND,
-	},
-	{
-		screen: "overlays/reset-usage-selector",
-		case: "many",
-		stages: [5],
 		kind: "rows",
 		category: "old bug",
 		reason: PENDING_SPEND,
-	},
-	{
-		screen: "overlays/agent-hub",
-		case: "*",
-		kind: "native",
-		category: "old bug",
-		reason: UNKNOWN_ACTIVITY_GLYPH,
-		normalize: withoutUnknownGlyph,
 	},
 	{
 		screen: "overlays/agent-hub",
@@ -326,19 +269,6 @@ const PICKERS: Deviation[] = [
 		reason: UNKNOWN_ACTIVITY_GLYPH,
 		rowsContaining: " undefined ",
 	},
-	...(
-		[
-			["roster-wide", 68],
-			["roster-short", 48],
-		] as const
-	).map(([name, stage]): Deviation => ({
-		screen: "overlays/agent-hub",
-		case: name,
-		stages: [stage],
-		kind: "native",
-		category: "old bug",
-		reason: STALE_KILL_NOTICE,
-	})),
 ];
 
 // ── setup and forms ────────────────────────────────────────────────────────
@@ -402,32 +332,7 @@ const SETUP: Deviation[] = [
 
 // ── transcript figures and messages ────────────────────────────────────────
 
-const LEGACY_FIGURES =
-	"natively a figure is an `image` (an embed an `image`/`web`) node between Markdown runs; the old renderer described the terminal's fallback (one `md` with the fence, or legacy `rows`)";
-
 const TRANSCRIPT: Deviation[] = [
-	...[
-		"images-hidden-embed-note-max-rows-3",
-		"numeric-table-with-chart",
-		"numeric-table-with-chart-kitty-images",
-		"prose-broken-svg-prose",
-		"prose-broken-svg-prose-kitty-images",
-		"prose-iframe-embed",
-		"prose-iframe-embed-kitty-images",
-		"prose-missing-img-embed",
-		"prose-missing-img-embed-kitty-images",
-		"table-svg-table",
-		"table-svg-table-kitty-images",
-		"two-broken-svgs",
-		"two-broken-svgs-kitty-images",
-		"max-rows-0",
-	].map((name): Deviation => ({
-		screen: "transcript/figure-markdown",
-		case: name,
-		kind: "native",
-		category: "design change",
-		reason: LEGACY_FIGURES,
-	})),
 	...(
 		[
 			["transcript/table-chart", "kitty", [1], [120]],
@@ -444,14 +349,6 @@ const TRANSCRIPT: Deviation[] = [
 		category: "capture artifact",
 		reason: CHART_SIZE,
 	})),
-	{
-		screen: "transcript/figure-markdown",
-		case: "streaming-states",
-		stages: [0, 4],
-		kind: "native",
-		category: "design change",
-		reason: LEGACY_FIGURES,
-	},
 	{
 		screen: "transcript/figure-markdown",
 		case: "streaming-states",
@@ -555,9 +452,9 @@ export function deviationsAt(ref: StageRef, kind?: DeviationKind, width?: number
 	);
 }
 
-/** Deviations that skip the whole comparison (not row masks or native normalizers). */
+/** Deviations that skip the whole row comparison (not row masks). */
 export function skipsAt(ref: StageRef, kind: DeviationKind, width?: number | string): Deviation | undefined {
-	return deviationsAt(ref, kind, width).find(entry => !entry.rowsContaining && !entry.normalize);
+	return deviationsAt(ref, kind, width).find(entry => !entry.rowsContaining);
 }
 
 // ── capture for the deviation report ───────────────────────────────────────
@@ -571,10 +468,6 @@ export interface StageCapture {
 	readonly label: string;
 	/** Painted rows by width. */
 	readonly rows: Readonly<Record<string, readonly string[]>>;
-	/** Described native tree (absent when the suite did not compare it). */
-	readonly native?: unknown;
-	/** The recorded tree as the suite compared it, when it rewrote it (format canonicalisation). */
-	readonly expectedNative?: unknown;
 }
 
 /** Directory `scripts/ui-deviation-report.ts` collects captures in; unset in normal runs. */
@@ -598,22 +491,19 @@ export function captureStage(capture: StageCapture): void {
 
 // ── tool suites ────────────────────────────────────────────────────────────
 
-/** A stage's comparison outcome: null fields matched. */
+/** A stage's row comparison outcome. */
 export interface StageResult {
 	readonly label: string;
-	readonly native: string | null;
 	readonly rows: Readonly<Record<string, string | null>>;
 	/** Stage index. */
 	readonly index: number;
-	/** Painted rows by width and the described tree, kept only while {@link capturing}. */
+	/** Painted rows by width, kept only while {@link capturing}. */
 	readonly painted?: Readonly<Record<string, readonly string[]>>;
-	readonly described?: unknown;
 }
 
 /**
  * One test for a corpus stage: it must match, or, when it has a listed row
- * deviation, still differ (so a fixed or vanished deviation fails). A listed
- * native deviation leaves the native tree out of the comparison.
+ * deviation, still differ (so a fixed or vanished deviation fails).
  */
 export function stageTest(screen: string, file: string, result: StageResult): void {
 	const ref = { screen, case: file, index: result.index, label: result.label };
@@ -624,10 +514,8 @@ export function stageTest(screen: string, file: string, result: StageResult): vo
 			index: result.index,
 			label: result.label,
 			rows: result.painted,
-			native: result.described,
 		});
 	const failures: string[] = [];
-	if (result.native && !skipsAt(ref, "native")) failures.push(`native: ${result.native}`);
 	for (const width in result.rows) {
 		const diff = result.rows[width];
 		if (diff) failures.push(`rows@${width}: ${diff}`);

@@ -36,7 +36,6 @@ appSuite({
 		});
 		return {
 			view: () => ViewerFrame({ model }),
-			rowsOnly: true,
 			steps: {
 				"scroll up 3": () => model.scroll(-3),
 				"grow to 80 lines": () => n.set(80),

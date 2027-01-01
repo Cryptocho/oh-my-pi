@@ -1,8 +1,4 @@
-/**
- * Guards for the dashboard's page-wide keys (`Shell`'s shortcuts,
- * `CloseButton`'s Esc and Ctrl+C): they stay out of fields being typed
- * in and out of open dialogs, which own their keys.
- */
+/** Guards for dashboard shortcuts so they stay out of fields and open dialogs. */
 
 /** Whether `target` takes typing (a field, a select, editable content). */
 export function isTypingTarget(target: EventTarget | null): boolean {

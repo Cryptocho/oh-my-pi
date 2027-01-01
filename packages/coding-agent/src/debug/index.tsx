@@ -13,7 +13,7 @@
 import * as fs from "node:fs/promises";
 import * as url from "node:url";
 import { getWorkProfile } from "@oh-my-pi/pi-natives";
-import { type JSXNode, nativeRendering, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { isNotificationSuppressed, type TerminalNotification } from "@oh-my-pi/pi-tui/driver/notify";
 import { padTo } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -23,7 +23,7 @@ import { getKeybindings } from "../config/keybindings/keybindings";
 import type { Settings } from "../config/settings";
 import { buildSampleImage } from "../modes/view-model/apps/debug/protocol-probe";
 import { collectTerminalState, formatTerminalState } from "../modes/view-model/apps/debug/terminal-info";
-import { cfgTuiHyperlinks, cfgTuiTextSizing } from "../modes/settings";
+import { cfgTuiTextSizing } from "../modes/settings";
 import { type FullscreenShell, presentFullscreen } from "../ui/apps/fullscreen";
 import { LogViewer, LogViewerModel } from "../ui/apps/log-viewer";
 import { ProtocolProbe } from "../ui/apps/protocol-probe";
@@ -31,7 +31,6 @@ import { presentRawSseViewer } from "../ui/apps/raw-sse";
 import type { Composer } from "../ui/composer";
 import type { StatusHudModel } from "../ui/dock/status";
 import { actionKey } from "../ui/keys/hints";
-import { HookSelector } from "../ui/overlays/pickers/hook-selector";
 import { SelectSheet } from "../ui/overlays/pickers/select-sheet";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
@@ -88,29 +87,15 @@ function Lines(props: { readonly lines: readonly (readonly TspSpan[])[] }): JSXN
 	);
 }
 
-/**
- * A transcript block of plain text between two border rules. Tern draws its
- * own chrome, so there the rules describe nothing and the text is one
- * wrapped block.
- */
+/** A transcript block of plain text between two border rules. */
 function Framed(props: { readonly text: string }): JSXNode {
 	return (
 		<col>
-			{() =>
-				nativeRendering()
-					? [
-							<col key="top" hidden />,
-							<text key="text" wrap="word" spans={[{ t: props.text }]} />,
-							<col key="bottom" hidden />,
-						]
-					: [
-							<rule key="top" />,
-							...props.text
-								.split("\n")
-								.map((line, index) => <text key={String(index)} spans={[{ t: line || " " }]} />),
-							<rule key="bottom" />,
-						]
-			}
+			<rule key="top" />
+			{props.text.split("\n").map((line, index) => (
+				<text key={String(index)} spans={[{ t: line || " " }]} />
+			))}
+			<rule key="bottom" />
 		</col>
 	);
 }
@@ -444,10 +429,7 @@ export class DebugTools {
 		const caps = driver?.capabilities;
 		const identity = driver?.identity;
 		const notify = identity?.notify;
-		const linkImage = cfgTuiHyperlinks.get(this.#host.settings) !== "off";
-		// A terminal separates blocks by a blank row; Tern gets the panel's own spacer.
-		this.#host.present(() => [
-			() => (nativeRendering() ? <spacer size="sm" /> : null),
+		this.#host.present(() => (
 			<ProtocolProbe
 				image={buildSampleImage()}
 				capabilities={{
@@ -458,9 +440,8 @@ export class DebugTools {
 					...(notify ? { notify: notify === "bell" ? "bel" : notify } : {}),
 				}}
 				notificationSuppressed={suppressed}
-				linkImage={linkImage}
-			/>,
-		]);
+			/>
+		));
 	}
 
 	async #openArtifacts(): Promise<void> {
@@ -508,11 +489,7 @@ export class DebugTools {
 					t: `- Removed ${result.removed} saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days; transcripts and other session files stay`,
 				},
 			];
-			// A terminal separates blocks by a blank row; Tern gets the line's own spacer over a wrapped text.
-			this.#host.present(
-				() => () =>
-					nativeRendering() ? [<spacer size="sm" />, <text wrap="word" spans={line} />] : <Lines lines={[line]} />,
-			);
+			this.#host.present(() => <Lines lines={[line]} />);
 		} catch (err) {
 			this.#host.showError(`Failed to clear cache: ${errorText(err)}`);
 		}
@@ -542,27 +519,9 @@ export interface DebugSelectorProps {
 	onDone(): void;
 }
 
-/**
- * The debug tools menu: in a Tern terminal the hook selector's card in the composer's place (focus
- * its `list`), on terminal rows a select sheet (focus its `picker` child).
- */
+/** The debug tools menu, shown as a selectable sheet. */
 export function DebugSelector(props: DebugSelectorProps): JSXNode {
 	const tools = new DebugTools(props.host);
-	if (props.host.shell.native()) {
-		return (
-			<HookSelector
-				title="Debug Tools"
-				options={DEBUG_TOOLS.map(item => ({ label: item.label, description: item.detail, icon: item.icon }))}
-				inline
-				onSelect={label => {
-					props.onDone();
-					const tool = DEBUG_TOOLS.find(item => item.label === label);
-					if (tool) void tools.run(tool.id);
-				}}
-				onCancel={() => props.onDone()}
-			/>
-		);
-	}
 	// The sheet's rows lead with each tool's glyph, padded to the widest (an emoji) so the labels line
 	// up; the ascii preset has none worth drawing.
 	const symbols = currentTheme().symbols;

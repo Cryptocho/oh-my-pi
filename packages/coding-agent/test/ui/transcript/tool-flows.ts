@@ -2,8 +2,8 @@
  * Corpus checks for `transcript/tool/<id>`: one {@link ToolCall} driven
  * through the recorded lifecycle (args streaming, start, partial and final
  * results, expand/fold, seal, error, cancel, viewport allocations, hidden
- * and concise activity, images), its {@link ToolBlock} described
- * against each stage's native tree and painted against its rows.
+ * and concise activity, images), and its {@link ToolBlock} painted against
+ * each stage's rows.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -12,15 +12,7 @@ import { capturing, type StageResult, stageTest } from "../deviations";
 import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { DEFAULT_SPINNER_INTERVAL_MS, paintNode, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	CORPUS_NOW,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	firstDiff,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, CORPUS_NOW, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/tools";
 import type { ToolPresenter } from "../../../src/ui/tools/contract";
@@ -227,8 +219,6 @@ export function checkFlowCase(corpusCase: CorpusCase, hooks?: FlowHooks): FlowSt
 				setSystemTime(new Date(driver.appNow));
 				env.setNow(paintClock(env, driver.appNow, driver.frame));
 				env.setReduceMotion(false);
-				const described = describeTree(tree, env);
-				const native = firstDiff(stageNative(corpusCase, index), described);
 				const rows: Record<string, string | null> = {};
 				const painted: Record<string, readonly string[]> = {};
 				for (const width of corpusCase.widths) {
@@ -237,11 +227,7 @@ export function checkFlowCase(corpusCase: CorpusCase, hooks?: FlowHooks): FlowSt
 					if (capturing) painted[String(width)] = actual;
 					rows[String(width)] = firstCellDiff(expected, actual);
 				}
-				out.push(
-					capturing
-						? { label: stage.label, index, native, rows, painted, described }
-						: { label: stage.label, index, native, rows },
-				);
+				out.push(capturing ? { label: stage.label, index, rows, painted } : { label: stage.label, index, rows });
 			});
 			setSystemTime();
 			return out;

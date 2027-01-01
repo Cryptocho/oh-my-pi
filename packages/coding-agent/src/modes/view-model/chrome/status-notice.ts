@@ -7,8 +7,6 @@ export interface ShowStatusOptions {
 	kind?: "state" | "receipt" | "hint" | "result";
 	/** Dim the ANSI transcript line (default true). */
 	dim?: boolean;
-	/** Offer a follow-up such as Undo. */
-	action?: StatusNoticeAction;
 	/** Replace this progress line while it is still live and only notices follow it. */
 	key?: string;
 	/** Withdraw a temporary progress line when its operation settles. */
@@ -31,27 +29,4 @@ export function noticeFeedback(source: string | undefined): ShowStatusOptions | 
 		case "task":
 			return { key: source };
 	}
-}
-
-/** The native counterpart of an ANSI transcript line. */
-export type StatusDelivery = "terminal" | "inline" | "success" | "info";
-
-/** Only a short receipt, time-sensitive hint or interactive action warrants a popup. */
-export function statusDelivery(message: string, options?: ShowStatusOptions): StatusDelivery {
-	if (options?.action) return "success";
-	if (options?.kind === "state") return "terminal";
-	if (message.includes("\n")) return "inline";
-	if (options?.kind === "receipt") return "success";
-	if (options?.kind === "hint") return "info";
-	return "inline";
-}
-
-/** A button on a notice's native toast (the Undo after a rewind). */
-export interface StatusNoticeAction {
-	/** The toast's action name (`undo`). */
-	readonly act: string;
-	/** The button's text. */
-	readonly label: string;
-	/** Runs when the button is clicked. */
-	readonly run: () => void;
 }

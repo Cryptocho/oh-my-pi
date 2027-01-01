@@ -190,7 +190,7 @@ A session can own more than one shell cache entry: surfaces that need their own 
 - **Incremental:** only engine-announced syntax is presented as Pseudo. Uncompiled source remains literal; creating or presenting a pending `RunTrace` does not parse ahead.
 - **Live:** the executor attaches each immutable snapshot to its actual native `RunTrace` before publishing it. `RunTrace.present(options)` borrows native syntax/history; the UI does not serialize and reload an AST on each update.
 - **Stored:** `ShellVisualization(snapshotJson)` restores a persisted trace once. Canonical syntax uses a versioned, cached base64 archive of the engine's own AST and parser context. Unsupported archive versions fail explicitly. Legacy traces without an archive restore only their announced units with the native parser.
-- **Renderers:** ANSI and Tern consume the same semantic rows. TypeScript owns preferences, input dispatch and playback clocks, not shell interpretation. Tern receives neither the syntax archive nor the execution journal.
+- **Renderer:** ANSI consumes the semantic rows. TypeScript owns preferences, input dispatch and playback clocks, not shell interpretation.
 - **Identity:** source-token `node` keys and UTF-16 ranges drive selection/source links. `executionNode` identifies the actual command owning a token's outcome and completion, so arguments share one failure mark and 500ms trail. Keys preserve native unit/source/node identities; renderers treat them as opaque.
 - **Provenance:** values follow real setters and the replay cursor. Unproven local binding identity stays explicitly unknown; a function-entry event is not proof of a dynamically scoped variable's owner.
 

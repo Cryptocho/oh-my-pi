@@ -1,14 +1,13 @@
 #!/usr/bin/env bun
 /**
- * Side-by-side report of every listed corpus deviation (test/ui/deviations.ts).
+ * Side-by-side report of listed terminal-row corpus deviations (test/ui/deviations.ts).
  *
  * Runs the corpus suites (`bun test test/ui`) with `PI_UI_DEVIATION_DUMP`
- * set: each suite records the stages a listed deviation covers as it painted
- * and described them, through the same code path the tests compare. The
+ * set: each suite records the stages a listed row deviation covers as it
+ * paints, through the same code path the tests compare. The
  * report then shows each entry once, by screen: its reason, how many stages
  * it covers, and one example — the first deviating stage's captured rows
- * (old) beside the new rows, differing cells outlined, or a compact
- * native-tree diff for native deviations.
+ * (old) beside the new rows, with differing cells outlined.
  *
  *   bun scripts/ui-deviation-report.ts [--out /tmp/pi-ui-deviations.html] [--dump <dir>] [test paths…]
  *
@@ -18,7 +17,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type Cell, cellGrid, isBlankCell, sameCell } from "@oh-my-pi/pi-tui/testing/cells";
-import { CORPUS_DIR, type CorpusCase, type CorpusStage, stageNative } from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, type CorpusStage } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paletteHex } from "@oh-my-pi/pi-tui/theme/color";
 import {
 	caseStem,
@@ -30,7 +29,7 @@ import {
 } from "../test/ui/deviations";
 
 const PACKAGE_DIR = path.join(import.meta.dir, "..");
-const MAX_NATIVE_LINES = 60;
+const ROW_DEVIATIONS = DEVIATIONS.filter(entry => entry.kind === "rows");
 
 // ── arguments ──────────────────────────────────────────────────────────────
 
@@ -244,57 +243,6 @@ function gridHtml(grid: Cell[][], marks: readonly Set<number>[], width: number, 
 	return `<div class="term" style="width:${width}ch">${body.join("")}</div>`;
 }
 
-// ── native trees ───────────────────────────────────────────────────────────
-
-const short = (value: unknown): string => {
-	const text = JSON.stringify(value) ?? "undefined";
-	return text.length > 240 ? `${text.slice(0, 240)}…` : text;
-};
-
-/** Differences of the new tree from the recorded one, one line each (props the new tree adds are left out). */
-/**
- * Differences between two described trees as `−`/`+`/`~` lines. Props a node
- * gained are left out (`additions: false`) unless nothing else differs.
- */
-function nativeDiffLines(
-	expected: unknown,
-	actual: unknown,
-	at: string,
-	outLines: string[],
-	options: { additions: boolean; props?: boolean },
-): void {
-	if (outLines.length > MAX_NATIVE_LINES) return;
-	if (Object.is(expected, actual)) return;
-	const object = (value: unknown): value is Record<string, unknown> =>
-		typeof value === "object" && value !== null && !Array.isArray(value);
-	if (Array.isArray(expected) && Array.isArray(actual)) {
-		for (let i = 0; i < Math.max(expected.length, actual.length); i++) {
-			if (i >= actual.length) outLines.push(`− ${at}[${i}] ${short(expected[i])}`);
-			else if (i >= expected.length) outLines.push(`+ ${at}[${i}] ${short(actual[i])}`);
-			else nativeDiffLines(expected[i], actual[i], `${at}[${i}]`, outLines, { additions: options.additions });
-		}
-		return;
-	}
-	if (object(expected) && object(actual)) {
-		for (const key in expected) {
-			if (!(key in actual)) outLines.push(`− ${at}.${key} ${short(expected[key])}`);
-			else
-				nativeDiffLines(expected[key], actual[key], `${at}.${key}`, outLines, {
-					additions: options.additions,
-					props: key === "p",
-				});
-		}
-		if (options.additions || !options.props)
-			for (const key in actual) {
-				if (key in expected) continue;
-				if (key === "p" && typeof expected.k === "string") continue;
-				outLines.push(`+ ${at}.${key} ${short(actual[key])}`);
-			}
-		return;
-	}
-	outLines.push(`~ ${at}: ${short(expected)} → ${short(actual)}`);
-}
-
 // ── collect ────────────────────────────────────────────────────────────────
 
 interface RowsItem {
@@ -310,7 +258,6 @@ interface StageItem {
 	readonly index: number;
 	readonly label: string;
 	readonly rows: RowsItem[];
-	native?: { lines: string[]; deviations: readonly Deviation[] };
 }
 
 const items: StageItem[] = [];
@@ -349,18 +296,7 @@ for (const capture of [...captures.values()].sort(
 		// App stages key rows by size (`80x24`): the width leads.
 		item.rows.push({ width: Number.parseInt(width, 10), diff, deviations: entries });
 	}
-	const nativeEntries = deviationsAt(ref, "native");
-	if (nativeEntries.length > 0 && capture.native !== undefined) {
-		const lines: string[] = [];
-		const expected = capture.expectedNative ?? stageNative(recorded, capture.index);
-		nativeDiffLines(expected, capture.native, "$", lines, { additions: false });
-		if (lines.length === 0) nativeDiffLines(expected, capture.native, "$", lines, { additions: true });
-		if (lines.length > 0) {
-			if (lines.length > MAX_NATIVE_LINES) lines.splice(MAX_NATIVE_LINES, Infinity, "… (more differences)");
-			item.native = { lines, deviations: nativeEntries };
-		}
-	}
-	if (item.rows.length > 0 || item.native) items.push(item);
+	if (item.rows.length > 0) items.push(item);
 }
 
 // ── render ─────────────────────────────────────────────────────────────────
@@ -381,15 +317,13 @@ function entryScope(entry: Deviation): string {
 	if (entry.widths) parts.push(`widths <code>${entry.widths.join(", ")}</code>`);
 	if (entry.rowsContaining)
 		parts.push(`rows containing <code>${escapeHtml(JSON.stringify(entry.rowsContaining))}</code>`);
-	if (entry.normalize) parts.push("recorded tree normalized before comparing");
 	return parts.join(" · ");
 }
 
-/** One deviation's example: the first stage it shows at (rows at the width nearest 80), or its native diff. */
+/** One deviation's first stage example, using the row width nearest 80 columns. */
 interface Example {
 	readonly item: StageItem;
-	readonly rows?: RowsItem;
-	readonly native?: readonly string[];
+	readonly rows: RowsItem;
 }
 
 const EXAMPLE_WIDTH = 80;
@@ -397,7 +331,7 @@ const examples = new Map<Deviation, Example>();
 /** Deviating stages per entry (a stage counts once however many widths differ). */
 const stageCounts = new Map<Deviation, number>();
 for (const item of items) {
-	const entries = new Set([...item.rows.flatMap(rows => rows.deviations), ...(item.native?.deviations ?? [])]);
+	const entries = new Set(item.rows.flatMap(rows => rows.deviations));
 	for (const entry of entries) stageCounts.set(entry, (stageCounts.get(entry) ?? 0) + 1);
 	for (const rowsItem of item.rows) {
 		for (const entry of rowsItem.deviations) {
@@ -409,28 +343,21 @@ for (const item of items) {
 			if (!known || closer) examples.set(entry, { item, rows: rowsItem });
 		}
 	}
-	if (item.native)
-		for (const entry of item.native.deviations)
-			if (!examples.has(entry)) examples.set(entry, { item, native: item.native.lines });
 }
 
 function exampleHtml(example: Example): string {
 	const { item } = example;
 	const where = `${escapeHtml(caseStem(item.file))} <span class="theme">${escapeHtml(item.theme)}</span> · [${item.index}] ${escapeHtml(item.label)}`;
-	if (example.rows) {
-		const { diff, width } = example.rows;
-		const height = Math.max(diff.old.length, diff.new.length);
-		return `<div class="lbl">${where} @${width} · ${diff.cells} cells differ</div><div class="pair ${item.theme === "light" ? "light" : "dark"}"><div class="side"><div class="lbl">old</div>${gridHtml(diff.old, diff.marks, width, height)}</div><div class="side"><div class="lbl">new</div>${gridHtml(diff.new, diff.marks, width, height)}</div></div>`;
-	}
-	const lines = example.native ?? [];
-	return `<div class="lbl">${where} · native tree</div><pre class="native">${lines.map(line => `<span class="${line[0] === "+" ? "add" : line[0] === "−" ? "del" : "chg"}">${escapeHtml(line)}</span>`).join("\n")}</pre>`;
+	const { diff, width } = example.rows;
+	const height = Math.max(diff.old.length, diff.new.length);
+	return `<div class="lbl">${where} @${width} · ${diff.cells} cells differ</div><div class="pair ${item.theme === "light" ? "light" : "dark"}"><div class="side"><div class="lbl">old</div>${gridHtml(diff.old, diff.marks, width, height)}</div><div class="side"><div class="lbl">new</div>${gridHtml(diff.new, diff.marks, width, height)}</div></div>`;
 }
 
-const screens = [...new Set(DEVIATIONS.map(entry => entry.screen))].sort();
+const screens = [...new Set(ROW_DEVIATIONS.map(entry => entry.screen))].sort();
 const anchor = (screen: string): string => `s-${screen.replace(/[^a-z0-9]+/gi, "-")}`;
 
 const sections = screens.map(screen => {
-	const entries = DEVIATIONS.filter(entry => entry.screen === screen).map(entry => {
+	const entries = ROW_DEVIATIONS.filter(entry => entry.screen === screen).map(entry => {
 		const example = examples.get(entry);
 		const stages = stageCounts.get(entry) ?? 0;
 		const seen = example
@@ -442,8 +369,8 @@ const sections = screens.map(screen => {
 });
 
 const byCategory = new Map<DeviationCategory, number>();
-for (const entry of DEVIATIONS) byCategory.set(entry.category, (byCategory.get(entry.category) ?? 0) + 1);
-const unseen = DEVIATIONS.filter(entry => !examples.has(entry));
+for (const entry of ROW_DEVIATIONS) byCategory.set(entry.category, (byCategory.get(entry.category) ?? 0) + 1);
+const unseen = ROW_DEVIATIONS.filter(entry => !examples.has(entry));
 const toc = screens.map(screen => `<a href="#${anchor(screen)}">${escapeHtml(screen)}</a>`).join(" · ");
 
 const page = `<!doctype html>
@@ -464,12 +391,11 @@ h2{border-bottom:2px solid #ccc;padding-top:12px;font-size:17px}
 .r{height:1.25em;white-space:pre}.r.gone{background:repeating-linear-gradient(45deg,transparent 0 4px,rgba(255,0,0,.25) 4px 8px)}
 .w{display:inline-block;width:2ch;overflow:hidden;vertical-align:top}
 .d{outline:1px solid #ff3b3b;outline-offset:-1px;box-shadow:inset 0 0 0 99px rgba(255,59,59,.22)}
-.native{background:#fff;border:1px solid #ccc;padding:6px;font-size:12px;overflow-x:auto;margin:0}.add{color:#11772d}.del{color:#b00}.chg{color:#7a4b00}
 ${[...styleClasses].map(([css, name]) => `.${name}{${css}}`).join("\n")}
 </style></head><body>
-<h1>pi-tui deviations from the corpus</h1>
-<p>One example per entry of <code>packages/coding-agent/test/ui/deviations.ts</code>: its first deviating stage, old (captured today's UI) beside new (pi-tui through the same harness the corpus tests run), differing cells outlined. Native diffs: <span class="del">−</span> recorded only, <span class="add">+</span> new only, <span class="chg">~</span> changed.</p>
-<p>${DEVIATIONS.length} entries (${[...byCategory].map(([category, n]) => `${n} ${category}`).join(", ")}) across ${items.length} deviating stages${unseen.length ? ` · <b class="warn">${unseen.length} without a captured difference</b>` : ""} · generated ${new Date().toISOString()}</p>
+<h1>pi-tui terminal-row deviations from the corpus</h1>
+<p>One example per entry of <code>packages/coding-agent/test/ui/deviations.ts</code>: its first deviating stage, old (captured today's UI) beside new (pi-tui through the same harness the corpus tests run), with differing cells outlined.</p>
+<p>${ROW_DEVIATIONS.length} entries (${[...byCategory].map(([category, n]) => `${n} ${category}`).join(", ")}) across ${items.length} deviating stages${unseen.length ? ` · <b class="warn">${unseen.length} without a captured difference</b>` : ""} · generated ${new Date().toISOString()}</p>
 <p>${toc}</p>
 ${sections.join("\n")}
 </body></html>
@@ -477,7 +403,9 @@ ${sections.join("\n")}
 
 await Bun.write(out, page);
 
-console.log(`${DEVIATIONS.length} entries: ${[...byCategory].map(([category, n]) => `${n} ${category}`).join(", ")}`);
+console.log(
+	`${ROW_DEVIATIONS.length} entries: ${[...byCategory].map(([category, n]) => `${n} ${category}`).join(", ")}`,
+);
 for (const entry of unseen)
 	console.log(
 		`no difference captured: ${entry.screen} ${entry.case} (${entry.kind}) ${entry.stages?.join(",") ?? "*"}`,

@@ -3,16 +3,10 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRoot, isUiNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	firstDiff,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
 const theme = loadThemeSync("dark");
@@ -71,8 +65,6 @@ describe.skipIf(imageCases.length === 0)("primitives/image", () => {
 					if (stage.label === "max width 8") maxW.set(8);
 					else if (stage.label === "max height 2") maxH.set(2);
 					else if (index > 0) throw new Error(`unknown stage ${stage.label}`);
-					const native = firstDiff(stage.native === "same" ? undefined : stage.native, describeTree(node, env));
-					if (stage.native !== "same" && native) failures.push(`${stage.label} native: ${native}`);
 					for (const width of corpusCase.widths) {
 						const diff = firstCellDiff(stage.rows[String(width)] ?? [], paintNode(env, node, width).rows);
 						const why = IMAGE_DEVIATIONS[`${corpusCase.case}@${width}`];

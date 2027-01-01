@@ -4,30 +4,17 @@
  * Only a completion rendering visible content (non-empty text/thinking) breaks the run.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import {
-	cfgDisplayUsageItems,
-	cfgTerminalShowImages,
-	cfgTuiMaxInlineImageRows,
-} from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayUsageItems, cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { AssistantView, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { isSettled } from "@oh-my-pi/pi-tui";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { TSP_KINDS } from "@oh-my-pi/pi-wire";
 import { initTheme } from "../../../src/ui/theme/service";
-import { followInlineImageLimits } from "../../../src/ui/transcript/messages/image";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage, feed, zeroUsage } from "../../helpers/tcodingagen17";
-import { encodeRawPng } from "../../../src/utils/png-encode";
 import { blockText } from "../../helpers/transcript-text";
 
 beforeAll(() => initTheme());
@@ -154,139 +141,6 @@ describe("EventController read-group accretion", () => {
 		expect(isSettled(group!.block.node)).toBe(true);
 	});
 
-	it("sends the same deduplicated read gallery live and on replay, its files as chips, else previews by path", async () => {
-		using dir = TempDir.createSync("omp-read-gallery-");
-		const svg = path.join(dir.path(), "curve.svg");
-		const source = '<svg viewBox="0 0 16 16"><path stroke="currentColor" d="M1 14Q8 1 15 3"/></svg>';
-		await Bun.write(svg, source);
-		// Read with `:img`: the model sees a rasterization, the gallery draws the file.
-		const chart = path.join(dir.path(), "chart.svg");
-		await Bun.write(chart, '<svg viewBox="0 0 8 8"><rect width="8" height="8"/></svg>');
-		// A photo the model got downscaled (the 1×1 `image`): the gallery draws the 2×3 file.
-		const photo = path.join(dir.path(), "photo.png");
-		await Bun.write(photo, encodeRawPng(new Uint8Array(2 * 3 * 3), 2, 3, 3));
-		const picture = "/tmp/grouped picture.png";
-		const pdf = "/tmp/grouped document.pdf";
-		const reads: readonly Pick<ToolResultMessage, "toolCallId" | "content" | "details">[] = [
-			{ toolCallId: "first", content: [image], details: { mediaPath: picture } },
-			{ toolCallId: "second", content: [image], details: { mediaPath: picture } },
-			{ toolCallId: "svg", content: [{ type: "text", text: source }], details: { mediaPath: svg } },
-			{ toolCallId: "chart", content: [image], details: { mediaPath: chart } },
-			{ toolCallId: "photo", content: [image], details: { mediaPath: photo } },
-			{ toolCallId: "pdf", content: [{ type: "text", text: "Extracted page" }], details: { mediaPath: pdf } },
-			{ toolCallId: "blob", content: [image], details: {} },
-		];
-		const results = reads.map((result): ToolResultMessage => ({
-			role: "toolResult",
-			toolName: "read",
-			isError: false,
-			timestamp: 2,
-			...result,
-		}));
-		const content = results.map(result => toolCall("read", result.toolCallId, { path: `${result.toolCallId}.bin` }));
-		const env = staticEnvironment(currentTheme());
-		const gallery = (fixture: { assistants(): AssistantView[] }) =>
-			fixture
-				.assistants()[0]!
-				.block.native()
-				.flatMap(node => node.children().filter(child => child.key() === "reads"))
-				.map(child => describeTree(child, env));
-		const blob = expect.any(String);
-		// One tile per file, however often it was read; a nameless image is "Image" and opens nothing.
-		const tile = (key: string, alt: string, file?: string, size: { w?: number; h?: number } = { w: 1, h: 1 }) => ({
-			k: "image",
-			key,
-			p: {
-				role: "omp.reads.image",
-				blob,
-				...size,
-				alt,
-				...(file ? { href: Bun.pathToFileURL(file).href, actions: { menu: ["open"] } } : {}),
-				hovercard: {
-					k: "col",
-					p: { role: "omp.reads.peek" },
-					c: [
-						{ k: "image", p: { blob, ...size, alt } },
-						{ k: "text", p: { text: file ?? alt, truncate: "middle" } },
-					],
-				},
-			},
-			c: [{ k: "text", key: "name", p: { text: alt, truncate: "middle" } }],
-		});
-		const galleryTree = (files?: object) => ({
-			k: "col",
-			key: "reads",
-			p: { role: "omp.reads", gap: "sm" },
-			c: [
-				{
-					k: "row",
-					key: "images",
-					p: { role: "omp.reads.images", wrap: true },
-					c: [
-						tile("first:0", "grouped picture.png", picture),
-						tile("svg:0", "curve.svg", svg, {}),
-						tile("chart:0", "chart.svg", chart, {}),
-						tile("photo:0", "photo.png", photo, { w: 2, h: 3 }),
-						tile("blob:0", "Image"),
-					],
-				},
-				...(files
-					? [{ k: "row", key: "files", p: { role: "omp.reads.files", gap: "sm", wrap: true }, c: [files] }]
-					: []),
-			],
-		});
-		const hosts = [
-			{
-				kinds: TSP_KINDS,
-				shown: galleryTree({ k: "attachment", key: "pdf", p: { name: "grouped document.pdf", path: pdf } }),
-			},
-			{
-				kinds: TSP_KINDS.filter(kind => kind !== "attachment"),
-				shown: galleryTree({ k: "media", key: "pdf", p: { path: pdf, max: { h: "10lines" } } }),
-			},
-			{ kinds: TSP_KINDS.filter(kind => kind !== "attachment" && kind !== "media"), shown: galleryTree() },
-		];
-
-		cfgTuiMaxInlineImageRows.override(settings, 10);
-		const stopSizing = followInlineImageLimits(() => 50);
-		try {
-			for (const { kinds, shown } of hosts) {
-				const live = setup();
-				await using _host = await nativeShell(live.ctx.shell, { kinds });
-				await live.stream(content);
-				for (const result of results) {
-					await feed(live.controller, {
-						type: "tool_execution_end",
-						toolCallId: result.toolCallId,
-						toolName: "read",
-						result,
-						isError: false,
-					});
-				}
-
-				const rebuilt = setup();
-				try {
-					new UiHelpers(rebuilt.ctx).renderSessionContext({
-						messages: [codex(content), ...results],
-						thinkingLevel: "off",
-						serviceTier: undefined,
-						models: {},
-						injectedTtsrRules: [],
-						mode: "none",
-					});
-					const liveTree = gallery(live);
-					expect(gallery(rebuilt)).toEqual(liveTree);
-					expect(liveTree).toEqual([shown]);
-				} finally {
-					rebuilt.ctx.shell.transcript.clear();
-					rebuilt.ctx.shell.surface.dispose();
-				}
-			}
-		} finally {
-			stopSizing();
-		}
-	});
-
 	it("keeps live read images on the reply that issued the read, shown or not", async () => {
 		cfgTerminalShowImages.override(Settings.instance, false);
 		const { controller, stream, assistants } = setup();
@@ -296,10 +150,13 @@ describe("EventController read-group accretion", () => {
 			type: "tool_execution_end",
 			toolCallId: id,
 			toolName: "read",
-			result: { content: [image], isError: false },
+			result: { content: [image], details: { resolvedPath: "/workspace/hidden.png" }, isError: false },
 			isError: false,
 		});
 		// The reply holds the image whatever the visibility; the display flag decides whether it draws.
-		expect(assistants()[0]!.toolResultMedia.peek().get(id)?.images).toEqual([image]);
+		expect(assistants()[0]!.toolResultMedia.peek().get(id)).toEqual({
+			images: [image],
+			source: "/workspace/hidden.png",
+		});
 	});
 });

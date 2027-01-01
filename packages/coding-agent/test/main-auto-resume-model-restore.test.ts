@@ -267,8 +267,6 @@ describe("implicit auto-resume model restoration", () => {
 			using temp = TempDir.createSync("omp-auto-resume-warning-");
 			const env = fixtureEnv(temp.join("home"), {
 				TERM: "xterm-256color",
-				OMP_TUI_NATIVE: "0",
-				PI_TUI_NATIVE: "0",
 				AWS_EC2_METADATA_DISABLED: "true",
 			});
 			const agentDir = env.PI_CODING_AGENT_DIR;

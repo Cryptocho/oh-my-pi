@@ -115,7 +115,7 @@ function startFrame(options: PrepaintComposerOptions) {
 	frame.composer.setDisableSubmit(true);
 	// The bar and border a fresh session here will show; the interactive mode swaps in the live ones.
 	const status = options.status ?? cached.status;
-	if (status) frame.setStatusLine(predictedStatusLine(status, cwd), null);
+	if (status) frame.setStatusLine(predictedStatusLine(status, cwd));
 	frame.composer.setBorderColor(
 		composerBorderColor({
 			inputMode: undefined,

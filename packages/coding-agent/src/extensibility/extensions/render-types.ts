@@ -6,7 +6,7 @@ import type { NotificationRule } from "../../session/transcript/ttsr-notificatio
 
 /**
  * The plain-rows escape hatch: anything that draws rows at a width. The host draws it as a
- * `canvas` node (a `rows` node in Tern). Rows wider than `width` are cut to it.
+ * `canvas` node. Rows wider than `width` are cut to it.
  */
 export interface ExtensionRows {
 	/** Rows at `width` (ANSI styling allowed). */

@@ -6,15 +6,12 @@ import * as path from "node:path";
 import type { MoveOverlayResult } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/move-overlay";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { Settings } from "../../../src/config/settings";
-import { extensionOverlay } from "../../../src/modes/controllers/extension-ui-blocks";
 import {
 	moveDirectorySource,
 	resolveExistingDirectory,
 	resolveMovePath,
 } from "../../../src/modes/move-directory-source";
-import { singleNode } from "../../../src/ui/extensions/render-output";
 import { MoveOverlay } from "../../../src/ui/overlays/panels/move-overlay";
-import { nativeShell } from "../../helpers/native-shell";
 import { mountOverlay } from "../../helpers/overlay-terminal";
 
 const restoreTheme = currentTheme();
@@ -69,39 +66,6 @@ function drive(cwd: string, ...steps: string[]) {
 }
 
 describe("MoveOverlay", () => {
-	it("routes native selection, buttons and activation inside the mounted /move extension layer", async () => {
-		await using ui = await nativeShell();
-		const results: (MoveOverlayResult | undefined)[] = [];
-		const show = () =>
-			ui.shell.overlays.show(
-				() =>
-					extensionOverlay(
-						singleNode(MoveOverlay({ cwd: tmp, source: moveDirectorySource, onDone: r => results.push(r) })),
-						false,
-						true,
-					),
-				{ focus: root => root.children()[0]! },
-			);
-		const first = show();
-		const list = ui.node("list", "results");
-		const beta = list.c[1]!;
-		ui.send({ ev: "select", sf: ui.sf, id: list.id, item: beta });
-		expect(ui.node("list", "results").p.selected).toBe(beta);
-		expect(results).toEqual([]);
-		ui.click("button", "accept");
-		expect(ui.node("input").p.text).toBe(path.join(tmp, "beta"));
-		ui.click("button", "confirm");
-		expect(results).toEqual([{ directory: path.join(tmp, "beta") }]);
-		first.close();
-
-		show();
-		ui.send({ ev: "edit", sf: ui.sf, id: ui.node("input").id, from: 0, to: 0, text: "alp", cursor: 3, len: 0 });
-		expect(ui.node("input").p.text).toBe("alp");
-		const filtered = ui.node("list", "results");
-		ui.send({ ev: "activate", sf: ui.sf, id: filtered.id, item: filtered.c[0]! });
-		expect(results[1]).toEqual({ directory: path.join(tmp, "alpha") });
-	});
-
 	it.each([
 		// Empty input lists child directories, excluding hidden ones and files.
 		[[], ["alpha/", "beta/"], [".hidden/", "file.txt"]],

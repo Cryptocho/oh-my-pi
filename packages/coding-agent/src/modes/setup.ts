@@ -4,7 +4,7 @@
  * standalone startup splash as fullscreen apps, and binds the scenes to the
  * application's settings, theme service and model registry.
  */
-import { type JSXNode, jsx, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { type JSXNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 import { getAgentDir, VERSION } from "@oh-my-pi/pi-utils";
 import { canSelfUpdate } from "../cli/update-cli";
@@ -45,21 +45,8 @@ import {
 export type { SetupScene } from "../ui/setup/types";
 export { ALL_SCENES, CURRENT_SETUP_VERSION, setupWizardAllowed };
 
-/** The setup page (wizard and startup splash) as Tern draws it: a screen of its own role, all `main`. */
-const SETUP_PAGE: PageProps = { role: "omp.app.setup" };
-
 /** Animation clock of the setup screens (ms). */
 const SETUP_FRAME_MS = 33;
-
-/**
- * Scenes that ask about the terminal renderer's own look (glyphs, composer frame, theme): Tern
- * draws the UI itself, so they are skipped there.
- */
-const TERMINAL_ONLY_SCENES: Record<string, true> = {
-	"glyph-mode": true,
-	"composer-shape": true,
-	theme: true,
-};
 
 /** Scenes whose question only applies on some installs. */
 const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
@@ -191,7 +178,7 @@ function setupClock(): { now: () => number; stop(): void } {
 
 /**
  * Own the screen with the setup wizard until its scenes and outro finish. When none of `scenes`
- * applies to the renderer in use (Tern skips the terminal-look ones) nothing is shown, but
+ * applies to this install nothing is shown, but
  * completion is still persisted.
  */
 export async function runSetupWizard(
@@ -200,8 +187,7 @@ export async function runSetupWizard(
 	options: RunSetupWizardOptions = {},
 ): Promise<void> {
 	if (scenes.length === 0) return;
-	const shown = ctx.shell.native() ? scenes.filter(scene => !TERMINAL_ONLY_SCENES[scene.id]) : scenes;
-	if (shown.length > 0) {
+	if (scenes.length > 0) {
 		const host = createSetupHost(ctx);
 		// Reduced or no motion: no splash, dissolve or outro, so nothing needs the ticking clock.
 		const animate = cfgMotionResolved.get(ctx.settings).effects;
@@ -212,7 +198,7 @@ export async function runSetupWizard(
 				view: (): JSXNode =>
 					jsx(SetupWizard, {
 						host,
-						scenes: shown,
+						scenes,
 						version: VERSION,
 						now: clock.now,
 						rows: screen.rows,
@@ -223,7 +209,6 @@ export async function runSetupWizard(
 				done: promise,
 				// Without the splash the wizard opens on a scene: keys go to it from the start.
 				focus: root => wizardFocus(root.children()[0] ?? root),
-				page: SETUP_PAGE,
 				mouse: "click",
 				dispose: () => clock.stop(),
 			};
@@ -253,7 +238,6 @@ export async function runStartupSplash(ctx: InteractiveModeContext): Promise<voi
 		return {
 			view: (): JSXNode => jsx(StartupSplash, { version: VERSION, now: clock.now, onDone: () => resolve() }),
 			done: promise,
-			page: SETUP_PAGE,
 			mouse: "click",
 			dispose: () => clock.stop(),
 		};

@@ -1,7 +1,7 @@
 /**
  * `elapsed`: a running duration. `age` is what had elapsed when the node was
  * written; the terminal counts on from the clock time it first saw that age
- * (as a Tern terminal counts from the frame's arrival) until `stopped`.
+ * until `stopped`.
  */
 import type { TspElapsedProps, TspTone } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";

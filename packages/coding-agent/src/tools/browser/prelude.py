@@ -701,7 +701,7 @@ def _make_browser():
             return value if isinstance(value, list) else []
 
         async def targets(self, *, app=None, timeout=None):
-            """List the user's own pages `target` can adopt (Tern browser blocks or relay Chrome tabs)."""
+            """List the user's own pages `target` can adopt (relay Chrome tabs or CDP pages)."""
             details = await _invoke("targets", {"app": app, "timeout": timeout}, quiet=True)
             value = details.get("value")
             return value if isinstance(value, list) else []

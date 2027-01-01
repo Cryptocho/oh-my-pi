@@ -13,10 +13,8 @@
  *
  * Every item the source returns joins one catalogue under an id that stays
  * its own across queries; a query only reorders it (`order`, `hits`), so the
- * native picker's `items` change only when a fetch brings new ones. Paging:
- * where the terminal windows lists, the list runs one placeholder past the
- * last page and the next page loads once that scrolls into sight; elsewhere a
- * trailing "Load more…" row fetches it.
+ * picker's `items` change only when a fetch brings new ones. Additional pages
+ * are fetched from a trailing "Load more…" row.
  */
 import { batch, computed, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
@@ -44,10 +42,6 @@ export interface SearchSelectorProps<T> {
 	readonly maxVisible?: number;
 	/** Replaces the key hints. */
 	readonly helpText?: string;
-	/** Tern raises the sheet from the composer rather than over the pane's top. */
-	readonly anchor?: "composer";
-	/** The terminal windows picker lists (native host with the `window` feature): pages load on scroll. */
-	readonly windowed?: () => boolean;
 }
 
 /** An item as listed: its catalogue id and the value picking it resolves. */
@@ -90,7 +84,6 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 	const debounceMs = Math.max(0, source.debounceMs ?? SEARCH_SELECT_DEFAULT_DEBOUNCE_MS);
 	const maxVisible = Math.max(3, props.maxVisible ?? 12);
 	const noun = source.noun ?? "results";
-	const windowed = (): boolean => props.windowed?.() === true;
 
 	/** Every item seen, in first-seen order; ids by identity (label and description, repeats numbered). */
 	const catalogue: TspPickerItem[] = [];
@@ -231,8 +224,7 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 		}
 		for (const entry of entries) add(entry);
 		const more = own?.next !== undefined && own.items === entries ? own : undefined;
-		if (more && !windowed())
-			out.push({ id: MORE_ID, label: more.loading ? "Loading more…" : "Load more…", disabled: more.loading });
+		if (more) out.push({ id: MORE_ID, label: more.loading ? "Loading more…" : "Load more…", disabled: more.loading });
 		return { rows: out, more };
 	});
 	const rows = (): readonly Row<T>[] => listing().rows;
@@ -289,13 +281,9 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 			case "up":
 				highlight.set(menuMove(rows().length, position(), -1, isDisabled));
 				return true;
-			case "down": {
-				const at = menuMove(rows().length, position(), 1, isDisabled);
-				highlight.set(at);
-				// Windowed, the last row has no "Load more…" below it: reaching it loads the next page.
-				if (windowed() && at === rows().length - 1) loadMore();
+			case "down":
+				highlight.set(menuMove(rows().length, position(), 1, isDisabled));
 				return true;
-			}
 			case "enter":
 				pick();
 				return true;
@@ -356,7 +344,6 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 				title={props.title}
 				noun={noun}
 				size="md"
-				anchor={props.anchor}
 				layout="rows"
 				preview="none"
 				query={() => search().text}
@@ -367,9 +354,6 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 				hits={hits}
 				selected={() => rows()[position()]?.id ?? null}
 				total={() => rows().filter(row => row.entry).length}
-				window={() => (windowed() ? { at: 0, size: rows().length + (listing().more ? 1 : 0) } : undefined)}
-				// The windowed list asks for entries past the loaded ones: the placeholder scrolled into sight.
-				onRange={(_from, to) => to > rows().length && loadMore()}
 				state={() => (status()?.tone === "error" ? "error" : status() ? "loading" : "ready")}
 				message={() => status()?.text}
 				empty={emptyText}

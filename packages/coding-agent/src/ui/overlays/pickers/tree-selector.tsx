@@ -10,7 +10,6 @@
 import { batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
-import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -914,32 +913,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				}}
 				onAction={(act, event) => onAction(act, event.value)}
 			>
-				{graphPane}
 				{preview}
 			</picker>
 		</col>
 	);
-
-	/**
-	 * In Tern, above the preview on every tab: the conversation's lane graph (as `/resume`'s fork graph draws it),
-	 * the row of the selected entry's branch highlighted; a click selects a row, a double click switches to it.
-	 */
-	function graphPane(): JSXNode {
-		if (branches.length === 0 || !conversationGraphShown()) return null;
-		return (
-			<ConversationGraph
-				rows={() => branches.map(row => row.branch!)}
-				currentLeaf={leafId ?? undefined}
-				selected={() => rowOf(selected())}
-				onPick={(id, activate) => {
-					if (labelEditor()) return;
-					anchor.set(id);
-					// The row's own entry, even where the tab's filter hides it.
-					if (activate) props.onSelect(id, { summarize: false });
-				}}
-			/>
-		);
-	}
 
 	/** The selected entry (its kind, label and content), or the label editor while open (a reactive child). */
 	function preview(): JSXNode {

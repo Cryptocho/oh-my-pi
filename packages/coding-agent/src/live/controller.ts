@@ -29,9 +29,7 @@ import {
 	type LiveServerEvent,
 } from "./protocol";
 import { OutputActivity } from "./output-activity";
-import { listHostAudioDevices } from "./devices";
-import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
-import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
+import { describeLiveRoute, type LiveRoute } from "./routes";
 import { LIVE_VOICE_MODELS, type LiveVoiceModel } from "./models";
 import { STENCIL_VOICE_MODEL } from "./voice-protocol";
 import { cfgLiveModel, cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
@@ -63,9 +61,9 @@ const RECONNECT_MAX_CHARS = 12_000;
 /** This call's voice turns kept for a route switch. */
 const CALL_TURNS_KEPT = 64;
 
-/** Why Grok Voice refuses audio elsewhere: only the WebRTC models reach a viewer's devices. */
+/** Why Grok Voice refuses caller-owned audio: it uses this machine's microphone and speaker. */
 const HOST_AUDIO_ONLY =
-	"Grok Voice calls use this machine's microphone and speaker only; set live.model to GPT-Live for audio on a remote viewer.";
+	"Grok Voice calls use this machine's microphone and speaker; use GPT-Live for caller-owned audio.";
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -116,12 +114,8 @@ export interface LiveSessionControllerOptions {
 	 * phase is `muted`. Levels are not reported in this mode, and the route cannot change.
 	 */
 	sdpOffer?: string;
-	/** Media route the call starts on; unset picks {@link defaultLiveRoute}. Ignored with `sdpOffer`. */
+	/** Host microphone and speaker choice; unset uses the configured devices. Ignored with `sdpOffer`. */
 	route?: LiveRoute;
-	/** Remote Tern viewers that can host the call's audio (default: the native host's TSP connection). */
-	remoteAudio?: RemoteAudioEndpoints;
-	/** This machine's audio devices (default: the native audio backend's). */
-	hostDevices?: () => HostAudioDevices;
 }
 
 function clampLevel(level: number): number {
@@ -202,22 +196,13 @@ export class LiveSessionController {
 	/** The voice model of a call without a custom endpoint, resolved at start and moved by {@link switchModel}. */
 	#voiceModel: LiveVoiceModel | undefined;
 	readonly #transportAbort = new AbortController();
-	/**
-	 * Aborts a remote viewer's pending `live-offer` when the call stops. (The native peer's own
-	 * microphone open, which macOS can hold behind a permission prompt, ends with its transport.)
-	 */
-	readonly #connectAbort = new AbortController();
 	readonly #callId = Symbol("live voice call");
 	readonly #callRecordId = crypto.randomUUID();
 	#mediaIndex = 0;
-	readonly #remoteAudio: RemoteAudioEndpoints;
-	readonly #hostDevices: () => HostAudioDevices;
 	readonly #requestedRoute: LiveRoute | undefined;
-	/** Route of the current media; undefined with a caller-owned `sdpOffer` peer. */
+	/** Host devices of the current media; undefined with a caller-owned `sdpOffer` peer. */
 	#route: LiveRoute | undefined;
-	/** The remote viewer's media connection token while the route is remote. */
-	#remoteCall: string | undefined;
-	/** A route or model switch is reconnecting the media. */
+	/** A host-device or model switch is reconnecting the media. */
 	#reconnecting = false;
 	/** Rendered live instructions, shared by every server call of this session. */
 	#instructions = "";
@@ -282,8 +267,6 @@ export class LiveSessionController {
 		this.#instructionsTemplate = options.instructions ?? liveInstructionsTemplate;
 		this.#sdpOffer = options.sdpOffer;
 		this.#requestedRoute = options.route;
-		this.#remoteAudio = options.remoteAudio ?? remoteAudioEndpoints;
-		this.#hostDevices = options.hostDevices ?? listHostAudioDevices;
 	}
 
 	/** The call's media route; undefined before it connects and with a caller-owned `sdpOffer` peer. */
@@ -337,9 +320,7 @@ export class LiveSessionController {
 			}
 			this.#assertProviderAllowed();
 			if (this.#voiceModel) this.#callbacks.onVoiceModel?.(this.#voiceModel);
-			if (this.#socketAudio && (this.#sdpOffer !== undefined || this.#requestedRoute?.kind === "remote")) {
-				throw new Error(HOST_AUDIO_ONLY);
-			}
+			if (this.#socketAudio && this.#sdpOffer !== undefined) throw new Error(HOST_AUDIO_ONLY);
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
@@ -347,12 +328,7 @@ export class LiveSessionController {
 			this.#priorHistory = this.#sessionHistory();
 			const route =
 				this.#sdpOffer === undefined
-					? (this.#requestedRoute ??
-						defaultLiveRoute(
-							this.#socketAudio ? { endpoints: [], active: undefined } : this.#remoteAudio.state(),
-							this.#hostDevices(),
-							liveHostDeviceChoice(this.#session.settings),
-						))
+					? (this.#requestedRoute ?? { kind: "host", ...liveHostDeviceChoice(this.#session.settings) })
 					: undefined;
 			await this.#connectMedia(route, buildLiveInitialItems(this.#priorHistory));
 			this.#voiceInUse = this.#transport?.voice ?? "default";
@@ -383,20 +359,11 @@ export class LiveSessionController {
 	toggleMute(): void {
 		if (this.#stopped) return;
 		this.#muted = !this.#muted;
-		// Remote audio reports no levels, so a mute must not emit a `(0, 0)` pair either.
 		if (this.#muted && this.#sdpOffer === undefined) {
 			this.#inputLevel = 0;
 			this.#emitLevels();
 		}
 		this.#refreshAudioPhase();
-		const remoteCall = this.#remoteCall;
-		if (remoteCall) {
-			void this.#remoteAudio.mute(remoteCall, this.#muted).catch(cause => {
-				// A viewer that left reports `live-ended`, which falls back; a live one that cannot mute is a failure.
-				if (this.#remoteCall === remoteCall) this.#reportFailure(toError(cause));
-			});
-			return;
-		}
 		const transport = this.#transport;
 		if (transport) {
 			void transport.setMuted(this.#muted).catch(cause => this.#reportFailure(toError(cause)));
@@ -427,7 +394,7 @@ export class LiveSessionController {
 	 * this call's voice turns; requests still pending on the old call are retired, their answers reaching the
 	 * voice as updates.
 	 */
-	async #reconnect(to: { route?: LiveRoute; model?: LiveVoiceModel }, reason: "switch" | "fallback"): Promise<void> {
+	async #reconnect(to: { route?: LiveRoute; model?: LiveVoiceModel }, reason: "switch"): Promise<void> {
 		if (this.#stopped) return;
 		if (!this.#started || this.#sdpOffer !== undefined) {
 			throw new Error("This live call's audio cannot move: its peer belongs to the caller");
@@ -444,7 +411,6 @@ export class LiveSessionController {
 			const route = to.route ?? this.#route;
 			const model = to.model ?? this.#voiceModel;
 			if (!route) throw new Error("This live call is still connecting");
-			if (model === STENCIL_VOICE_MODEL && route.kind === "remote") throw new Error(HOST_AUDIO_ONLY);
 			this.#assertProviderAllowed(model);
 			replacing = true;
 			this.#reconnecting = true;
@@ -491,41 +457,9 @@ export class LiveSessionController {
 	}
 
 	/**
-	 * Opens the media for `route`: the remote viewer's peer (its offer, then the answer), or the
-	 * native peer and host microphone; with a caller-owned `sdpOffer`, signaling only.
+	 * Opens the host's microphone and speaker; with a caller-owned `sdpOffer`, signaling only.
 	 */
 	async #connectMedia(route: LiveRoute | undefined, initialItems: readonly LiveInitialItem[]): Promise<void> {
-		let sdpOffer = this.#sdpOffer;
-		let remoteCall: string | undefined;
-		if (route?.kind === "remote") {
-			const call = crypto.randomUUID();
-			remoteCall = call;
-			sdpOffer = await this.#remoteAudio
-				.offer(
-					call,
-					route.endpoint,
-					{
-						onLevels: (input, output) =>
-							this.#guardEvent(() => {
-								if (this.#remoteCall === call) this.#handleLevels(input, output);
-							}),
-						onEnded: error => this.#guardEvent(() => this.#handleRemoteEnded(call, route, error)),
-					},
-					this.#connectAbort.signal,
-				)
-				.catch((cause: unknown) => {
-					// Ending the call aborts a pending offer (an offer arriving later is closed by the
-					// remote audio service): surface the stop, not the AbortError.
-					throw this.#stopped ? (this.#failure ?? new Error("The live session stopped while connecting.")) : cause;
-				});
-			if (this.#stopped) {
-				// The stop's cleanup has run without this viewer peer: close it without waiting.
-				void this.#remoteAudio.close(call).catch(() => {});
-				throw this.#failure ?? new Error("The live session stopped while connecting.");
-			}
-			// The call owns the viewer's peer only once it has an offer: stop never waits on a pending one.
-			this.#remoteCall = call;
-		}
 		const options: VoiceTransportOptions = {
 			authStorage: this.#session.modelRegistry.authStorage,
 			sessionId: this.#session.sessionId,
@@ -534,13 +468,13 @@ export class LiveSessionController {
 			initialItems,
 			// The native peer owns the host microphone: its echo cancellation needs the speaker's output.
 			hostAudio:
-				route?.kind === "host"
-					? {
+				route === undefined
+					? undefined
+					: {
 							inputDeviceId: route.inputDevice,
 							outputDeviceId: route.outputDevice,
 							...liveAudioProcessing(this.#session.settings),
-						}
-					: undefined,
+						},
 			signal: this.#transportAbort.signal,
 			callbacks: {
 				// A replaced call's late events belong to no media of this session.
@@ -556,34 +490,30 @@ export class LiveSessionController {
 		};
 		const transport: LiveCall = this.#socketAudio
 			? new VoiceTransport(options)
-			: new LiveTransport({ ...options, endpoint: this.#endpoint, provider: this.#provider, sdpOffer });
+			: new LiveTransport({
+					...options,
+					endpoint: this.#endpoint,
+					provider: this.#provider,
+					sdpOffer: this.#sdpOffer,
+				});
 		this.#transport = transport;
 		this.#mediaIndex += 1;
 		this.#route = route;
 		await transport.connect();
 		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped while connecting.");
 		this.#assertProviderAllowed();
-		if (remoteCall) {
-			const answer = transport.sdpAnswer;
-			if (answer === undefined) throw new Error("The live server returned no SDP answer for the remote viewer");
-			await this.#remoteAudio.answer(remoteCall, answer);
-			if (this.#muted) await this.#remoteAudio.mute(remoteCall, true);
-		} else if (this.#muted) {
-			await transport.setMuted(true);
-		}
+		if (this.#muted) await transport.setMuted(true);
 		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped before its audio started.");
 	}
 
 	/**
-	 * Collect the provider's final usage while the viewer's media peer is still attached.
-	 * Returns the first failure; a remote close that fails is only logged (its owner may be gone).
+	 * Collect the provider's final usage while the media transport is still open.
+	 * Returns the first cleanup failure.
 	 */
 	async #closeMedia(graceful: boolean): Promise<Error | undefined> {
 		let failure: Error | undefined;
-		const remoteCall = this.#remoteCall;
 		const transport = this.#transport;
 		const mediaIndex = this.#mediaIndex;
-		this.#remoteCall = undefined;
 		this.#transport = undefined;
 		if (transport) {
 			try {
@@ -609,15 +539,10 @@ export class LiveSessionController {
 				}
 			}
 		}
-		if (remoteCall) {
-			await this.#remoteAudio.close(remoteCall).catch((cause: unknown) => {
-				logger.debug("Closing the remote live audio failed", { error: toError(cause).message });
-			});
-		}
 		return failure;
 	}
 
-	#recordRoute(route: LiveRoute, reason: "default" | "switch" | "fallback"): void {
+	#recordRoute(route: LiveRoute, reason: "default" | "switch"): void {
 		const description = describeLiveRoute(route);
 		logger.info("Live route", { route: description, reason });
 		this.#persist(LIVE_CALL_ENTRY_TYPE, {
@@ -628,38 +553,19 @@ export class LiveSessionController {
 			model: this.#model(),
 			route: description,
 			reason,
-			...(route.kind === "remote"
-				? { endpoint: route.endpoint }
-				: { inputDevice: route.inputDevice ?? "default", outputDevice: route.outputDevice ?? "default" }),
+			inputDevice: route.inputDevice ?? "default",
+			outputDevice: route.outputDevice ?? "default",
 		});
 		this.#callbacks.onRoute?.(route);
 	}
 
-	/** Microphone (after processing) and speaker levels from the native peer or the remote viewer. */
+	/** Microphone (after processing) and speaker levels from the native peer. */
 	#handleLevels(input: number, output: number): void {
 		this.#inputLevel = this.#muted ? 0 : clampLevel(input);
 		this.#outputLevel = clampLevel(output);
 		this.#outputActivity.observe(this.#outputLevel);
 		this.#emitLevels();
 		if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
-	}
-
-	/** The remote viewer's media ended: continue on the host's devices, or end the call when it has none. */
-	#handleRemoteEnded(call: string, route: Extract<LiveRoute, { kind: "remote" }>, error: string | undefined): void {
-		if (this.#remoteCall !== call) return;
-		// Its owner is gone: there is nothing left to close on the viewer.
-		this.#remoteCall = undefined;
-		logger.warn("Live remote audio ended", { endpoint: route.label, error });
-		const cause = error ? `: ${error}` : "";
-		if (this.#hostDevices().inputs.length === 0) {
-			this.#reportFailure(
-				new Error(`The live call's audio on ${route.label} ended${cause}, and this machine has no microphone.`),
-			);
-			return;
-		}
-		// A failed fallback already ended the call with its error.
-		const host: LiveRoute = { kind: "host", ...liveHostDeviceChoice(this.#session.settings) };
-		void this.#reconnect({ route: host }, "fallback").catch(() => {});
 	}
 
 	/** Stops recording, closes the live session, and emits one terminal callback. */
@@ -670,7 +576,6 @@ export class LiveSessionController {
 
 	async #stop(): Promise<void> {
 		this.#stopped = true;
-		this.#connectAbort.abort();
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
 		if (this.#phase === "connecting" || this.#reconnecting || !this.#providerAllowed()) {
 			this.#transportAbort.abort();
@@ -748,7 +653,7 @@ export class LiveSessionController {
 	#handleLiveEvent(event: LiveServerEvent): void {
 		switch (event.type) {
 			case "session.started":
-				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
+				// Mute wins over server-driven phases.
 				this.#refreshAudioPhase();
 				this.#pushLiveState();
 				break;

@@ -32,7 +32,6 @@ function hungBrowser(bound: Omit<EvalPreludeCallInfo, "call"> = {}, notice?: str
 		settings: Settings.isolated({
 			"browser.enabled": true,
 			"browser.relay": false,
-			"browser.tern": false,
 		}),
 		getEvalPreludes: () => definitions,
 	};

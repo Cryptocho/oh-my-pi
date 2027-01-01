@@ -299,7 +299,7 @@ async function checkForNewVersion(currentVersion: string): Promise<string | unde
 	const releaseVersion = standaloneReleaseVersion();
 	const runningVersion = releaseVersion ?? currentVersion;
 	try {
-		// Checkouts update through git and a manager (Tern) updates its own omp.
+		// Source checkouts update through git and managed installs update themselves.
 		if (isSourceCheckout() || (await managedInstallName(process.execPath))) return;
 		const channel = cfgUpdateChannel.get(settings);
 		let version: string;
@@ -1809,7 +1809,7 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = managedRuntime || (!parsedArgs.print && !autoPrint && parsedArgs.mode === undefined);
-		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
+		// The TUI owns its terminal or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive && !managedRuntime) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);

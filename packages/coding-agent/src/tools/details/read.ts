@@ -20,12 +20,6 @@ export interface ReadToolDetails {
 	truncation?: ReadTruncationStats;
 	isDirectory?: boolean;
 	resolvedPath?: string;
-	/**
-	 * Absolute path of the disk file whose image this read returned. A native TSP host that
-	 * supports `media` shows the file by path instead of the uploaded image bytes. Unset for
-	 * screenshots, URL reads and other images not backed by a file. Display-only.
-	 */
-	mediaPath?: string;
 	suffixResolution?: { from: string; to: string; raw?: boolean };
 	/** Raw source output keeps descriptive diagnostics in details, not in the body. */
 	raw?: boolean;

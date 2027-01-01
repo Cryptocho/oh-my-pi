@@ -10,7 +10,7 @@
  * The terminal draws its own boxed sheet from the same model
  * (`styles/panels/btw-history-panel.ts`).
  */
-import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
+import { type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayLine, sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
@@ -46,7 +46,7 @@ export function btwHistorySheet(model: BtwHistoryModel): SheetAttributes {
 	};
 }
 
-/** A status worth naming beside an answer natively; an answered question needs none. */
+/** A status worth naming beside an answer; an answered question needs none. */
 export function btwStatusSpans(status: BtwHistoryTurn["status"]): TspSpan[] | undefined {
 	switch (status) {
 		case "running":
@@ -119,7 +119,6 @@ function HistoryList(props: { readonly model: BtwHistoryModel }): JSXNode {
 
 function Turn(props: {
 	readonly turn: BtwHistoryTurn;
-	readonly showImages?: Accessor<boolean>;
 	readonly index: number;
 	readonly block: InjectBlock | undefined;
 	readonly topicCreatedAt: number;
@@ -157,7 +156,7 @@ function Turn(props: {
 				text={sanitizeDisplayText(btwQuestionText(turn))}
 				role={index === 0 ? "omp.btw.question" : "omp.btw.followup"}
 			/>
-			{props.showImages && <BtwImages images={turn.images} showImages={props.showImages} />}
+			<BtwImages images={turn.images} />
 			<text role="omp.btw.meta" spans={meta} truncate="end" lines={1} />
 			{answer && (
 				<col key="answer" role="omp.btw.answer">
@@ -184,12 +183,10 @@ function Composer(props: { readonly model: BtwHistoryModel; readonly composer: F
 				placeholder="Ask about this answer…"
 				prompt="Follow up: "
 				sendable={false}
-				hold={() => model.holdKeys()}
 				onEdit={event => {
 					const next = applyEdit(composer.draft, event);
 					if (next) model.setDraft(next);
 				}}
-				onHold={event => model.hold(event.held, event.on)}
 			/>
 			{composer.notice && (
 				<text
@@ -209,7 +206,6 @@ function Thread(props: { readonly model: BtwHistoryModel; readonly record: BtwHi
 			{displayTurns(record).map((turn, index) => (
 				<Turn
 					turn={turn}
-					showImages={model.options.showImages}
 					index={index}
 					block={model.injectBlock(record, turn, index)}
 					topicCreatedAt={record.createdAt}

@@ -435,7 +435,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		approvalOwnsComposer: false,
 		isAddressable: vi.fn(() => false),
 		sendToAgent: vi.fn(async () => {}),
-		drawsFleetReceipts: vi.fn(() => false),
 		todoPhases: [],
 		init: vi.fn(async () => {}),
 		present: vi.fn(present),
@@ -520,7 +519,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				audioFile: () => undefined,
 				skillPath: () => undefined,
 				actions: () => false,
-				hour12: () => undefined,
+
 				promptZones: () => false,
 				magicKeywords: () => [],
 				onUserAction: () => {},

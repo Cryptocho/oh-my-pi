@@ -4,15 +4,11 @@
  * - **Unfold.** {@link FleetThreads.open} (the tray feed's `tray.thread`, and a mention's
  *   `fleet.open` when its item has no chat to open) unfolds an agent at the row of the task
  *   card that spawned it (`open`, `reveal` and the thread children), or a background job's own
- *   tool card with its Cancel / Re-run; false when this transcript has neither, so the tray falls
- *   back to an agent's peek or a job's sheet.
+ *   tool card with its Cancel / Re-run; false when this transcript has neither.
  * - **States.** What the tray feed knows of every agent it showed and every background job it
  *   followed, remembered once the feed lets go of it: prose references (`agent://<id>`,
  *   `proc://<id>`) become chips ({@link FleetThreads.mentions}), the composer's address shows the
  *   addressee's state.
- * - **Receipts.** A background job of the main agent (a background subagent's, or a command's)
- *   that settles leaves an `omp.fleet.receipt` row, drawn at once and recorded in the session
- *   as a display-only message (never in the model's context).
  */
 import {
 	type Accessor,
@@ -28,25 +24,20 @@ import {
 import type { TspSpan, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
-import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
-import type { TanResultDetails } from "../session/transcript/messages";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails } from "../task/task-details";
 import { shellStep } from "../tools/shell-commands";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, type TrayJob, trayDoingText } from "../ui/dock/tray";
-import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
+import { jobThreadButtons } from "../ui/fleet/thread";
 import {
 	type AgentThread,
-	FLEET_RECEIPT_MESSAGE_TYPE,
 	type FleetMentions,
 	type FleetSentDetails,
-	type Receipt,
 	type FleetView,
 	type JobRun,
 } from "../ui/fleet/types";
 import type { ToolCall } from "../ui/transcript/tool-block";
-import { plainLine, reportLine } from "../utils/render-utils";
 import { trayAgentDetail } from "./tray";
 import { splitNonProse } from "./view-model/prompt/markdown-prose";
 
@@ -63,14 +54,14 @@ interface Known {
 export interface FleetRow {
 	readonly customType: string;
 	readonly content: string;
-	readonly details: Receipt | FleetSentDetails | TanResultDetails;
+	readonly details: FleetSentDetails;
 }
 
 /** What the fleet's threads need from the interactive mode. */
 export interface FleetThreadsHost<Block> {
-	/** The tray's cards (reactive). */
+	/** The current agent cards for shared mention/status data (reactive). */
 	readonly items: Accessor<readonly TrayItem[]>;
-	/** The session's background jobs the tray feed follows (reactive): they have no card. */
+	/** The session's background jobs not represented by agent cards (reactive). */
 	readonly fleetJobs: Accessor<readonly TrayJob[]>;
 	/** The subagents' observer sessions. */
 	readonly observers: {
@@ -83,19 +74,13 @@ export interface FleetThreadsHost<Block> {
 	readonly transcript: Accessor<readonly Block[]>;
 	/** The tool card registered on a block, if it has one. */
 	toolCall(block: Block): ToolCall | undefined;
-	/** Receipts are drawn: a native host draws the tray. */
-	receipts(): boolean;
-	/** Draw `row` at the end of the main transcript now and record it in the session. */
-	record(row: FleetRow): void;
 	/**
-	 * The refs among `refs` whose mention's click (`fleet.open`) opens something, as the tray routes
+	 * The refs among `refs` whose mention's click (`fleet.open`) opens something, as the fleet routes
 	 * the click; `canOpenThread` answers whether the transcript can unfold one ({@link FleetThreads.canOpen}).
 	 */
 	openableMentions(refs: Iterable<string>, canOpenThread: (ref: string) => boolean): ReadonlySet<string>;
-	/** Run a tray act (`tray.thread`, `tray.stop`, `tray.kill`, …) on item `ref`, as the tray feed does. */
+	/** Run a fleet act (`tray.thread`, `tray.stop`, `tray.kill`, …) on item `ref`. */
 	act(act: string, ref: string): void;
-	/** Whether agent `id` is a `/tan` tangent: its runs end in cards of their own, not receipts. */
-	isTangent(id: string): boolean;
 	/** Whether agent `id` runs outside this session and cannot be stopped without ending it. */
 	runsElsewhere(id: string): boolean;
 	now(): number;
@@ -108,24 +93,6 @@ function sameKnown(a: ReadonlyMap<string, Known>, b: ReadonlyMap<string, Known>)
 		if (other?.kind !== known.kind || other.status !== known.status) return false;
 	}
 	return true;
-}
-
-/** How a settled job ended, as a receipt says it. */
-function settledStatus(job: AsyncJob): Receipt["status"] {
-	return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
-}
-
-/**
- * The lines inside the first of `tags` that holds text in a task result's
- * envelope (`<output>`, `<preview>`, `<error>`: `task-summary.md`); none when
- * `text` is no envelope.
- */
-function envelope(text: string, tags: readonly string[]): string[] {
-	for (const tag of tags) {
-		const body = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`).exec(text)?.[1];
-		if (body?.trim()) return body.split("\n");
-	}
-	return [];
 }
 
 /** The background job a tool card's result started, if any (`details.async.jobId`). */
@@ -247,13 +214,6 @@ export function fleetMentions(
 	return { text: out, marks: marks.sort((a, b) => (a.from ?? 0) - (b.from ?? 0)) };
 }
 
-/** An agent's edits so far: lines added and removed, counted once per finished call. */
-interface EditTally {
-	readonly seen: Set<string>;
-	added: number;
-	removed: number;
-}
-
 /** See the module docs. */
 export class FleetThreads<Block> implements FleetView {
 	readonly #host: FleetThreadsHost<Block>;
@@ -285,11 +245,6 @@ export class FleetThreads<Block> implements FleetView {
 	 */
 	readonly #jobIds = signal("");
 	readonly #items: Accessor<readonly TrayItem[]>;
-	/** Background jobs seen running, by id: they get a receipt once they settle. */
-	readonly #running = new Set<string>();
-	readonly #edits = new Map<string, EditTally>();
-	/** `recentTools` windows and calls already tallied: an idle agent's window keeps its identity across notifications. */
-	readonly #tallied = new WeakSet<object>();
 	readonly #disposers: (() => void)[] = [];
 
 	constructor(host: FleetThreadsHost<Block>) {
@@ -483,7 +438,8 @@ export class FleetThreads<Block> implements FleetView {
 	#ended(ref: string, known: Known): TspTrayStatus {
 		if (known.kind === "job") {
 			const job = this.#host.jobs()?.getJob(ref);
-			return job && job.status !== "running" ? settledStatus(job) : known.status;
+			if (!job || job.status === "running") return known.status;
+			return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
 		}
 		switch (this.#host.observers.getSession(ref)?.status) {
 			case "completed":
@@ -584,50 +540,15 @@ export class FleetThreads<Block> implements FleetView {
 				this.#cardRoutes.update(n => n + 1);
 			}
 		}
-		// Tally edits on every change: a receipt counts the agent's whole run.
-		for (const id of this.#knownAgents()) this.#tallyEdits(id);
 		if (this.#open.peek().size > 0) this.#tick.update(n => n + 1);
 	}
 
-	*#knownAgents(): Iterable<string> {
-		for (const [ref, known] of this.#known.peek()) if (known.kind === "agent") yield ref;
-	}
-
-	#tallyEdits(id: string): EditTally | undefined {
-		const progress = this.#host.observers.getSession(id)?.progress;
-		let tally = this.#edits.get(id);
-		if (!progress) return tally;
-		const recent = progress.recentTools;
-		if (this.#tallied.has(recent)) return tally;
-		this.#tallied.add(recent);
-		for (const call of recent) {
-			if (!call.added && !call.removed) continue;
-			// Snapshots copy the window but share its calls; a cloned call still dedupes by key.
-			if (this.#tallied.has(call)) continue;
-			this.#tallied.add(call);
-			const key = `${call.endMs}\u0000${call.tool}\u0000${call.argsKey ?? call.args}`;
-			tally ??= { seen: new Set(), added: 0, removed: 0 };
-			if (tally.seen.has(key)) continue;
-			tally.seen.add(key);
-			tally.added += call.added ?? 0;
-			tally.removed += call.removed ?? 0;
-		}
-		if (tally) this.#edits.set(id, tally);
-		return tally;
-	}
-
-	/** Follow the main agent's background agents: one that settles after it was seen running gets a receipt. */
+	/** Follow job existence and status so mention routes and open thread buttons stay current. */
 	#syncJobs(jobs: AsyncJobManagerApi): void {
-		const settled: [AsyncJob, string][] = [];
 		let ids = "";
 		for (const job of jobs.getAllJobs()) {
 			const agent = job.agentId;
 			ids += `${job.id} ${agent ?? ""} ${job.status}\n`;
-			if (job.foreground || job.request !== undefined || agent === undefined || this.#host.isTangent(agent))
-				continue;
-			if (job.ownerId !== undefined && job.ownerId !== MAIN_AGENT_ID) continue;
-			if (job.status === "running") this.#running.add(job.id);
-			else if (this.#running.delete(job.id)) settled.push([job, agent]);
 		}
 		this.#jobIds.set(ids);
 		batch(() => {
@@ -636,39 +557,5 @@ export class FleetThreads<Block> implements FleetView {
 				thread.call.setThread({ reveal: thread.reveal, buttons: jobThreadButtons(id, live) });
 			}
 		});
-		if (settled.length === 0 || !this.#host.receipts()) return;
-		for (const [job, agent] of settled) this.#receipt(job, agent);
-	}
-
-	#receipt(job: AsyncJob, agent: string): void {
-		const session = this.#host.observers.getSession(agent);
-		let status = settledStatus(job);
-		if (session?.status === "failed") status = "failed";
-		else if (session?.status === "aborted") status = "stopped";
-		const tally = this.#tallyEdits(agent);
-		const why = this.#agentItem(agent)?.why ?? "";
-		// Its report leads with what it did; the newest output lines (newest first) stand in without one.
-		const text = sanitizeText(job.resultText ?? job.errorText ?? "");
-		const report = envelope(text, ["output", "preview"]);
-		const summary =
-			status === "failed"
-				? why || reportLine(envelope(text, ["error"])) || reportLine(report) || reportLine(text.split("\n"))
-				: reportLine(report) || plainLine(session?.progress?.recentOutput ?? []) || reportLine(text.split("\n"));
-		const details: Receipt = {
-			ref: agent,
-			kind: "agent",
-			name: agent,
-			status,
-			...(tally && (tally.added || tally.removed) ? { added: tally.added, removed: tally.removed } : {}),
-			...(job.endTime !== undefined ? { durationMs: Math.max(0, job.endTime - job.startTime) } : {}),
-			...(session?.progress?.cost ? { cost: session.progress.cost } : {}),
-			summary: receiptLine(summary),
-		};
-		// The next run's receipt counts its own edits.
-		if (tally) {
-			tally.added = 0;
-			tally.removed = 0;
-		}
-		this.#host.record({ customType: FLEET_RECEIPT_MESSAGE_TYPE, content: receiptText(details), details });
 	}
 }

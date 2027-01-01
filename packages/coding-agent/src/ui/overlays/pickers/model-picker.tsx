@@ -507,7 +507,6 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			icon="cpu"
 			noun={() => (mode() === "role" ? "roles" : "models")}
 			size="md"
-			anchor="composer"
 			search="list"
 			density="snug"
 			layout="rows"

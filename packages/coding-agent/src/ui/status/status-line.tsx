@@ -13,16 +13,7 @@
  *
  * Terminal look: `src/ui/styles/status/status-line.ts`.
  */
-import {
-	type Accessor,
-	computed,
-	For,
-	Index,
-	type JSXNode,
-	nativeRendering,
-	Show,
-	type UiNode,
-} from "@oh-my-pi/pi-tui";
+import { type Accessor, computed, For, Index, type JSXNode, Show, type UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -117,12 +108,7 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	const rightCount = badges.length + right.length;
 	const out: StatusSeg[] = [];
 	// The draft's mode takes the brand's place (`pi`); without the brand it leads the bar and drops last.
-	if (
-		facts.draft &&
-		!nativeRendering() &&
-		!effective.leftSegments.includes("pi") &&
-		!effective.rightSegments.includes("pi")
-	) {
+	if (facts.draft && !effective.leftSegments.includes("pi") && !effective.rightSegments.includes("pi")) {
 		out.push({ key: "draft", side: "left", priority: rightCount + left.length + 3, ...draftModeView(facts.draft) });
 	}
 	left.forEach(({ id, view }, index) => {

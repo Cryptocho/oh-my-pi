@@ -20,23 +20,19 @@ export function isSettledJobFrame(details: unknown): boolean {
 
 /**
  * How a returned call's card follows the background job it started: `always` on every surface,
- * `native` only on Tern, `viewport` on Tern and, on a plain terminal, until the card's first content
- * row enters scrollback (see {@link followsViewportOnly}).
+ * `viewport` until the card's first content row enters scrollback (see {@link followsViewportOnly}).
  */
-const JOB_CARD_TOOLS: Record<string, "always" | "native" | "viewport"> = {
+const JOB_CARD_TOOLS: Record<string, "always" | "viewport"> = {
 	task: "always",
 	bash: "viewport",
-	eval: "native",
 };
 
 /**
  * Whether a call that returned with `details.async.state === "running"` keeps its card subscribed
  * to job frames. Shared by the live event path and the rebuild.
  */
-export function parksAsBackground(toolName: string, details: unknown, native: boolean): boolean {
-	const mode = JOB_CARD_TOOLS[toolName];
-	if (mode === undefined || (mode === "native" && !native)) return false;
-	return asyncJobState(details) === "running";
+export function parksAsBackground(toolName: string, details: unknown): boolean {
+	return JOB_CARD_TOOLS[toolName] !== undefined && asyncJobState(details) === "running";
 }
 
 /**
@@ -45,8 +41,8 @@ export function parksAsBackground(toolName: string, details: unknown, native: bo
  * static result, so the rows it leaves in history match what it showed. A rebuild replays history
  * and draws the card from the job's latest frame, following it again while it is in view.
  */
-export function followsViewportOnly(toolName: string, native: boolean): boolean {
-	return !native && JOB_CARD_TOOLS[toolName] === "viewport";
+export function followsViewportOnly(toolName: string): boolean {
+	return JOB_CARD_TOOLS[toolName] === "viewport";
 }
 
 /** A tool result frame as the session reports it. */
@@ -137,11 +133,4 @@ export function jobResults(
 		if (data) recorded.set(data.toolCallId, data);
 	}
 	return recorded;
-}
-
-/** The disk file a tool result's image was read from (`read` details `mediaPath`), when it has one. */
-export function readMediaPath(details: unknown): string | undefined {
-	if (!isRecord(details)) return undefined;
-	const mediaPath = details.mediaPath;
-	return typeof mediaPath === "string" && mediaPath.length > 0 ? mediaPath : undefined;
 }

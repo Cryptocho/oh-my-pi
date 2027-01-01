@@ -72,7 +72,6 @@ export function terminalCapabilities(overrides: Partial<TerminalCapabilities> = 
 		cellAspect: null,
 		multiplexer: null,
 		textSizing: false,
-		tsp: false,
 		emoji: { vs16Wide: false, bareFits: false },
 		styledUnderlines: false,
 		italics: true,

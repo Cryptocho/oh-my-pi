@@ -47,7 +47,7 @@ export function presentGitApp(shell: FullscreenShell, host: GitTuiHost): Promise
 		const openHelp = (): OverlayHandle =>
 			shell.overlays.show(
 				() => (
-					<overlay key="git-help" {...gitHelpSheet(shell.native(), screen.columns)}>
+					<overlay key="git-help" {...gitHelpSheet(screen.columns)}>
 						<GitHelp onClose={() => app.toggleHelp()} />
 					</overlay>
 				),
@@ -72,7 +72,7 @@ export function presentGitApp(shell: FullscreenShell, host: GitTuiHost): Promise
 			return dispose;
 		});
 		return {
-			view: () => <GitApp app={app} media={() => shell.native()} />,
+			view: () => <GitApp app={app} />,
 			focus: root => findNode(root, node => node.key() === "main") ?? root,
 			done: app.run(),
 			mouse: "drag",

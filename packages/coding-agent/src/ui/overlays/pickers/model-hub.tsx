@@ -179,7 +179,6 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 	const refresh =
 		entry.kind === "provider" && !entry.locked ? pickerAction("refresh", "Refresh provider", "f5") : undefined;
 	const manage = hub.manageUrl() ? pickerAction("manage", "Manage access", "f6") : undefined;
-	const icon = hub.iconProviderId() ? pickerAction("icon", "Set icon", "f7") : undefined;
 	const assigning = hub.assigning;
 	if (assigning !== null) {
 		const label =
@@ -248,7 +247,6 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 	if (hub.lockedView())
 		return present([
 			entry.oauth ? pickerAction("login", "Log in", confirmKbd(), { primary: true }) : undefined,
-			icon,
 			closeAction(),
 		]);
 	return present([
@@ -260,7 +258,6 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 		),
 		refresh,
 		manage,
-		icon,
 		closeAction(hub.browser.query.length > 0 ? "Clear search" : undefined),
 	]);
 }

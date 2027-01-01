@@ -8,8 +8,7 @@
 export const ARTIFACT_CACHE_MAX_AGE_DAYS = 30;
 
 /**
- * Every debug tool: its id (the subcommand), menu label, description and icon (a symbol name both
- * the terminal's presets and Tern's icon set resolve).
+ * Every debug tool: its id (the subcommand), menu label, description and icon.
  */
 export const DEBUG_TOOLS = [
 	{

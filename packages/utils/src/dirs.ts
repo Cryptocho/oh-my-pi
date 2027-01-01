@@ -954,8 +954,7 @@ export function getPuppeteerDir(): string {
 
 /**
  * Get where the WebKit browser engine's host executable is installed: `ABHost` (`ABHost.exe` on Windows)
- * in the ABKit engine directory `~/.o2/lib/abkit`. The location is shared with Tern, so it is outside omp's
- * own directories.
+ * in the shared ABKit engine directory `~/.o2/lib/abkit`, outside omp's own directories.
  */
 export function getWebKitHostPath(platform: NodeJS.Platform = process.platform): string {
 	return path.join(os.homedir(), ".o2", "lib", "abkit", platform === "win32" ? "ABHost.exe" : "ABHost");

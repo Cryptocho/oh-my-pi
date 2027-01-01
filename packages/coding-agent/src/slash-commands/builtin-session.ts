@@ -9,8 +9,6 @@ import {
 	renderPerfReportMarkdown,
 } from "../perf/report";
 import { cfgDevPerfSampling } from "../perf/settings";
-import { PerfReportView } from "../ui/overlays/panels/perf-report";
-import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { numberedChipLabel } from "../atoms/format";
 import { isUnsafeSecretName } from "../secrets/detect";
 import { normalizeSecretId } from "../secrets/id";
@@ -649,7 +647,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			ctx.showCommandReport({
 				title: "CPU sampling",
 				head: perfSummaryLine(report),
-				body: () => () => (nativeRendering() ? PerfReportView({ report }) : markdownView(markdown)),
+				body: () => markdownView(markdown),
 			});
 		}),
 	},
@@ -729,10 +727,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		aliases: ["subagents"],
 		icon: "agents",
 		description: "Open the live Agent Hub (subagents, including finished ones)",
-		// A tray host shows the fleet over time on its Tape in place of the hub.
-		handleTui: thenClear(ctx => {
-			if (!ctx.openFleetTape()) ctx.showAgentHub({ initialSection: "activity" });
-		}),
+		handleTui: thenClear(ctx => ctx.showAgentHub({ initialSection: "activity" })),
 	},
 	{
 		name: "branch",

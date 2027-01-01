@@ -12,10 +12,7 @@ const ENV_KEYS = [
 	"PI_BROWSER_WEBKIT",
 	"PI_BROWSER_WEBKIT_PATH",
 	"PI_BROWSER_RELAY",
-	"PI_BROWSER_TERN",
 	"PI_BROWSER_CMUX",
-	"TERN_PANE_SOCKET",
-	"TERN_PANE",
 	"CMUX_SOCKET_PATH",
 ];
 const TAB = "wk-observed";
@@ -60,7 +57,7 @@ async function pageScripts(): Promise<string[]> {
 
 /** Append engine events to the tab's block, as the host would. */
 async function emit(events: Array<Record<string, unknown>>): Promise<void> {
-	await tab.browser.webkit.client.request({ op: "emit", block: tab.ternTab.block, events });
+	await tab.browser.webkit.client.request({ op: "emit", block: tab.webkitTab.block, events });
 }
 
 /** A message a page-world capture script posted. */
@@ -70,7 +67,7 @@ function pageMessage(body: Record<string, unknown>): Record<string, unknown> {
 		world: "page",
 		main: true,
 		url: "https://site.example/",
-		body: JSON.stringify({ omp: "tern", ...body }),
+		body: JSON.stringify({ omp: "webkit", ...body }),
 	};
 }
 
@@ -114,24 +111,24 @@ describe("a tab on a server that observes pages natively", () => {
 		expect(opening.filter(request => request.op === "eval" && request.world === "page")).toEqual([]);
 
 		// A route needs the capture script; it stays while any route is left.
-		await tab.ternTab.route("**/api/**", { abort: true });
+		await tab.webkitTab.route("**/api/**", { abort: true });
 		const withRoute = await pageScripts();
 		expect(withRoute).toHaveLength(1);
-		expect(withRoute[0]).toContain("__ompTernCapture");
-		await tab.ternTab.route(/tracking/, { abort: true });
-		await tab.ternTab.unroute("**/api/**");
+		expect(withRoute[0]).toContain("__ompWebKitCapture");
+		await tab.webkitTab.route(/tracking/, { abort: true });
+		await tab.webkitTab.unroute("**/api/**");
 		expect(await pageScripts()).toHaveLength(1);
-		await tab.ternTab.unroute(/tracking/);
+		await tab.webkitTab.unroute(/tracking/);
 		expect(await pageScripts()).toEqual([]);
 
 		// So does an emulation the capture implements, until it is cleared.
-		await tab.ternTab.emulate({ offline: true });
-		expect((await pageScripts()).join("\n")).toContain("__ompTernCapture");
-		await tab.ternTab.emulate({ offline: false });
+		await tab.webkitTab.emulate({ offline: true });
+		expect((await pageScripts()).join("\n")).toContain("__ompWebKitCapture");
+		await tab.webkitTab.emulate({ offline: false });
 		expect(await pageScripts()).toEqual([]);
 
 		// The Web Vitals observers become a document-start script with the first vitals() call.
-		await tab.ternTab.vitals({ reload: false });
+		await tab.webkitTab.vitals({ reload: false });
 		const withVitals = await pageScripts();
 		expect(withVitals).toHaveLength(1);
 		expect(withVitals[0]).toContain("__ompBrowserVitals");
@@ -155,11 +152,11 @@ describe("a tab on a server that observes pages natively", () => {
 			{ type: "requestFailed", id: 3, url: pixel, error: failure },
 		]);
 
-		const logged = await tab.ternTab.console();
+		const logged = await tab.webkitTab.console();
 		expect(logged.entries).toMatchObject([
 			{ type: "console", level: "warn", text: "careful", location: `${script}:7` },
 		]);
-		const errors = await tab.ternTab.errors();
+		const errors = await tab.webkitTab.errors();
 		expect(errors.entries).toMatchObject([
 			{
 				type: "pageerror",
@@ -172,7 +169,7 @@ describe("a tab on a server that observes pages natively", () => {
 			},
 		]);
 
-		const requests = await tab.ternTab.requests();
+		const requests = await tab.webkitTab.requests();
 		expect(requests).toMatchObject([
 			{
 				url: "https://site.example/",
@@ -190,7 +187,7 @@ describe("a tab on a server that observes pages natively", () => {
 		]);
 		expect(requests[0]?.requestHeaders).toEqual({ accept: "text/html" });
 		// The engine keeps no bodies: the record comes back without one.
-		const detail = await tab.ternTab.request(requests[0]!.id);
+		const detail = await tab.webkitTab.request(requests[0]!.id);
 		expect(detail.status).toBe(200);
 		expect(detail.body).toBeUndefined();
 	});
@@ -218,7 +215,7 @@ describe("a tab on a server that observes pages natively", () => {
 			response(13, site("api")),
 		]);
 
-		const requests = await tab.ternTab.requests();
+		const requests = await tab.webkitTab.requests();
 		expect(requests.map(record => [record.url, record.resourceType, record.sizes])).toEqual([
 			["http://192.168.1.254/frame.html", "subdocument", { responseBody: 0 }],
 			["http://192.168.1.254/login_web_app.cgi", "fetch", {}],
@@ -237,11 +234,11 @@ describe("a tab on a server that observes pages natively", () => {
 	it("refuses a waitForUrl pattern that is neither a string nor a RegExp", async () => {
 		// Eval code is untyped: a predicate reaches the helper as it is.
 		const predicate = ((url: string) => url.endsWith("/overview")) as unknown as RegExp;
-		await expect(tab.ternTab.waitForUrl(predicate, { timeout: 5_000 })).rejects.toBeInstanceOf(ToolError);
+		await expect(tab.webkitTab.waitForUrl(predicate, { timeout: 5_000 })).rejects.toBeInstanceOf(ToolError);
 	});
 
 	it("keeps the engine as the logs' source while a capture script is installed", async () => {
-		await tab.ternTab.route("**/mock", { status: 200, body: "{}" });
+		await tab.webkitTab.route("**/mock", { status: 200, body: "{}" });
 		const [capturedRequest, capturedResponse] = captureFetch("d:1", site("real"), false);
 		await emit([
 			pageMessage({ kind: "console", level: "log", text: "once", args: ["once"] }),
@@ -254,8 +251,8 @@ describe("a tab on a server that observes pages natively", () => {
 			...captureFetch("d:2", site("mock"), true),
 		]);
 
-		expect((await tab.ternTab.console()).entries.map(entry => entry.text)).toEqual(["once"]);
-		expect((await tab.ternTab.requests()).map(record => [record.url, record.resourceType, record.status])).toEqual([
+		expect((await tab.webkitTab.console()).entries.map(entry => entry.text)).toEqual(["once"]);
+		expect((await tab.webkitTab.requests()).map(record => [record.url, record.resourceType, record.status])).toEqual([
 			["https://site.example/real", "fetch", 200],
 			["https://site.example/mock", "fetch", 200],
 		]);

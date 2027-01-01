@@ -17,13 +17,12 @@ import {
 	type UsageReport,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
-import { createRoot, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { createRoot, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
@@ -82,8 +81,6 @@ import {
 } from "../../slash-commands/helpers/active-oauth-account";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCompactQuota } from "../../advisor/advisor-config-types";
-import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
-import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from "../../tools/browser/tern/wire";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
@@ -126,17 +123,15 @@ import { resolveCliEntryCmd } from "../../subprocess/worker-client";
 import { appInterruptKeys } from "../../config/keybindings/matchers";
 import { buildHotkeysMarkdown } from "../../ui/keys/hotkeys";
 import { actionKey } from "../../ui/keys/hints";
-import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
+import { ContextViewerModel } from "../../ui/overlays/panels/context-viewer";
 import type { OverlayHandle } from "../../ui/shell/overlays";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import {
 	contextViewerView,
-	hotkeysSheetView,
 	loaderView,
 	markdownView,
 	moveOverlayView,
 	reportPanelView,
-	type ReportSheetOptions,
 	reportSheetView,
 	reportTextView,
 	successLineView,
@@ -144,16 +139,6 @@ import {
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { bold } from "@oh-my-pi/pi-tui/theme/theme";
-
-/** How long `/fork` waits for Tern to open the fork's pane. */
-const TERN_FORK_TIMEOUT_MS = 10_000;
-
-/** Fork failures after which Tern may still open the pane, so `/fork` must not also fork in place. */
-const TERN_FORK_UNCONFIRMED: Partial<Record<TernErrorKind, true>> = {
-	closed: true,
-	timeout: true,
-	protocol: true,
-};
 
 /** Rows `/session` spends on the builds that wrote the session, including the elision row. */
 const MAX_LISTED_BUILDS = 5;
@@ -272,18 +257,20 @@ export class CommandController {
 	}
 
 	/**
-	 * Open `content` (built in the root `dispose` ends) as a focused sheet: a
-	 * full-screen page on the terminal's alternate screen, or natively a
-	 * centered sheet with its role and title. Keys go to `focus`, else to
+	 * Open `content` (built in the root `dispose` ends) as a focused page on
+	 * the terminal's alternate screen. Keys go to `focus`, else to
 	 * `onKey` on the sheet itself (for content that rebuilds its root). Callers
 	 * close any previous report first.
 	 */
-	#showSheet(content: JSXNode, dispose: () => void, options: ReportSheetOptions & { focus?: UiNode }): void {
-		const { focus, ...frame } = options;
-		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
-			focus: root => focus ?? root,
+	#showSheet(
+		content: JSXNode,
+		dispose: () => void,
+		options: { focus?: UiNode; onKey?: (key: KeyEvent) => boolean },
+	): void {
+		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, options.onKey), {
+			focus: root => options.focus ?? root,
 			mouse: "off",
-			blockUnderlyingFocus: !this.ctx.shell.native(),
+			blockUnderlyingFocus: true,
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;
@@ -302,24 +289,21 @@ export class CommandController {
 	 * fullscreen mode, which leaves it no rows there) opens as a
 	 * full-screen page on the terminal's alternate screen, scrolled with the
 	 * arrow/page keys and the wheel, so the main screen is never touched and
-	 * Esc returns to it as it was. Natively it is a focused sheet like
-	 * `/usage`, its body scrolled by the terminal once it is long, closed by
-	 * Esc or Close.
+	 * Esc returns to it as it was.
 	 */
-	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void {
+	showCommandReport(options: { title: string; body: () => JSXNode }): void {
 		this.#clearReport();
 		this.#closeReportSheet();
-		const native = this.ctx.shell.native();
 		const size = this.ctx.shell.size;
 		/** `measure` sizes the report at its natural height before it is placed. */
-		const placement = signal<"measure" | "inline" | "page" | "sheet">("measure");
+		const placement = signal<"measure" | "inline" | "page">("measure");
 		const { node, dispose } = createRoot(dispose => ({
 			dispose,
 			node: reportPanelView({
 				title: options.title,
 				body: options.body(),
 				closeKey: actionKey("app.interrupt", this.ctx.keybindings),
-				focused: () => placement() === "page" || placement() === "sheet",
+				focused: () => placement() === "page",
 				maxRows: () => {
 					const at = placement();
 					return at === "page" ? size().rows : at === "inline" ? this.ctx.commandReportRows() : undefined;
@@ -327,15 +311,6 @@ export class CommandController {
 				onClose: () => this.#closeReportSheet(),
 			}) as UiNode,
 		}));
-		if (native) {
-			placement.set("sheet");
-			this.#showSheet(node, dispose, {
-				page: false,
-				head: options.head ?? options.title,
-				focus: node,
-			});
-			return;
-		}
 		const { columns, rows } = untrack(size);
 		const inline = this.ctx.commandReportRows() ?? rows;
 		const height = renderBlock(node, columns, {
@@ -343,7 +318,7 @@ export class CommandController {
 		}).rows.length;
 		if (height > inline) {
 			placement.set("page");
-			this.#showSheet(node, dispose, { page: true, focus: node });
+			this.#showSheet(node, dispose, { focus: node });
 			return;
 		}
 		placement.set("inline");
@@ -925,9 +900,8 @@ export class CommandController {
 	}
 
 	/**
-	 * `/jobs`: natively the live jobs sheet the jobs pill opens (inspect and
-	 * cancel included); `/jobs full`, and text mode, a report of the running
-	 * and recent jobs (see {@link showCommandReport}). Both list the viewed
+	 * `/jobs` and `/jobs full` show a report of the running and recent jobs
+	 * (see {@link showCommandReport}). Both list the viewed
 	 * session's jobs and its subagents' as a tree (see {@link buildJobTree}).
 	 */
 	async handleJobsCommand(options?: { full?: boolean }): Promise<void> {
@@ -938,11 +912,6 @@ export class CommandController {
 			this.ctx.showWarning("Async background jobs are unavailable in this session.");
 			return;
 		}
-		if (this.ctx.shell.native() && !full) {
-			this.ctx.showJobsSheet();
-			return;
-		}
-
 		const now = Date.now();
 		const columns = this.ctx.shell.size().columns;
 		let info = `${currentTheme().fg("dim", "Running:")} ${tree.running.length}\n`;
@@ -1020,26 +989,7 @@ export class CommandController {
 	}
 
 	handleHotkeysCommand(): void {
-		if (!this.ctx.shell.native()) {
-			this.#showMarkdownPanel("Keyboard Shortcuts", buildHotkeysMarkdown(this.ctx.keybindings));
-			return;
-		}
-		// A native terminal gets a dismissable sheet with keycaps instead of a markdown table.
-		this.#clearReport();
-		this.#closeReportSheet();
-		const { node, dispose } = createRoot(dispose => ({
-			dispose,
-			node: hotkeysSheetView({
-				keybindings: this.ctx.keybindings,
-				onClose: () => this.#closeReportSheet(),
-			}) as UiNode,
-		}));
-		this.#showSheet(node, dispose, {
-			page: false,
-			role: "omp.overlay.hotkeys",
-			head: "Keyboard shortcuts",
-			focus: node,
-		});
+		this.#showMarkdownPanel("Keyboard Shortcuts", buildHotkeysMarkdown(this.ctx.keybindings));
 	}
 
 	handleToolsCommand(): void {
@@ -1077,7 +1027,7 @@ export class CommandController {
 			data,
 			() => size().rows,
 			() => this.#closeReportSheet(),
-			{ columns: () => size().columns, hour12: this.ctx.shell.hour12 },
+			{ columns: () => size().columns },
 		);
 		// The viewer rebuilds its root as it changes view: its keys are taken on the sheet.
 		const { view, dispose } = createRoot(dispose => ({
@@ -1085,12 +1035,6 @@ export class CommandController {
 			view: contextViewerView(model),
 		}));
 		this.#showSheet(view, dispose, {
-			// A full-screen page in a terminal; natively a sheet titled by the open category.
-			page: !this.ctx.shell.native(),
-			head: () => {
-				model.rev();
-				return contextHead(model);
-			},
 			onKey: key => model.key(key.id),
 		});
 	}
@@ -1242,10 +1186,6 @@ export class CommandController {
 			return;
 		}
 
-		// A Tern pane fork leaves this session untouched, so it may run mid-turn.
-		const tern = resolveTernPane(this.#forkTerminalDependencies.environment());
-		if (tern && (await this.#forkIntoTern(tern, "pane")) === undefined) return;
-
 		// An in-place fork moves this process onto the new file; a running turn
 		// would finish there and leave the original transcript cut mid-turn.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
@@ -1280,13 +1220,6 @@ export class CommandController {
 		const dependencies = this.#forkTerminalDependencies;
 		const environment = dependencies.environment();
 		const classified = dependencies.classifyMultiplexer(environment);
-		// Tern is no multiplexer, but opens the fork in a pane or tab of its own.
-		const tern = classified === null ? resolveTernPane(environment) : null;
-		if (tern) {
-			const refusal = await this.#forkIntoTern(tern, placement);
-			if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
-			return;
-		}
 		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
 		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
 		if ("error" in placementInfo) {
@@ -1427,55 +1360,6 @@ export class CommandController {
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.session.flushToDisk();
 		return this.ctx.sessionManager.isSessionOnDisk();
-	}
-
-	/**
-	 * `/fork` inside Tern pane `tern`: ask Tern to run `omp --fork` of this session in a new pane beside
-	 * this one, or for `window` in a new tab after this one's, which keeps the original session (a Tern
-	 * from before fork tabs opens a pane). Resolves undefined once the fork is Tern's, else why Tern did
-	 * not take it (an unsaved session, Tern unreachable or without `fork`, or Tern refusing it) for bare
-	 * `/fork` to fork in place and `/fork pane|window` to report. Once the request is out, an
-	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
-	 */
-	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
-		const client = new TernSocketClient({ socketPath: tern.socketPath });
-		let forked: TernForked;
-		try {
-			try {
-				await client.connect();
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				logger.debug("Tern unreachable for /fork", { error: message });
-				return message;
-			}
-			if (!client.supports("fork")) return "this Tern build cannot open forks; update Tern";
-			if (!(await this.#saveForFork())) return "the current session is not persisted";
-			try {
-				forked = await client.fork(
-					placement === "window" ? { block: tern.pane, tab: true } : { block: tern.pane },
-					{ timeoutMs: TERN_FORK_TIMEOUT_MS },
-				);
-			} catch (error) {
-				if (error instanceof TernError && !TERN_FORK_UNCONFIRMED[error.kind]) {
-					const details = { kind: error.kind, error: error.message };
-					if (error.kind === "failed") logger.warn("Tern could not open the fork", details);
-					else logger.debug("Tern refused the fork", details);
-					return error.message;
-				}
-				this.ctx.showError(
-					`Tern did not confirm the fork: ${error instanceof Error ? error.message : String(error)}`,
-				);
-				return undefined;
-			}
-		} finally {
-			client.close();
-		}
-		const notes: string[] = [];
-		if (placement === "window" && forked.tab === undefined) notes.push("this Tern opens forks only in panes");
-		if (this.ctx.session.isStreaming) notes.push("the running response continues here, not in the fork");
-		const where = forked.tab === undefined ? "pane" : "tab";
-		this.ctx.present(() => successLineView([`Session forked into a new ${where}`, ...notes].join(" · ")));
-		return undefined;
 	}
 
 	/**
@@ -1779,11 +1663,7 @@ export class CommandController {
 					onChunk: chunk => void run.appendPtyChunk(chunk),
 					onStdin: write => {
 						if (finished) return;
-						// A TSP field without a mode handles printable keys itself and sends
-						// `edit` packets instead of raw input. Mark it while the PTY owns
-						// the keyboard so Tern delivers those keys to the interceptor.
 						detachInput = this.#forwardKeysToPty(run, write);
-						this.ctx.composer.setKeyPassthrough(true);
 					},
 				},
 			});
@@ -1811,7 +1691,6 @@ export class CommandController {
 		} finally {
 			finished = true;
 			detachInput?.();
-			if (detachInput) this.ctx.composer.setKeyPassthrough(false);
 			if (this.ctx.bashRun === run) this.ctx.bashRun = undefined;
 			// The recorded run is context now (the context meter counts it), and it may have moved HEAD.
 			this.ctx.statusLine.refreshVcs();
@@ -2027,7 +1906,7 @@ export class CommandController {
 	 * TUI handler for `/shake`. `elide` drops heavy structural content,
 	 * `images` strips image blocks, and `thinking` drops the thinking blocks the
 	 * request rebuilds and clears interrupted-thinking notes, keeping the turns
-	 * it replays natively. Reports counts without changing visible history.
+	 * it replays. Reports counts without changing visible history.
 	 */
 	async handleShakeCommand(mode: ShakeMode): Promise<void> {
 		let result: ShakeResult;
@@ -2133,7 +2012,7 @@ export class CommandController {
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
 				this.ctx.statusLine.refresh();
-				// Every completed compaction leaves a token divider, its sole confirmation in Tern.
+				// Every completed compaction leaves a token divider as its transcript confirmation.
 				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.state);
 			}
 		} catch (error) {

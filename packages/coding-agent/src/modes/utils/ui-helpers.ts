@@ -9,7 +9,6 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
-import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
@@ -36,7 +35,6 @@ import {
 	jobResultOf,
 	jobResults,
 	parksAsBackground,
-	readMediaPath,
 	settleWithJobFrame,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
@@ -64,6 +62,8 @@ import type { IrcExpiryReplay, ParkedAnchors, ParkedIrcExpiry } from "../control
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "../controllers/event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
+import type { ReadToolDetails } from "../../tools/details/read";
+import { readLinkPath } from "../../ui/tools/read";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
 	cfgComposerRecallClearedDrafts,
@@ -83,7 +83,7 @@ import type {
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 } from "../types";
-import { type ShowStatusOptions, statusDelivery } from "../view-model/chrome/status-notice";
+import type { ShowStatusOptions } from "../view-model/chrome/status-notice";
 import { type RequestUsage, requestUsage, showsUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import {
 	materializeImageReferenceLinks,
@@ -115,7 +115,7 @@ export type ReplayTarget = Pick<
 	| "presentReadGroup"
 	| "presentExecRun"
 > & {
-	readonly shell: Pick<Shell, "transcript" | "native">;
+	readonly shell: Pick<Shell, "transcript">;
 	/** Takes over the live state a mid-turn rebuild leaves; a replica has none. */
 	readonly eventController?: InteractiveModeContext["eventController"];
 };
@@ -377,32 +377,17 @@ export class UiHelpers {
 	/**
 	 * Show a status message in the chat.
 	 *
-	 * Native results and actions survive unrelated confirmations. State echoes never
-	 * enter the native transcript, so they cannot move the composer or retire an Undo.
-	 * ANSI lines still coalesce at the live tail, never in terminal scrollback.
+	 * ANSI lines coalesce at the live tail, never in terminal scrollback.
 	 */
 	showStatus(message: string, options?: ShowStatusOptions): void {
-		const delivery = statusDelivery(message, options);
-		const native = this.ctx.shell.native();
-		if (native && delivery === "terminal") return;
 		const transcript = this.ctx.shell.transcript;
-		const action = options?.action;
 		const factory = () =>
 			jsx(StatusNotice, {
 				message,
 				...(options?.dim === false ? {} : { color: "dim" }),
-				delivery,
-				...(action
-					? {
-							action: { act: action.act, label: action.label },
-							onAction: (act: string) => {
-								if (act === action.act) action.run();
-							},
-						}
-					: {}),
 			});
 
-		if (options?.until && native) {
+		if (options?.until) {
 			const block = this.#presentNotice(factory);
 			const withdraw = () => {
 				if (transcript.blocks().includes(block)) transcript.remove(block);
@@ -421,7 +406,7 @@ export class UiHelpers {
 			return;
 		}
 
-		const collapse = !action && (options?.collapse ?? (!native || delivery !== "inline"));
+		const collapse = options?.collapse ?? true;
 		if (collapse) this.#withdrawLastStatus();
 		const block = this.#presentNotice(factory);
 		this.#lastStatus = collapse ? block : undefined;
@@ -629,7 +614,7 @@ export class UiHelpers {
 				)
 			: undefined;
 		// Rebuild-time mirror of the controller's turn tally: the message that ends
-		// a run gets the turn's totals, and with them the native footer under its
+		// a run gets the turn's totals, and with them the footer under its
 		// answer (`⧉ · 12.4s · 19K tok this turn`) whose Copy copies the answer.
 		const turnUsage = resume?.turnUsage ?? new TurnUsageTally();
 		// A clipped replay can open partway through a run: until a run starts in view, the tally would
@@ -705,7 +690,6 @@ export class UiHelpers {
 				ctx.presentFileChanges(frame.toolCallId, frame.toolName, frame.result.details);
 			}
 		}
-		const native = ctx.shell.native();
 		const messages = sessionContext.messages;
 		const count = resume?.end ?? messages.length;
 		const from = resume?.from ?? 0;
@@ -729,7 +713,7 @@ export class UiHelpers {
 						results.has(id) ||
 						activeFrames.has(id) ||
 						settledJobs.has(id) ||
-						parksAsBackground(message.toolName, message.details, native);
+						parksAsBackground(message.toolName, message.details);
 					results.set(id, uncertain ? undefined : message);
 				}
 			}
@@ -915,9 +899,10 @@ export class UiHelpers {
 					const images: ImageContent[] = message.content.filter(
 						(content): content is ImageContent => content.type === "image",
 					);
-					const mediaPath = readMediaPath(message.details);
-					if (images.length > 0 || mediaPath)
-						assistant?.setToolResultMedia(message.toolCallId, { images, mediaPath });
+					if (images.length > 0) {
+						const source = readLinkPath(message.details as ReadToolDetails | undefined);
+						assistant?.setToolResultMedia(message.toolCallId, { images, ...(source ? { source } : {}) });
+					}
 					if (assistant && images.length > 0) {
 						const hasText = message.content.some(content => content.type === "text");
 						if (!hasText && cfgTerminalShowImages.get(settings)) {
@@ -970,10 +955,10 @@ export class UiHelpers {
 					// A viewport-only card that froze in scrollback is redrawn from the job's latest frame too:
 					// the rebuild replays history, so no row of the old card remains to match.
 					const isBackground =
-						parksAsBackground(message.toolName, message.details, native) &&
+						parksAsBackground(message.toolName, message.details) &&
 						(frame !== undefined || runningAsyncJobs.some(job => jobIds.has(job.id)));
 					const settled = isBackground && isSettledJobFrame(frame?.details);
-					const partial = isBackground && !followsViewportOnly(message.toolName, native);
+					const partial = isBackground && !followsViewportOnly(message.toolName);
 					// A background job call's persisted result is only its "still running"
 					// snapshot; the job's latest frame supersedes it. Until that frame
 					// settles, keep the card parked and in `pendingTools` so later live
@@ -1246,7 +1231,7 @@ export class UiHelpers {
 	#unpark(anchors: ParkedAnchors, options: RenderInitialMessagesOptions): void {
 		const ctx = this.ctx;
 		this.#parked = undefined;
-		ctx.shell.transcript.unpark({ history: options.clearTerminalHistory === true, renew: options.renew === true });
+		ctx.shell.transcript.unpark({ history: options.clearTerminalHistory === true });
 		// An idle replay seals the calls no result will reach; background jobs' cards stay live.
 		if (!ctx.viewSession.isStreaming) {
 			const background = new Set(anchors.backgroundCallIds);
@@ -1507,7 +1492,6 @@ export class UiHelpers {
 					preserve: options.preserveExistingChat === true,
 					parkExcept: parking && (parking.cursor?.anchors.transientBlocks ?? NO_BLOCKS),
 					history: options.clearTerminalHistory === true,
-					renew: options.renew === true,
 				});
 				irc?.commit();
 			});
@@ -1563,7 +1547,6 @@ export class UiHelpers {
 				rows: [
 					{
 						parts: [{ text, color: "dim" }],
-						native: { tone: "info", icon: logoIcon(model.provider), message: [{ t: text, s: "dim" }] },
 					},
 				],
 			}),

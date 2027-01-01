@@ -18,7 +18,7 @@ interface QueryRoot {
 }
 
 // Each handler is serialized with `Function.prototype.toString()` — by Puppeteer's custom query
-// handler registry and by the Tern page kit — so it MUST stay self-contained: no references to
+// handler registry and by the WebKit page kit — so it MUST stay self-contained: no references to
 // module scope, imports, or other handlers.
 
 /**
@@ -102,7 +102,7 @@ export function queryByTitle(node: QueryNode, selector: string): Element[] {
 	);
 }
 
-/** The Tern kit's role and accessible-name rules, from {@link roleRules}. */
+/** The WebKit kit's role and accessible-name rules, from {@link roleRules}. */
 export interface RoleRules {
 	/** The element's explicit role (its first token; `presentation` as `none`), else its implicit one. */
 	role(element: Element): string | null;
@@ -115,7 +115,7 @@ export interface RoleRules {
 }
 
 /**
- * Role and accessible-name rules computed by hand, for the Tern kit, whose WebKit page offers no accessibility tree
+ * Role and accessible-name rules computed by hand, for the WebKit kit, whose page offers no accessibility tree
  * to ask; Chromium asks Chrome instead ({@link registerSemanticQueryHandlers}). The kit's `observe()` and its `role/`
  * selector both use them, so a name `observe()` reports selects the same element again. Serialized whole into the kit,
  * so it MUST stay self-contained. Each instance caches roles, so take a fresh one per pass over the page.
@@ -285,7 +285,7 @@ export function roleRules(): RoleRules {
 		normalizeSpace(element.getAttribute("value") ?? "") ||
 		normalizeSpace(element.getAttribute("title") ?? "") ||
 		"Submit";
-	// Text as the accessibility tree reads it (as the Tern kit's `contentText`): hidden subtrees and
+	// Text as the accessibility tree reads it (as the WebKit kit's `contentText`): hidden subtrees and
 	// `visibility: hidden` text skipped, block children spaced apart, a child's `aria-labelledby` text,
 	// `aria-label`, an image's `alt` or an embedded control's value in place of its content. `skip` is the
 	// element being named, so a label around a field does not repeat the field's own value. `visibility`
@@ -554,7 +554,7 @@ export interface RoleQuery {
 	exact: boolean;
 }
 
-/** Parse a `role/` selector body with the grammar {@link roleRules} reads in the Tern kit, refusing what it refuses. */
+/** Parse a `role/` selector body with the grammar {@link roleRules} reads in the WebKit kit, refusing what it refuses. */
 export function parseRoleSelector(selector: string): RoleQuery {
 	const parsed =
 		/^\s*([a-z][a-z0-9-]*)\s*(?:\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))(?:\s+(exact))?\s*\])?\s*$/i.exec(
@@ -901,7 +901,7 @@ interface QueryHandlerRegistry {
 
 /**
  * Register the browser tool's semantic selector prefixes on a worker-local Puppeteer instance. `role/` resolves in
- * Node through Chrome's accessibility tree ({@link queryRoleInAXTree}); {@link roleRules} serves only the Tern kit.
+ * Node through Chrome's accessibility tree ({@link queryRoleInAXTree}); {@link roleRules} serves only the WebKit kit.
  */
 export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstance): void {
 	const Puppeteer = puppeteer.constructor as typeof PuppeteerClass;

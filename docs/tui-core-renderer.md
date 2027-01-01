@@ -164,9 +164,9 @@ On a TTY (a Windows console included) the process sink queues writes and hands
 them to the OS as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
 handling. A write that cannot take the rest of the queue ends between escape
 sequences (past a line end or a string terminator, or before a CSI; ConPTY
-pieces follow the same rule), and TSP messages go out in chunks that fit one
-write, so another process writing to the terminal lands between sequences, never
-inside one. While more than 64 KiB wait, the driver holds frames and repaints once
+pieces follow the same rule), so another process writing to the terminal lands
+between sequences, never inside one. While more than 64 KiB wait, the driver
+holds frames and repaints once
 the queue drains. A crash or hard exit cannot await the queue: a running
 session drops the stale frame backlog (a short tail still goes out), closes
 whatever the cut left open without moving the cursor, and tears down afresh; a
@@ -233,7 +233,7 @@ is left as it was.
   clamped; an anchor node that left `main` follows the tail.
 - `TermBackend.scroll(by)` (`Host.scroll`) moves it by a page (the window less
   one row), a row count, to `start`, or to `end` (following). It returns false
-  when no window is on screen (inline, a fullscreen layer up, Tern) so the
+  when no window is on screen (inline or a fullscreen layer up) so the
   caller's key goes elsewhere. Line, half-page and semantic user-prompt actions
   use the same window. Wheel reports use automatic or fixed steps; modal
   sheets keep their own input. The right-edge scrollbar tracks the viewport.
@@ -357,113 +357,7 @@ advertisement while consuming the reply bytes and preserving sentinel ownership.
 A missing DA1 attribute does not reject support reported by XTSMGRAPHICS.
 Selecting SIXEL from DA1 does not end a pending XTSMGRAPHICS query: its input
 consumer remains until the graphics reply arrives or the probe times out.
-Explicit `PI_FORCE_IMAGE_PROTOCOL` choices, including `none`/`off`, take priority;
-native TSP surfaces keep their own image transport.
-
-### Native rendering (Tern Surface Protocol)
-
-`ProcessTerminal` also sends the TSP `hello` query (APC `tsp`) behind a `tsp`
-DA1 sentinel owner. `PI_TUI_NATIVE=0` or Tern's `TERN_TSP=0` (which outranks
-`PI_TUI_NATIVE=1`) disables it; multiplexers, devenv's
-reloading shell (`DEVENV_RELOAD_FILE`: its terminal layer forwards DA1 but drops
-APC) and Bun tests skip it by default, while `PI_TUI_NATIVE=1` forces the probe
-(tmux still needs `@tern-tsp`). With `TERM_PROGRAM=tern` only a multiplexer's
-session marker counts, not a `screen*`/`tmux*` `TERM` alone, and the debug log
-records once why the pane stayed on rows. A supported-version
-reply switches `TUI` to `native/backend.ts`: components
-are described (`describe()`, or `rows` fallback from `render()`), reconciled
-into document ops (`native/reconcile.ts`) and sent as frames, paced by the
-terminal's acknowledgements instead of the render cadence. A frame that echoes
-user input (a key, a paste, or any UI event Tern reports for a node: a click, a
-toggle, an `edit`, …) may run two frames past the credits, counting only frames
-unacknowledged for less than 250 ms, so a controlled editor keeps echoing
-typing, and a clicked button's effect shows (a form it closes leaves the
-screen), while Tern is slow to acknowledge a streaming transcript. The
-allowance is a rate, not a total: while Tern stays silent, input sends at most
-`credits + 2` frames per 250 ms until
-the 5 s stall reset, and each echo carries every change held behind the
-credits. Other frames wait for an ack or that reset. None of this
-document's history, viewport, resize-replay or CPR machinery runs on that path;
-SIGWINCH only refreshes the width used by `rows` fallback nodes. While a surface
-is live the nerd symbol preset is forced process-locally, and icon glyphs are
-sent as `icon` spans. The first row paint waits
-up to 300 ms for the probe. Direct Tern sessions optimistically open a surface
-immediately and fall back to rows if the terminal does not confirm it. Such a
-session needs raw input from the start, so a `deferInput` start does not leave
-the tty cooked. The kernel echo that shows typing on other terminals while the
-module graph loads comes from Tern instead: the composer's `editor` node
-carries `typeahead: true` (`Editor.nativeTypeahead`, set by `Composer.start`),
-and Tern keeps the text typed into it, draws it at the caret, and writes it to
-the pty as typed once the prop clears, or ahead of the first key it does not
-keep. Typing that reaches omp during startup (from such a flush, or a Tern
-without typeahead) splits in the TUI: plain typing (printable text, Backspace)
-edits the component focused at start live; the first other key (a shortcut,
-Enter, an arrow, a paste) and every key after it are held, in typing order. A
-dialog that takes focus meanwhile (a startup hook's select or confirm) gets its
-input live, and the hold survives the TUI stop/start of an external editor
-opened from such a dialog. A swapped-in custom editor inherits the hold and
-the typeahead through `Composer.setEditor()` (`TUI.replaceHeldFocus()`), so
-its keys queue behind the held ones, and it keeps the startup submit gate. The
-cell-size reply is still consumed on arrival, and the sixel probe is skipped
-on a TSP terminal, so no probe listener sees held keys. `InteractiveMode.init()`
-calls `Composer.releaseHeldInput()` after startup hooks, mode reconcile, draft
-restore and every session subscription, just before lifting the submit gate:
-`typeahead` clears so Tern sends what it kept, a restored draft goes before
-the text typed during startup, a startup shortcut acts on the final, observed
-session, and a held Enter is still ignored. Ctrl+C/Ctrl+D release the TUI's
-queue early. The
-debug socket's `doc` op returns the reference document
-(every sent frame applied by `native/apply.ts`), and `tsp` returns recent frames.
-
-#### Explicit composer submission
-
-omp's `q: "hello"` advertises `features: ["edit", "undo", "send"]`.
-The `editor`/`input` prop `sendable` is separate from text editability:
-`sendable: true` means the owner is ready to accept an atomic prompt submission.
-An absent or false value is not ready, even if the field is writable or focused.
-Base `Editor` and `Input` fields publish false because they do not handle `send`.
-The prompt `CustomEditor` publishes true only when its `onSubmit` handler exists
-and `disableSubmit` is false.
-
-During interactive bootstrap the composer stays writable with `sendable: false`.
-Once all handlers and subscriptions are ready, init lifts the submit gate and
-requests a render to publish `sendable: true`, without requiring user input.
-A terminal must retain a pending prompt until that readiness update arrives; it
-must not dispatch early, sleep, poll, or defer a simulated Enter.
-
-A terminal that sees `"send"` and a ready composer may submit a supplied prompt
-with an `e` message:
-
-```json
-{ "ev": "send", "sf": "s:1", "id": "k.line/input", "text": "First line\nSecond line" }
-```
-
-`sf` must name a live surface and `id` its editable composer node (the
-`editor` descendant of the `omp.editor` role, normally `<component>.line/input`),
-not the composer wrapper or its Send button. All three payload fields are
-required strings; surface and node ids must be nonempty. Malformed payloads,
-unknown or closed surfaces, and stale/noneditable node targets are ignored.
-The terminal must also require `sendable === true` on the addressed node before
-dispatching the advertised `send` event. The backend resolves the node's owner and delivers
-`{ type: "send", key: "line/input", text }`, independent of keyboard focus.
-
-`CustomEditor` submits this text once through its ordinary `submit()` /
-`onSubmit` path. Multiline text remains one prompt; the usual loaded-text
-normalization, outer-whitespace trimming, command processing, main-versus-viewed
-agent routing and submitted history rules still apply. This is not a paste:
-large prompts do not open the large-paste selection menu, and the terminal
-must not follow the event with a simulated Enter. Empty or whitespace-only
-text is a no-op, never a submission of the existing draft or a stream interrupt.
-Disabled or not-yet-wired composers also leave the draft untouched.
-
-Before a nonblank send replaces a draft, the old text, paste expansions and
-attachments are retained in local recall history (not persisted as a submitted
-prompt). The explicit payload is submitted by itself, without those old
-attachments or paste expansions. Sends wait in the input FIFO until any
-in-flight clipboard/attachment work settles, including failures, so the
-displaced draft is saved only after its pending attachments finish arriving.
-Native Send-button actions keep their existing behavior: they submit the
-current draft rather than an explicit payload.
+Explicit `PI_FORCE_IMAGE_PROTOCOL` choices, including `none`/`off`, take priority.
 
 ## 6. Inline images and memory
 
@@ -486,7 +380,7 @@ image environment settings.
 A Kitty transmit carries either the PNG as chunked base64 (`t=d`) or the
 canonical path of a file holding it (`t=f`, one command of a few hundred
 bytes). File transfer needs two things: the host installed blob files
-(`setBlobFiles` in `@oh-my-pi/pi-tui/native/blobs`; the coding agent backs
+(`setBlobFiles` in `@oh-my-pi/pi-tui/images/blobs`; the coding agent backs
 them with its content-addressed blob store, converted non-PNG images
 included), and the terminal answered OK to a startup `a=q` query naming a
 1×1 PNG from them, fenced by DA1 alongside the cursor probe (after Ghostty's

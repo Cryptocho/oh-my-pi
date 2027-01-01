@@ -130,9 +130,9 @@ export class SecretsMentionSource implements MentionSource {
 					insertText: token,
 					label: id,
 					description: detail,
-					nativeDetail: detail,
+
 					icon,
-					iconName: "lock",
+
 					secretAtom: { type: "secret", id, ...(n !== undefined ? { ephemeral: true, n } : {}) },
 					pickerItem: { id: `secret:${id}`, label: id, detail, icon: "lock", mono: true },
 				});

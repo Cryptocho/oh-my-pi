@@ -1,5 +1,5 @@
 /**
- * The keys terminal widgets answer to, by action. pi-tui ships the native
+ * The keys terminal widgets answer to, by action. pi-tui ships the built-in
  * defaults; a program that lets users rebind keys replaces them with
  * {@link setWidgetKeymap} (at startup and whenever its bindings reload), and
  * every widget (picker, prefs, menu, buttons, editor/input fields) reads its
@@ -13,7 +13,7 @@
  */
 import type { KeyEvent } from "../events";
 
-/** Every rebindable widget action and its native keys. */
+/** Every rebindable widget action and its default keys. */
 export const DEFAULT_WIDGET_KEYMAP = {
 	/** Move a list's selection (picker, prefs, menu) one row up. */
 	"select.up": ["up"],

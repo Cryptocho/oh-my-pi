@@ -3,7 +3,7 @@
  * The error banner over the composer: the headline, `Details`/`Less` (unfold the whole message in place) when it
  * has more to show, `Dismiss` when dismissable, and recovery buttons. The terminal draws a red-ruled block.
  */
-import { type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import { actionRef, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import "../../styles/panels/error-banner";
@@ -57,28 +57,18 @@ export function ErrorBanner(props: ErrorBannerProps): JSXNode {
 		</row>
 	);
 	if (!actions?.length) return banner;
-	const controls = actions.map(action => (
-		<button
-			key={action.label}
-			text={action.label}
-			actions={{ click: "run" }}
-			onAction={act => {
-				if (act === "run") action.run();
-			}}
-		/>
+	const controls = actions.map((action, index) => (
+		<ActionButton key={action.label} id={`recover=${index}`} label={action.label} />
 	));
 	return (
-		<col>
+		<col
+			onAction={(act, event) => {
+				const { name, ref } = actionRef(act, event.value);
+				if (name === "recover") actions[Number(ref)]?.run();
+			}}
+		>
 			{banner}
-			{() =>
-				nativeRendering() ? (
-					<row gap="sm" wrap>
-						{controls}
-					</row>
-				) : (
-					<col>{controls}</col>
-				)
-			}
+			<col>{controls}</col>
 		</col>
 	);
 }

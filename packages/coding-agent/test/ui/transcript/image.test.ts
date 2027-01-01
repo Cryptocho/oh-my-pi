@@ -1,20 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import {
-	createRoot,
-	isUiNode,
-	nativeRendering,
-	setNativeRenderingForTest,
-	signal,
-	type UiNode,
-} from "@oh-my-pi/pi-tui";
+import { createRoot, isUiNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { blobId, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { blobId, getBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { bindEffects } from "../../../src/config/registry";
 import { Settings } from "../../../src/config/settings";
 import { cfgTuiMaxInlineImageColumns, cfgTuiMaxInlineImageRows } from "../../../src/modes/settings";
@@ -42,7 +34,6 @@ const caps: TerminalCapabilities = {
 	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
-	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
 	italics: true,
@@ -50,11 +41,8 @@ const caps: TerminalCapabilities = {
 };
 
 const cleanups: Array<() => void> = [];
-let restoreNative: boolean | undefined;
 afterEach(() => {
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
-	if (restoreNative !== undefined) setNativeRenderingForTest(restoreNative);
-	restoreNative = undefined;
 });
 
 /** Settings bound to the image effects, with inline caps following `viewport`; `caps` overrides the column/row caps. */
@@ -81,11 +69,6 @@ function mount(build: () => unknown): UiNode {
 		if (!isUiNode(node)) throw new Error("expected a UI node");
 		return node;
 	});
-}
-
-function nativeRenderingOn(): void {
-	restoreNative = nativeRendering();
-	setNativeRenderingForTest(true);
 }
 
 async function largeImage() {
@@ -134,20 +117,6 @@ test("reading image header dimensions does not register pixel bytes", () => {
 	const bytes = Buffer.from(RED_PNG, "base64");
 	const id = blobId(bytes);
 	expect(imageDimensions({ data: RED_PNG, mimeType: "image/png" })).toMatchObject({ width: 1, height: 1 });
-	expect(getBlob(id)).toBeUndefined();
-});
-
-test("native hidden exec images do not register terminal-only pixel blobs", () => {
-	nativeRenderingOn();
-	const id = blobId(Buffer.from(RED_PNG, "base64"));
-	const node = mount(() => {
-		const run = new ExecRun({ kind: "bash", source: "echo image" });
-		run.setComplete(0, false, { images: [{ data: RED_PNG, mimeType: "image/png" }], showImages: false });
-		return ExecRunBlock({ run });
-	});
-	const props = node.props() as { term?: { imageBlobs?: readonly string[]; images?: readonly string[] } };
-	expect(props.term?.imageBlobs).toEqual([]);
-	expect(props.term?.images).toEqual([]);
 	expect(getBlob(id)).toBeUndefined();
 });
 
@@ -210,13 +179,11 @@ test("a read picture draws once beneath the details card and only while images a
 	expect(hidden).toContain("Picture detail");
 	expect(hidden).not.toContain("File=inline=1;");
 });
-
 test("a read picture registers bytes only when its image props are first consumed", () => {
 	const bytes = Buffer.from(RED_PNG, "base64");
 	const id = blobId(bytes);
 	const node = readBlock("/tmp/read.png", {
 		content: [{ type: "image", data: RED_PNG, mimeType: "image/png" }],
-		details: { mediaPath: "/tmp/read.png" },
 	});
 	const findImage = (root: UiNode): UiNode | undefined => {
 		if (root.kind === "image") return root;
@@ -280,45 +247,4 @@ test("a bash run paints a capped picture or its placeholder according to the ter
 	const hidden = rows().join("\n");
 	expect(hidden).toContain("[Image: [image/png] 1200x600]");
 	expect(hidden).not.toContain("File=inline=1;");
-});
-
-test("a native file preview has a height limit but its fallback blob has no max box", () => {
-	const settings = sizingSettings(() => 50, { columns: 40, rows: 10 });
-	nativeRenderingOn();
-	const path = "/tmp/read.png";
-	const node = readBlock(path, {
-		content: [{ type: "image", mimeType: "image/png", data: RED_PNG }],
-		details: { mediaPath: path },
-	});
-	const env = staticEnvironment(currentTheme());
-	const media = (h: string) => ({ c: [expect.objectContaining({ k: "media", p: { max: { h }, path } })] });
-	expect(describeTree(node, env)).toMatchObject(media("10lines"));
-	cfgTuiMaxInlineImageRows.override(settings, 0);
-	expect(describeTree(node, env)).toMatchObject(media("30lines"));
-
-	setNativeRenderingForTest(false);
-	const [image] = node.children();
-	if (!image) throw new Error("expected a fallback image");
-	expect(describeTree(image, env)).toEqual({
-		k: "image",
-		p: { role: "omp.tool.read.image", alt: expect.any(String), blob: expect.any(String), w: 1, h: 1 },
-	});
-});
-
-test("a native read puts the capped non-image file preview before its content and footer", () => {
-	sizingSettings(() => 50, { rows: 12 });
-	nativeRenderingOn();
-	const path = "/tmp/report.pdf";
-	const node = readBlock(path, {
-		content: [{ type: "text", text: "Extracted page" }],
-		details: { mediaPath: path, resolvedPath: path },
-	});
-	expect(node.children().map(child => child.kind)).toEqual(["media", "code", "text"]);
-	expect(describeTree(node.children()[0]!, staticEnvironment(currentTheme()))).toEqual({
-		k: "media",
-		key: "media",
-		p: { path, max: { h: "12lines" } },
-	});
-	setNativeRenderingForTest(false);
-	expect(node.children().map(child => child.kind)).toEqual(["code", "text"]);
 });

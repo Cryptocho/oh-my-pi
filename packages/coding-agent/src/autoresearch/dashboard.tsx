@@ -6,11 +6,10 @@
  * `updateWidget` replaces the widget, and {@link DashboardController.requestRender}
  * redraws an open sheet.
  */
-import { nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import { signal } from "@oh-my-pi/pi-tui";
 import type { ExtensionUIContext } from "../extensibility/extensions";
-import { AutoresearchSheet, AutoresearchWidget, autoresearchSheet } from "../ui/apps/autoresearch/dashboard";
+import { AutoresearchSheet, AutoresearchWidget } from "../ui/apps/autoresearch/dashboard";
 import { type AutoresearchDashboardRuntime, shouldShowDashboard } from "../ui/apps/autoresearch/model";
-import { sheetView } from "../ui/overlays/sheet";
 
 const WIDGET_KEY = "autoresearch";
 
@@ -50,17 +49,14 @@ export function createDashboardController(): DashboardController {
 		async showOverlay(ctx, runtime) {
 			if (!ctx.hasUI || !shouldShowDashboard(runtime)) return;
 			await ctx.ui.custom<void>(
-				(ui, _theme, _keybindings, done) =>
-					sheetView(
-						nativeRendering(),
-						autoresearchSheet(runtime, revision),
-						<AutoresearchSheet
-							runtime={runtime}
-							terminalRows={ui.size().rows}
-							revision={revision}
-							onClose={() => done(undefined)}
-						/>,
-					),
+				(ui, _theme, _keybindings, done) => (
+					<AutoresearchSheet
+						runtime={runtime}
+						terminalRows={ui.size().rows}
+						revision={revision}
+						onClose={() => done(undefined)}
+					/>
+				),
 				{ overlay: true },
 			);
 		},

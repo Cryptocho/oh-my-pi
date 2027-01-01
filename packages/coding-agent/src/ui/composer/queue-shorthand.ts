@@ -1,12 +1,10 @@
 /**
  * The yield-queue shorthand (`->` / `=>`, see `parseQueueShorthand`) in the
  * composer. In the terminal, completing a bare prefix opens the body on the
- * next line and the prefix's line draws as a dim `Queueing ➤` header; a Tern
- * terminal keeps the body on the prefix's line and dims the prefix. Each
+ * next line and the prefix's line draws as a dim `Queueing ➤` header. Each
  * marker of a sequential list body (`1.`, `b)`) takes the accent, so the
  * separate follow-ups it queues stay visible while composing.
  */
-import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { isBareQueuePrefix, queueShorthandMarks } from "../../modes/view-model/prompt/queue-input";
 import type { Composer, ComposerDecoration } from "./composer";
 
@@ -24,7 +22,7 @@ export function attachQueueShorthand(composer: Composer, icon: () => string): ()
 		// An edit leaving just the prefix (typing its second character, deleting the body's line
 		// break) opens the body beneath it, keeping the header's line to the prefix.
 		composer.addEditListener((_edit, field) => {
-			if (nativeRendering() || field.cursor() !== 2 || !isBareQueuePrefix(field.text())) return;
+			if (field.cursor() !== 2 || !isBareQueuePrefix(field.text())) return;
 			field.insertText("\n");
 		}),
 	];

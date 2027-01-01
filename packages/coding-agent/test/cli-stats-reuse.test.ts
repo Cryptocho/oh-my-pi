@@ -32,9 +32,7 @@ const defaultPortIsFree = canBindDefaultPort();
 
 function isolatedEnv(home: string): Record<string, string | undefined> {
 	const desktopKeys = new Set(["BROWSER", "DISPLAY", "WAYLAND_DISPLAY", "TERM_PROGRAM", "WT_SESSION"]);
-	const env = Object.fromEntries(
-		Object.entries(process.env).filter(([key]) => !key.startsWith("TERN_") && !desktopKeys.has(key)),
-	);
+	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !desktopKeys.has(key)));
 	return {
 		...env,
 		HOME: home,
@@ -123,8 +121,7 @@ it.skipIf(process.platform === "win32")(
 		});
 		try {
 			const home = tempDir.path();
-			// TERN_* would open the real pane instead of the PATH stub.
-			const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("TERN_")));
+			const env = { ...process.env };
 			const { exitCode, stdout, stderr } = await runBun([cliEntry, "stats", "--port", String(existing.port)], home, {
 				...env,
 				HOME: home,

@@ -2,8 +2,6 @@
 import { expect, test } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { reportSheetView } from "../../../../src/modes/controllers/command-views";
-import { nativeShell } from "../../../helpers/native-shell";
 import type { ContextViewData } from "../../../../src/session/context-view-model";
 import { ContextViewer, ContextViewerModel } from "../../../../src/ui/overlays/panels/context-viewer";
 import { type Driver, panelSuite } from "./harness";
@@ -88,27 +86,6 @@ const viewer = () =>
 		() => 24,
 		() => {},
 	);
-
-test("activating a category and an entry in the shell opens it; arrow and page keys scroll it natively", async () => {
-	await using ui = await nativeShell();
-	ui.send({ ev: "features", features: ["aside", "settle", "scroll"] });
-	const model = viewer();
-	// As `/context` shows it: a focused sheet taking the viewer's keys.
-	ui.shell.overlays.show(
-		() => reportSheetView(<ContextViewer model={model} />, { page: false, onKey: key => model.key(key.id) }),
-		{ focus: root => root },
-	);
-	const sf = ui.sf;
-	ui.send({ ev: "activate", sf, id: ui.node("list", "categories").id, item: ui.node("item", "tool-output").id });
-	expect(model.state).toBe("category");
-	ui.send({ ev: "action", sf, id: ui.node("col", "result%2F1").id, act: "open-entry" });
-	expect(model.state).toBe("entry");
-	expect(model.entry?.label).toBe("bash result ünïcödé");
-	for (const key of ["\x1b[B", "\x1b[B", "\x1b[6~", "\x1b[A", "\x1b[5~"]) ui.type(key);
-	const scrolls = ui.scrolls();
-	expect(scrolls.map(([, by]) => by)).toEqual(["line-down", "line-down", "page-down", "line-up", "page-up"]);
-	expect(new Set(scrolls.map(([id]) => id)).size).toBe(1);
-});
 
 test("arrow and page keys scroll an open entry's full content in a terminal", () => {
 	const model = viewer();

@@ -5,19 +5,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createRoot } from "@oh-my-pi/pi-tui";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { useModeHarness } from "./helpers/tcodingagen19";
-
-/** A node as the native backend describes it. */
-interface NativeNode {
-	readonly p?: Readonly<Record<string, unknown>>;
-	readonly c?: readonly NativeNode[];
-}
-
-const nodes = (root: NativeNode): NativeNode[] => [root, ...(root.c ?? []).flatMap(nodes)];
 
 const FORM = `<form><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>`;
 
@@ -28,46 +16,7 @@ describe("composer under a waiting ask", () => {
 	});
 
 	beforeEach(async () => {
-		vi.spyOn(h.mode.shell, "native").mockImplementation(() => true);
 		await h.mode.init({ suppressWelcomeIntro: true });
-	});
-
-	/** The composer's parts the host receives, by role. */
-	function composerRoles(): Map<unknown, NativeNode> {
-		const tree = createRoot(dispose => {
-			try {
-				return describeTree(h.mode.composer.node, staticEnvironment(currentTheme()), 100) as NativeNode;
-			} finally {
-				dispose();
-			}
-		});
-		return new Map(nodes(tree).map(node => [node.p?.role, node]));
-	}
-	const shows = (role: string) => composerRoles().has(role);
-
-	it("reads Skip & send only while the draft would skip the ask", async () => {
-		const abort = new AbortController();
-		const form = h.mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
-		if (!form) throw new Error("the interactive mode offers no form dialog");
-
-		// The ask alone: an empty draft sends nothing, so Send stays Send.
-		expect([shows("omp.composer.skip"), shows("omp.composer.send")]).toEqual([false, true]);
-
-		h.mode.composer.setText("never mind, just ship it");
-		const skipping = composerRoles();
-		expect(skipping.get("omp.composer.skip")?.p).toMatchObject({ text: "Skip & send", actions: { click: "submit" } });
-		expect(skipping.has("omp.composer.send")).toBe(false);
-
-		// A command is not a message to the agent: it skips nothing.
-		h.mode.composer.setText("/model");
-		expect(shows("omp.composer.skip")).toBe(false);
-
-		// The ask gone, a draft is a plain message again.
-		h.mode.composer.setText("ship it");
-		expect(shows("omp.composer.skip")).toBe(true);
-		abort.abort();
-		await form;
-		expect([shows("omp.composer.skip"), shows("omp.composer.send")]).toEqual([false, true]);
 	});
 
 	// The `ask` tool shows the HTML form; extensions' `ui.askDialog` shows the rich ask dialog.

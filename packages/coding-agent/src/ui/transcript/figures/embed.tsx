@@ -3,31 +3,17 @@
  * Embeds of a reply's HTML: `<img src alt width height>` and `<iframe src>`.
  *
  * An image's file is loaded (a path from the session's working directory, a
- * `data:` URL or an `http(s)` URL) into an `image` node: natively its bytes
- * as a blob (an SVG too, which the host draws as a vector, sharp at any
- * zoom), for the terminal a raster (an SVG drawn as a figure). Natively a
- * frame is a `web` node; for the terminal its page is captured as a still
+ * `data:` URL or an `http(s)` URL) and drawn as a terminal image; SVGs are
+ * rasterized to fit the terminal. A frame's page is captured as a still
  * through the host. Until then, or when that fails, the embed is a one-row
- * note naming it (with why it is not shown where the terminal draws images).
- * With images off nothing is loaded.
+ * note naming it. With images off nothing is loaded.
  *
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.embed`).
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import {
-	computed,
-	effect,
-	type JSXNode,
-	nativeRendering,
-	nativeSupports,
-	onCleanup,
-	type Reactive,
-	read,
-	signal,
-	untrack,
-} from "@oh-my-pi/pi-tui";
-import { getBlob, registerManagedBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { computed, effect, type JSXNode, onCleanup, type Reactive, read, signal, untrack } from "@oh-my-pi/pi-tui";
+import { registerManagedBlob, retainBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { holdSettle } from "../../shell/transcript";
@@ -95,7 +81,7 @@ export function embedLabel(embed: Embed): string {
 
 /** Terminal facts of an embed. */
 export type EmbedTerm = {
-	/** The terminal draws a visit link for a page, even without a live native web node. */
+	/** A frame's terminal visit link. */
 	readonly page?: boolean;
 	readonly label: string;
 	/** Why it is not shown (`couldn't load: …`). */
@@ -178,8 +164,6 @@ export function EmbedFigure(
 	const loaded = signal<Loaded>({ status: "idle" });
 	const svg = new SvgRaster(props);
 	let releaseLoaded: () => void = () => {};
-	let registeredSvgSource: string | undefined;
-	let registeredSvgBlob: string | undefined;
 	const setLoaded = (next: Loaded): void => {
 		const blob = next.status === "image" ? next.raster.blob : undefined;
 		const previous = releaseLoaded;
@@ -192,13 +176,6 @@ export function EmbedFigure(
 		releaseLoaded = () => {};
 		release();
 	});
-	const nativeSvgBlob = (source: string): string => {
-		if (registeredSvgSource !== source || !registeredSvgBlob || !getBlob(registeredSvgBlob)) {
-			registeredSvgSource = source;
-			registeredSvgBlob = registerManagedBlob(Buffer.from(source, "utf8"), "image/svg+xml");
-		}
-		return registeredSvgBlob;
-	};
 	const link = computed(() => {
 		const embed = read(props.embed);
 		return embed && embedLink(embed.src, props.host?.cwd() ?? process.cwd());
@@ -208,7 +185,7 @@ export function EmbedFigure(
 	effect(() => {
 		const embed = read(props.embed);
 		const show = read(props.showImages);
-		if (!embed || !show || (embed.kind === "iframe" && nativeRendering())) {
+		if (!embed || !show) {
 			setLoaded({ status: "idle" });
 			return;
 		}
@@ -254,10 +231,9 @@ export function EmbedFigure(
 			);
 		});
 	});
-	// Only the terminal needs an SVG's raster: a native host draws the SVG itself.
 	effect(() => {
 		const state = loaded();
-		if (state.status === "svg" && !nativeRendering()) untrack(() => svg.update(state.source, true));
+		if (state.status === "svg") untrack(() => svg.update(state.source, true));
 	});
 	// The room follows the terminal's height without building the node again.
 	const sized = (term: EmbedTerm) => (): EmbedTerm => {
@@ -270,15 +246,8 @@ export function EmbedFigure(
 		const state = loaded();
 		const label = embedLabel(embed);
 		const target = link();
-		const page = embed.kind === "iframe" ? url() : undefined;
-		const web = page !== undefined && read(props.showImages) && nativeSupports("web");
-		const native = state.status === "svg" && nativeRendering();
-		const vector = state.status === "svg" && !native ? svg.state() : undefined;
+		const vector = state.status === "svg" ? svg.state() : undefined;
 		const raster = state.status === "image" ? state.raster : vector?.status === "ready" ? vector.raster : undefined;
-		// A native SVG sizes itself from its own markup.
-		const shown: { blob: Reactive<string>; w?: number; h?: number } | undefined = native
-			? { blob: () => nativeSvgBlob(state.source) }
-			: raster;
 		const error =
 			state.status === "failed" ? state.error : vector?.status === "failed" ? "couldn't draw the SVG" : undefined;
 		const max =
@@ -299,26 +268,16 @@ export function EmbedFigure(
 					...(raster ? { still: raster } : {}),
 					...(target ? { link: target } : {}),
 				};
-				return web ? (
-					<web
-						key={props.nodeKey}
-						role="omp.embed"
-						url={page}
-						title={embed.label.trim() || undefined}
-						term={sized(term)}
-					/>
-				) : (
-					<text key={props.nodeKey} role="omp.embed" text={label} term={sized(term)} />
-				);
+				return <text key={props.nodeKey} role="omp.embed" text={label} term={sized(term)} />;
 			}
 			const term: EmbedTerm = { label, ...(error ? { error } : {}), ...(target ? { link: target } : {}) };
 			return (
 				<image
 					key={props.nodeKey}
 					role="omp.embed"
-					blob={shown?.blob}
-					w={shown?.w}
-					h={shown?.h}
+					blob={raster?.blob}
+					w={raster?.w}
+					h={raster?.h}
 					alt={label}
 					max={max}
 					term={sized(term)}

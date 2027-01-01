@@ -10,9 +10,9 @@
  * held much longer and never leak as typed text.
  *
  * Also handled here because they need the raw read boundaries:
- * - bracketed paste, delivered whole, with TSP messages routed out of it,
- *   win32-input-mode records turned back into the characters they type, a
- *   byte cap and an inactivity watchdog for a lost end marker;
+ * - bracketed paste, delivered whole, with win32-input-mode records turned
+ *   back into the characters they type, a byte cap and an inactivity
+ *   watchdog for a lost end marker;
  * - unbracketed multi-line bursts (two line breaks with text after them,
  *   gathered for `burstTimeout` from the first break) coalesced into one
  *   paste unless the event loop was stalled (then they are typed keys);
@@ -24,7 +24,6 @@
  *   tail still arrives within `stringDormantMs`.
  */
 import { type Clock, systemClock } from "./clock";
-import { TSP_OPENERS } from "./tsp";
 import { isWin32RecordHead, readWin32PasteRecord } from "./win32";
 
 export interface TokenSink {
@@ -95,8 +94,6 @@ const LONE: Match = { kind: "lone" };
 function replyLike(head: string): "yes" | "maybe" | "no" {
 	const intro = head[1];
 	const body = head.slice(2);
-	if (TSP_OPENERS.some(opener => head.startsWith(opener))) return "yes";
-	if (TSP_OPENERS.some(opener => opener.startsWith(head))) return "maybe";
 	if (intro === "]") {
 		if (/^\d+;/.test(body)) return "yes";
 		return /^\d*$/.test(body) ? "maybe" : "no";
@@ -113,24 +110,17 @@ function replyLike(head: string): "yes" | "maybe" | "no" {
 	return "no";
 }
 
-/** A late TSP tail can contain spaces and end in the same read as real typing. */
-function closesTspString(data: string, head: string): boolean {
-	if (!TSP_OPENERS.some(opener => head.startsWith(opener))) return false;
-	if (head.endsWith(ESC)) return data.startsWith("\\");
-	return /^[^\x00-\x1f\x7f]*(?:\x1b\\|\x07)/.test(data);
-}
-
 /**
  * A read that cannot continue a pending string payload: a key arrived instead.
  * A new escape sequence always interrupts; a control key does too (DCS
  * replies may carry CR/LF format effectors, so those only after a stall); a
- * space only after a stall, since replies (XTVERSION, TSP JSON) contain spaces.
+ * space only after a stall, since replies may contain spaces.
  */
 function interruptsString(data: string, head: string, stalled: boolean): boolean {
 	const code = data.charCodeAt(0);
 	if (code === 0x1b) return data.length > 1 && data[1] !== "\\";
 	if (code === 0x07) return false;
-	if (code === 0x20) return stalled && !closesTspString(data, head);
+	if (code === 0x20) return stalled;
 	if (code === 0x0d || code === 0x0a) return stalled || head[1] !== "P";
 	return code < 0x20 || code === 0x7f;
 }
@@ -178,7 +168,7 @@ interface StringTracking {
 interface PasteState {
 	readonly chunks: string[];
 	bytes: number;
-	/** A trailing head that may be the end marker or a TSP message. */
+	/** A trailing head that may be the end marker or a win32 input record. */
 	pending: string;
 }
 
@@ -279,7 +269,7 @@ export class InputTokenizer {
 		if (this.#dormant) {
 			const dormant = this.#dormant;
 			this.#dormant = null;
-			if (now <= dormant.until && (closesTspString(data, dormant.head) || continuesString(data))) {
+			if (now <= dormant.until && continuesString(data)) {
 				this.#buf = dormant.head;
 				this.#hint = 0;
 				this.#str = { lastRead: now, suspects: [], resumed: true };
@@ -449,8 +439,7 @@ export class InputTokenizer {
 		/** An Enter was delivered in this pass: the next key waits a turn (see {@link #pause}). */
 		let entered = false;
 		while (i < n) {
-			// The terminal's own messages (frame acks) are no keys: they pass, the wait starts at the next key.
-			if (entered && !TSP_OPENERS.some(opener => buf.startsWith(opener, i))) {
+			if (entered) {
 				if (this.#pause()) break;
 				entered = false;
 			}
@@ -768,11 +757,8 @@ export class InputTokenizer {
 		this.#cancelPasteWatchdog = this.#clock.schedule(this.#pasteTimeout, () => {
 			this.#cancelPasteWatchdog = null;
 			this.#endPaste("");
-			// A lost end marker must not swallow the keys typed after it; an open terminal message stays on the report path.
-			const held = TSP_OPENERS.some(prefix => this.#dropTail.startsWith(prefix)) ? this.#dropTail : "";
 			this.#pasteDrop = false;
 			this.#dropTail = "";
-			if (held) this.#append(held);
 		});
 	}
 
@@ -793,41 +779,16 @@ export class InputTokenizer {
 				this.#endDrop(text.slice(k + PASTE_END.length));
 				return;
 			}
-			const opener = TSP_OPENERS.find(prefix => text.startsWith(prefix, k));
-			if (opener) {
-				// A terminal message keeps flowing during a drop; an end marker inside it still ends the paste.
-				const stringEnd = this.#stringEnd(text, k + opener.length);
-				const marker = text.indexOf(PASTE_END, k);
-				if (marker >= 0 && (stringEnd < 0 || marker < stringEnd)) {
-					this.#endDrop(text.slice(marker + PASTE_END.length));
-					return;
-				}
-				if (stringEnd < 0) {
-					// Bounded like the normal path: a head past maxString is torn protocol data, so it is dropped, not held.
-					// Only a partial end marker at its tail can still end the drop, so that tail is kept.
-					if (text.length - k > this.#maxString) {
-						const tail = text.slice(text.lastIndexOf(ESC));
-						this.#dropTail = PASTE_END.startsWith(tail) ? tail : "";
-						body = true;
-						break;
-					}
-					this.#dropTail = text.slice(k);
-					break;
-				}
-				this.#emitSequence(text.slice(k, stringEnd));
-				i = stringEnd;
-				continue;
-			}
-			// Hold a partial end marker or terminal-message opener until the next read decides it.
+			// Hold a partial end marker until the next read decides it.
 			const tail = text.slice(k);
-			if (PASTE_END.startsWith(tail) || TSP_OPENERS.some(prefix => prefix.startsWith(tail))) {
+			if (PASTE_END.startsWith(tail)) {
 				this.#dropTail = tail;
 				break;
 			}
 			body = true;
 			i = k + 1;
 		}
-		// Only discarded body bytes extend the lost-marker watchdog; terminal messages do not.
+		// Only discarded body bytes extend the lost-marker watchdog.
 		if (body) this.#armPasteWatchdog();
 	}
 
@@ -867,24 +828,6 @@ export class InputTokenizer {
 				i = k + PASTE_START.length;
 				continue;
 			}
-			const opener = TSP_OPENERS.find(prefix => text.startsWith(prefix, k));
-			if (opener) {
-				// Terminal messages keep flowing while a paste is open; route them out of its content.
-				const end = this.#stringEnd(text, k + opener.length);
-				// An end marker inside a terminal message still ends the paste, as it does in a drop.
-				const marker = text.indexOf(PASTE_END, k);
-				if (marker >= 0 && (end < 0 || marker < end)) {
-					this.#endPaste(text.slice(marker + PASTE_END.length));
-					return;
-				}
-				if (end < 0) {
-					paste.pending = text.slice(k);
-					break;
-				}
-				this.#emitSequence(text.slice(k, end));
-				i = end;
-				continue;
-			}
 			const record = this.win32 ? readWin32PasteRecord(text, k) : null;
 			if (record) {
 				if (record.text) {
@@ -897,7 +840,7 @@ export class InputTokenizer {
 			}
 			const tail = text.slice(k);
 			if (
-				[PASTE_END, PASTE_START, ...TSP_OPENERS].some(prefix => prefix.startsWith(tail)) ||
+				[PASTE_END, PASTE_START].some(prefix => prefix.startsWith(tail)) ||
 				(this.win32 && isWin32RecordHead(tail))
 			) {
 				paste.pending = tail;
@@ -907,7 +850,7 @@ export class InputTokenizer {
 			i = k + 1;
 		}
 		if (paste.bytes > this.#pasteByteLimit) {
-			// What the paste held open at the cap (a partial end marker or TSP head) is searched by the drop.
+			// What the paste held open at the cap (a partial end marker or win32 record) is searched by the drop.
 			const open = paste.pending;
 			paste.pending = "";
 			this.#pasteDrop = true;
@@ -925,13 +868,6 @@ export class InputTokenizer {
 		if (grew) this.#armPasteWatchdog();
 	}
 
-	#stringEnd(text: string, from: number): number {
-		const bel = text.indexOf("\x07", from);
-		const st = text.indexOf("\x1b\\", from);
-		if (bel >= 0 && (st < 0 || bel < st)) return bel + 1;
-		return st < 0 ? -1 : st + 2;
-	}
-
 	#endPaste(rest: string): void {
 		const paste = this.#paste;
 		if (!paste) return;
@@ -939,9 +875,6 @@ export class InputTokenizer {
 		this.#cancelPasteWatchdog?.();
 		this.#cancelPasteWatchdog = null;
 		this.#sink.paste(paste.chunks.join(""));
-		// An unfinished TSP message stays on the report path; a partial end marker is dropped.
-		const pending = TSP_OPENERS.some(prefix => paste.pending.startsWith(prefix)) ? paste.pending : "";
-		const after = pending + rest;
-		if (after) this.#append(after);
+		if (rest) this.#append(rest);
 	}
 }

@@ -44,7 +44,6 @@ describe("browser open during first-use Chromium download", () => {
 				settings: Settings.isolated({
 					"browser.webkit": false,
 					"browser.cmux": false,
-					"browser.tern": false,
 				}),
 				getEvalSessionId: () => "browser-download-regression",
 				getEvalPreludes: () => [prelude],

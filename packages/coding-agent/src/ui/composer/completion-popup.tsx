@@ -21,14 +21,12 @@ export interface CompletionPopupProps {
 	readonly selected: number;
 	/** The typed part a label starts with, lowercased: marked on the rows. */
 	readonly mark: string;
-	/** Keypath of the field the popup hangs under, from the popup's parent. */
-	readonly caret: string;
 	readonly maxLines: number;
 	readonly term: PopupTerm;
 	/** A click on a row: complete it, as Tab does. */
 	onPick(index: number): void;
 	/**
-	 * A row activated (a double click; Tern's phone strip sends it for a tap): Enter on that row,
+	 * A row activated (a double click): Enter on that row,
 	 * which runs a command. Without it activating picks.
 	 */
 	onRun?(index: number): void;
@@ -45,7 +43,7 @@ export function CompletionPopup(props: CompletionPopupProps): JSXNode {
 		if (index !== -1) (props.onRun ?? props.onPick)(index);
 	};
 	return (
-		<overlay key="complete" role="omp.autocomplete" anchor={{ caret: props.caret }} term={props.term}>
+		<overlay key="complete" role="omp.autocomplete" term={props.term}>
 			<col role="omp.select">
 				<list
 					key="list"
@@ -59,8 +57,7 @@ export function CompletionPopup(props: CompletionPopupProps): JSXNode {
 						const rowLabel = item.label ?? item.value;
 						const label = plainLine(rowLabel);
 						const glyph = item.icon && plainLine(item.icon);
-						// The terminal look keeps the row as listed; Tern gets a live `Label: state`
-						// description split into the static detail and the state as the item's value.
+						// The terminal look keeps the row as listed.
 						const term: PopupItemTerm = {
 							...(glyph ? { glyph } : {}),
 							label: rowLabel,
@@ -69,19 +66,8 @@ export function CompletionPopup(props: CompletionPopupProps): JSXNode {
 						const marked = mark !== "" && label.toLowerCase().startsWith(mark) ? mark.length : 0;
 						const spans: TspSpan[] = marked === 0 ? [{ t: label }] : [{ s: "mark", t: label.slice(0, marked) }];
 						if (marked > 0 && marked < label.length) spans.push({ t: label.slice(marked) });
-						if (glyph && !item.iconName) spans.unshift({ s: "muted", t: `${glyph} ` });
-						const detail = plainLine(item.nativeDetail ?? item.description ?? "");
-						const state = item.state ? plainLine(item.state) : "";
-						return (
-							<item
-								key={item.value}
-								icon={item.iconName || undefined}
-								label={spans}
-								term={term}
-								detail={detail ? [{ s: "muted", t: detail }] : undefined}
-								value={state ? [{ s: "muted", t: state }] : undefined}
-							/>
-						);
+						if (glyph) spans.unshift({ s: "muted", t: `${glyph} ` });
+						return <item key={item.value} label={spans} term={term} />;
 					})}
 				</list>
 			</col>

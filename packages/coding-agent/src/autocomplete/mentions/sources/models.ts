@@ -158,10 +158,9 @@ function buildModelItem(
 		appendSpace: true,
 		label: canonicalSelector,
 		description: label,
-		nativeDetail: item.provider,
-		state: [ctx, price].filter(Boolean).join(" · ") || undefined,
+
 		icon: currentTheme().symbols.symbol("mention.model"),
-		iconName: "model",
+
 		pickerItem: {
 			id: `model:${canonicalSelector}`,
 			label: displayName,

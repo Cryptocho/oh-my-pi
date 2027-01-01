@@ -237,7 +237,6 @@ export class SessionFocusController {
 		const generation = ++this.#attachGeneration;
 		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
 		this.ctx.hud.jobs.inView.set(target === this.ctx.session);
-		this.ctx.hud.tangents.viewed.set(target === this.ctx.session ? undefined : this.#focusedAgentId);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
 			// Ahead of the view's own subscription: a start records its row before the view draws it.
@@ -389,7 +388,6 @@ export class SessionFocusController {
 		const resultTools = new Set<string>();
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
-			renew: true,
 			focus: true,
 			onCommit: context => {
 				for (const message of context.messages) {

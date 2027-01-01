@@ -15,7 +15,7 @@ import { createFakeHost, type FakeHost, type FakeHostMode, isProcessAlive } from
 // Ambient browser env of the developer's shell (and of an omp running the suite) must not pick the backend.
 // PI_TERMINAL_OWNER_PID is inherited from an interactive omp when the tests run from its bash tool.
 const ENV_KEYS =
-	"PI_BROWSER_WEBKIT PI_BROWSER_WEBKIT_PATH PI_BROWSER_RELAY PI_BROWSER_TERN PI_BROWSER_CMUX TERN_PANE_SOCKET TERN_PANE CMUX_SOCKET_PATH PI_TERMINAL_OWNER_PID".split(
+	"PI_BROWSER_WEBKIT PI_BROWSER_WEBKIT_PATH PI_BROWSER_RELAY PI_BROWSER_CMUX CMUX_SOCKET_PATH PI_TERMINAL_OWNER_PID".split(
 		" ",
 	);
 
@@ -88,12 +88,41 @@ function stubChromium() {
 }
 
 describe("browser.open on omp's WebKit host", () => {
+	it("preserves an explicit legacy own-browser choice even when the Chrome relay is enabled", async () => {
+		const host = await useFakeHost();
+		process.env.PI_BROWSER_RELAY = "1";
+		const text = await open(makeSession("session-own"), "wk-legacy-own", { app: { tern: false } });
+		expect(text).toStartWith('Opened tab "wk-legacy-own" on omp\'s headless WebKit browser');
+		expect((await host.requests()).filter(request => request.op === "open")).toHaveLength(1);
+	});
+
+	it("does not redirect a legacy own-browser request to Chrome in a relay-only session", async () => {
+		process.env.PI_BROWSER_RELAY = "only";
+		const acquire = spyOn(registry, "acquireBrowser");
+		await expect(open(makeSession("session-only"), "not-relay", { app: { tern: false } })).rejects.toThrow(
+			'app: "own" is unavailable',
+		);
+		expect(acquire).not.toHaveBeenCalled();
+	});
+
+	it.each([{ tern: true }, { unknown: true }])(
+		"rejects an unsupported explicit app object before opening",
+		async app => {
+			process.env.PI_BROWSER_RELAY = "only";
+			const acquire = spyOn(registry, "acquireBrowser");
+			await expect(open(makeSession("session-unknown"), "unsupported-selector", { app })).rejects.toThrow(
+				"Unsupported browser app option",
+			);
+			expect(acquire).not.toHaveBeenCalled();
+		},
+	);
+
 	it("opens each tab as one block of a single host and seeds its identity once, per session", async () => {
 		const host = await useFakeHost();
 		const sessionA = makeSession("session-a");
 		const text = await open(sessionA, "wk-a1");
 		expect(text).toStartWith('Opened tab "wk-a1" on omp\'s headless WebKit browser');
-		// The host reports its views as not shown; that is not the Tern "not on screen" situation.
+		// The host reports its views as not shown; they remain accessible through the headless browser.
 		expect(text).not.toContain("Not on screen");
 		await open(sessionA, "wk-a2");
 		await open(makeSession("session-b"), "wk-b");
@@ -131,7 +160,7 @@ describe("browser.open on omp's WebKit host", () => {
 		expect(text).toStartWith('Opened tab "wk-fallback" on omp\'s headless Chromium');
 		expect(text).toContain("opened Chromium instead");
 		expect(text).toContain(reason);
-		// The driver is shared with Tern; nothing a WebKit tab reports may call the backend Tern.
+		// The WebKit driver must report its own backend name.
 		expect(text).not.toContain("Tern");
 		expect(preflight).toHaveBeenCalledTimes(1);
 		// The unusable host is not left running behind the Chromium tab.
@@ -174,38 +203,23 @@ describe("browser.open on omp's WebKit host", () => {
 		const tab = supervisor.getTab("wk-product");
 		if (tab?.backend !== "webkit") throw new Error("expected a WebKit tab");
 
-		const refused = await tab.ternTab.setViewport({ width: 99_999, height: 600 }).catch((error: unknown) => error);
+		const refused = await tab.webkitTab.setViewport({ width: 99_999, height: 600 }).catch((error: unknown) => error);
 		expect(String(refused)).toContain("WebKit browser viewport failed (invalid): width is out of range");
-		const unsupported = await tab.ternTab.traceStart().catch((error: unknown) => error);
+		const unsupported = await tab.webkitTab.traceStart().catch((error: unknown) => error);
 		expect(String(unsupported)).toContain("tab.traceStart() is not supported on the WebKit browser backend");
-		const webmcp = await tab.ternTab.webmcpList().catch((error: unknown) => error);
+		const webmcp = await tab.webkitTab.webmcpList().catch((error: unknown) => error);
 		// The way out it names is this backend's own open option.
 		expect(String(webmcp)).toContain('app: "chromium"');
-		for (const message of [refused, unsupported, webmcp, await tab.ternTab.browser.version()]) {
+		for (const message of [refused, unsupported, webmcp, await tab.webkitTab.browser.version()]) {
 			expect(String(message)).not.toContain("Tern");
 		}
 	});
 
-	it("opens omp's WebKit browser when Tern, chosen automatically, cannot show one", async () => {
-		const host = await useFakeHost();
-		// A Tern pane whose daemon is gone.
-		process.env.TERN_PANE_SOCKET = `${host.dir}/no-tern.sock`;
-		process.env.TERN_PANE = "3";
-		const text = await open(makeSession("session-tern"), "wk-after-tern");
-		expect(text).toStartWith('Opened tab "wk-after-tern" on omp\'s headless WebKit browser');
-		expect(text).toContain("Tern cannot show a browser here");
-		expect(text).toContain("opened omp's WebKit browser instead");
-	});
-
-	it("goes on to Chromium when neither Tern nor the WebKit host can open the tab", async () => {
-		const host = await useFakeHost("exit-on-hello");
+	it("goes on to Chromium when the WebKit host cannot open the tab", async () => {
+		await useFakeHost("exit-on-hello");
 		stubChromium();
-		process.env.TERN_PANE_SOCKET = `${host.dir}/no-tern.sock`;
-		process.env.TERN_PANE = "3";
 		const text = await open(makeSession("session-chain"), "wk-chain");
 		expect(text).toStartWith('Opened tab "wk-chain" on omp\'s headless Chromium');
-		// Both notes say where the tab ended up, not where the first fallback meant to go.
-		expect(text).toMatch(/Tern cannot show a browser here \(.*\); opened Chromium instead/);
 		expect(text).toMatch(
 			/omp's WebKit browser could not take this open \(.*exited with code 3.*\); opened Chromium instead/,
 		);

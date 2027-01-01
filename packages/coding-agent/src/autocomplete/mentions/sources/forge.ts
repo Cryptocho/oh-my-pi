@@ -94,10 +94,9 @@ function buildIndexedItem(entry: ForgeIndexEntry, tier: MatchTier): MentionItem 
 		appendSpace: true,
 		label: `#${entry.number}`,
 		description: entry.title,
-		nativeDetail: entry.title,
-		state: [badge.text, author].filter(Boolean).join(" · "),
+
 		icon: glyph,
-		iconName,
+
 		pickerItem: {
 			id: `vcs:${url}`,
 			label: `#${entry.number}`,
@@ -124,9 +123,9 @@ function buildSyntheticItem(kind: "pr" | "issue", number: string, tier: MatchTie
 		appendSpace: true,
 		label,
 		description,
-		nativeDetail: description,
+
 		icon: forgeGlyph(kind),
-		iconName,
+
 		pickerItem: {
 			id: `vcs:${url}`,
 			label,

@@ -1,7 +1,7 @@
 /**
  * Downloads omp's WebKit engine, ABKit, from Stencil's build service (product `abkit`, its newest
  * {@link ABKIT_CHANNEL} build) into an engine directory, normally `~/.o2/lib/abkit`: when it holds no engine, and to
- * update an older one, checked once per process. An engine another app manages (Tern) or a local build is left as is.
+ * update an older one, checked once per process. An engine another app manages or a local build is left as is.
  *
  * The archive is checked against the answer's size and SHA-256 while it streams, unpacked beside the engine directory,
  * and must hold the engine as `abkit/` with its host executable. Its version is recorded in {@link ENGINE_VERSION_FILE}
@@ -190,7 +190,7 @@ async function install(engineDir: string, options: InstallWebKitEngineOptions): 
 /** {@link install}'s work, under the install lock. */
 async function installLocked(engineDir: string, options: InstallWebKitEngineOptions): Promise<string> {
 	const versionsDir = `${engineDir}-versions`;
-	// An app may have taken it over while this one waited for the lock: that app updates it.
+	// Another app may have taken it over while this one waited for the lock; let that app update it.
 	const installed = hostExecutableAt(engineDir, process.platform);
 	if (installed !== null && (await managedInstallName(engineDir)) !== undefined) return installed;
 	const version = installed === null ? undefined : await engineVersion(engineDir);

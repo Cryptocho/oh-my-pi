@@ -43,7 +43,7 @@ const NAMESPACE_DETAILS: Readonly<Record<MentionNamespace, string>> = {
 	s: "Tag a saved secret",
 };
 
-/** Universal right-aligned fact columns shared by all mention categories in Tern. */
+/** Universal right-aligned fact columns shared by mention categories. */
 export const MENTION_PICKER_COLUMNS: readonly TspPickerColumn[] = [
 	{ id: "meta", format: "dim", priority: 1, min: 4 },
 	{ id: "right", format: "text", priority: 2, min: 6 },
@@ -78,9 +78,9 @@ function makeNamespaceShortcutItem(scope: MentionScopeDef, namespace: MentionNam
 		isNamespaceShortcut: true,
 		label: scope.label,
 		description: detail,
-		nativeDetail: detail,
+
 		icon: currentTheme().symbols.symbol(scope.symbol),
-		iconName: scope.icon,
+
 		pickerItem: {
 			id: `ns:${scope.category}`,
 			label: scope.label,
@@ -96,7 +96,7 @@ function shownCount(total: number): number | undefined {
 	return total > 0 && total <= 99 ? total : undefined;
 }
 
-/** Arbitrate results across all mention sources into display items + Tern palette metadata. */
+/** Arbitrate results across all mention sources into display items + palette metadata. */
 export function arbitrateMentions(
 	query: MentionQuery,
 	results: readonly MentionSourceResult[],

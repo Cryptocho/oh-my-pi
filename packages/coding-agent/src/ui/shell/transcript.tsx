@@ -3,9 +3,8 @@
  * The transcript: the main region's blocks, in order.
  *
  * Each block is one owned node (see {@link ViewList}). Settling a block
- * tells the renderer it is final: a plain terminal may then move its rows
- * into scrollback, where they can no longer change; Tern drops its retained
- * description. Changing or removing a block whose rows already reached
+ * tells the renderer it may move its final rows into scrollback, where they
+ * can no longer change. Changing or removing a block whose rows already reached
  * scrollback needs a history replay, which {@link Transcript.redraw} and
  * {@link Transcript.truncate} run once per batch.
  *
@@ -14,18 +13,15 @@
  * live until that work ends, so scrollback gets its final rows.
  *
  * Compact blocks (one-row notices, markers) pack against compact neighbours:
- * the terminal draws no blank row between them and Tern shows the run as one
- * gapless block (a `col` with role `omp.compact`).
+ * the terminal draws no blank row between them.
  */
 import {
 	type Accessor,
 	batch,
 	computed,
 	createContext,
-	createRoot,
 	effect,
 	getOwner,
-	isSettled,
 	type JSXNode,
 	onCleanup,
 	type Owner,
@@ -34,7 +30,6 @@ import {
 	type Signal,
 	settle,
 	signal,
-	structural,
 	type UiHandlers,
 	type UiNode,
 	untrack,
@@ -67,11 +62,6 @@ export interface TranscriptBlock extends ViewEntry {
 	readonly spacedBelow: boolean;
 	/** The block heads the transcript (see {@link BlockOptions.head}). */
 	readonly head: boolean;
-	/**
-	 * The nodes Tern receives for the block (reactive): its content without the terminal's
-	 * edge-trimming wrapper, or an inline block's children (see {@link BlockOptions.inline}).
-	 */
-	readonly native: Accessor<readonly UiNode[]>;
 }
 
 /**
@@ -99,11 +89,6 @@ export interface BlockOptions {
 	 * lines under it): a rebuild's {@link Transcript.commit} keeps it on top instead of dropping it.
 	 */
 	readonly head?: boolean;
-	/**
-	 * Natively the block's children stand in the main region themselves (the welcome card between
-	 * its spacers, as Tern lays out omp's start screen). Only with {@link spacedBelow}.
-	 */
-	readonly inline?: boolean;
 }
 
 /** What the transcript needs from the running host. */
@@ -114,10 +99,6 @@ export interface TranscriptHost {
 	contentInHistory(node: UiNode): boolean;
 	/** Rebuild terminal scrollback from the current main region. */
 	replayHistory(options?: ReplayOptions): void;
-	/** Describe again the settled block holding `node` (Tern dropped its description). */
-	redescribe(node: UiNode): void;
-	/** The main region shows another document from the next frame on (Tern starts the view at its end). */
-	renew(): void;
 }
 
 const NOT_COMPACT: Accessor<boolean> = () => false;
@@ -133,19 +114,6 @@ const SettleHolds = createContext<((pending: Accessor<boolean>) => void) | undef
  */
 export function holdSettle(pending: Accessor<boolean>): void {
 	useContext(SettleHolds)?.(pending);
-}
-
-/** Describes the block being built again once it is settled (see {@link settledRevision}). */
-const SettledRevision = createContext<(() => void) | undefined>(undefined, "omp.settledRevision");
-
-/**
- * How content of the transcript block being built says it changed after the
- * block settled (state the user changed from elsewhere: a bash card's
- * inspector): Tern, which dropped a settled block's description, gets it
- * again. Outside a transcript block the returned function does nothing.
- */
-export function settledRevision(): () => void {
-	return useContext(SettledRevision) ?? (() => {});
 }
 
 /** A mounted block's settle holds and the scope that owns it. */
@@ -164,24 +132,16 @@ export class Transcript {
 	readonly #target = signal(this.#shown);
 	readonly #byNode = new WeakMap<UiNode, TranscriptBlock>();
 	readonly #holds = new WeakMap<UiNode, BlockHolds>();
-	/** Native wrappers of compact runs, keyed by the run's first member. */
-	readonly #wrappers = new Map<UiNode, CompactRun>();
 	/** Blocks a {@link commit} put aside: mounted, off-screen until {@link unpark} or {@link dropParked}. */
 	readonly #parked = new ViewList<TranscriptBlock>();
 	readonly #cover = signal(false);
 	#repair: BlockRepair | undefined;
-	/** {@link #wrappers} of the parked blocks' compact runs, kept so they come back as they were. */
-	#parkedWrappers = new Map<UiNode, CompactRun>();
-	readonly #nativeRuns = new NativeRuns(
-		() => this.#wrappers,
-		() => this.#parkedWrappers,
-	);
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
 
 	/**
 	 * An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row,
-	 * a fleet button's `tray.stop`), with the value Tern split off it (`act=value` arrives as both).
+	 * a fleet button's `tray.stop`), with its value (`act=value` arrives as both).
 	 */
 	onAction: ((act: string, value: string | undefined) => void) | undefined;
 
@@ -269,15 +229,9 @@ export class Transcript {
 	 * Show the staged blocks in place of the shown ones, which are disposed (`preserve`: kept,
 	 * after the staged ones; `parkExcept`: keep all but the supplied transient blocks for {@link unpark}, in place of any parked
 	 * before). Head blocks ({@link BlockOptions.head}) stay above the staged ones. Scrollback is
-	 * rebuilt when `history` asks or a removed block had rows there. `renew`: the staged blocks
-	 * are another chat (another agent's), which Tern shows from its end.
+	 * rebuilt when `history` asks or a removed block had rows there.
 	 */
-	commit(options?: {
-		preserve?: boolean;
-		parkExcept?: ReadonlySet<TranscriptBlock>;
-		history?: boolean;
-		renew?: boolean;
-	}): void {
+	commit(options?: { preserve?: boolean; parkExcept?: ReadonlySet<TranscriptBlock>; history?: boolean }): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
 		batch(() => {
@@ -290,31 +244,27 @@ export class Transcript {
 				for (const block of this.#parked.take()) {
 					if (!borrowed.has(block)) block.dispose();
 				}
-				for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
-				this.#parkedWrappers.clear();
+
 				for (const { finish } of finalizers.values()) finish();
 			}
 			const retired = this.#swap(built, options?.preserve ? "keep" : (options?.parkExcept ?? "dispose"));
-			if (options?.renew) this.#host?.renew();
 			if (options?.history || retired) this.#host?.replayHistory();
 		});
 	}
 
 	/**
 	 * Show the parked blocks and any staged suffix in place of the shown ones (head blocks stay
-	 * on top), which are disposed. `history` and `renew` as for {@link commit}.
+	 * on top), which are disposed. `history` as for {@link commit}.
 	 */
-	unpark(options?: { history?: boolean; renew?: boolean }): void {
+	unpark(options?: { history?: boolean }): void {
 		batch(() => {
 			const parked = this.#parked.take();
 			this.#cover.set(false);
 			// A focus catch-up stages only the new suffix. Keep the inline document covered until both are ready.
 			const tail = this.staged ? this.#blocks.take() : [];
 			this.#target.set(this.#shown);
-			for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
-			this.#parkedWrappers = new Map();
+
 			const retired = this.#swap(parked, "dispose", tail);
-			if (options?.renew) this.#host?.renew();
 			if (options?.history || retired) this.#host?.replayHistory();
 		});
 	}
@@ -328,8 +278,6 @@ export class Transcript {
 			this.#repair.borrowed.clear();
 			this.#repair.candidates.clear();
 		} else this.#parked.clear();
-		for (const wrapper of this.#parkedWrappers.values()) wrapper.dispose();
-		this.#parkedWrappers.clear();
 	}
 
 	/**
@@ -342,7 +290,6 @@ export class Transcript {
 		previousGo: "dispose" | "keep" | ReadonlySet<TranscriptBlock>,
 		tail: readonly TranscriptBlock[] = [],
 	): boolean {
-		this.#nativeRuns.checkOrder = true;
 		const shown = this.#shown.take();
 		const head = shown.filter(block => block.head);
 		const previous = shown.filter(block => !block.head);
@@ -356,14 +303,6 @@ export class Transcript {
 			for (const block of previous) {
 				if (previousGo.has(block)) block.dispose();
 				else this.#parked.push(block);
-			}
-			// Their compact runs' wrappers go with them, so Tern keeps the same nodes.
-			for (const block of previous) {
-				if (previousGo.has(block)) continue;
-				const wrapper = this.#wrappers.get(block.node);
-				if (!wrapper) continue;
-				this.#wrappers.delete(block.node);
-				this.#parkedWrappers.set(block.node, wrapper);
 			}
 		}
 		return retired;
@@ -415,7 +354,7 @@ export class Transcript {
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
-		this.#nativeRuns.checkOrder = true;
+
 		this.#blocks.retain(block => keep.has(block));
 		if (retired) this.#host?.replayHistory({ preserveDock: true });
 	}
@@ -423,7 +362,7 @@ export class Transcript {
 	/** Mount a block before `anchor` (at the end when it is gone). */
 	insertBefore(anchor: TranscriptBlock, factory: () => JSXNode, options?: BlockOptions): TranscriptBlock {
 		const block = this.#mount(factory, options);
-		this.#nativeRuns.checkOrder = true;
+
 		this.#blocks.insertBefore(anchor, block);
 		return block;
 	}
@@ -437,7 +376,7 @@ export class Transcript {
 	settle(block: TranscriptBlock): void {
 		const holds = this.#holds.get(block.node);
 		if (!holds || block.node.disposed) {
-			settleBlock(block);
+			settle(block.node);
 			return;
 		}
 		if (holds.requested) return;
@@ -447,7 +386,7 @@ export class Transcript {
 		untrack(() => buildTree(block.node));
 		runWithOwner(holds.owner, () =>
 			effect(() => {
-				if (!holds.pending().some(pending => pending())) untrack(() => settleBlock(block));
+				if (!holds.pending().some(pending => pending())) untrack(() => settle(block.node));
 			}),
 		);
 	}
@@ -467,7 +406,7 @@ export class Transcript {
 		if (this.staged && this.#blocks.remove(block)) return;
 		const retired = this.retired(block);
 		// A shown block may go while a rebuild is staged (a notice, a displaced card).
-		this.#nativeRuns.checkOrder = true;
+
 		const removed = (this.staged && this.#parked.remove(block)) || this.#shown.remove(block);
 		if (removed && retired) this.#host?.replayHistory();
 	}
@@ -485,7 +424,7 @@ export class Transcript {
 			.slice(index)
 			.some(entry => this.retired(entry));
 		if (retired && options?.replay === false) return false;
-		this.#nativeRuns.checkOrder = true;
+
 		this.#blocks.truncate(index);
 		if (retired) this.#host?.replayHistory();
 		return true;
@@ -505,10 +444,9 @@ export class Transcript {
 	/** Remove every block; `history` also clears terminal scrollback (session switch, `/clear`). */
 	clear(options?: { history?: boolean }): void {
 		this.abort();
-		this.#nativeRuns.checkOrder = true;
+
 		this.#blocks.clear();
-		for (const run of this.#wrappers.values()) run.dispose();
-		this.#wrappers.clear();
+
 		if (options?.history) this.#host?.replayHistory();
 	}
 
@@ -519,16 +457,6 @@ export class Transcript {
 		if (this.#byNode.get(above)?.spacedBelow) return this.#host?.retired(above) ? 1 : 0;
 		return this.#compact(above) && this.#compact(below) ? 0 : 1;
 	};
-
-	/**
-	 * The main region as Tern receives it: runs of two or more consecutive
-	 * compact blocks wrapped in one gapless `col` (reactive). A wrapper is
-	 * reused while its run starts with the same block and settles with its
-	 * last member.
-	 */
-	readonly nativeNodes: Accessor<readonly UiNode[]> = structural(previous =>
-		this.#nativeRuns.nodes(this.#shown.entries(), previous),
-	);
 
 	/** Whether the inline document is parked underneath another transcript (reactive). */
 	readonly parked: Accessor<boolean> = this.#cover;
@@ -549,31 +477,16 @@ export class Transcript {
 			holds!.pending.update(list => [...list, pending]);
 			onCleanup(() => holds!.pending.update(list => list.filter(other => other !== pending)));
 		};
-		const revise = (): void => {
-			for (const node of untrack(native)) this.#host?.redescribe(node);
-		};
 		const build = (): JSXNode => {
 			holds = { owner: getOwner(), pending: signal<readonly Accessor<boolean>[]>([]), requested: false };
-			return provide(SettleHolds, hold, () => provide(SettledRevision, revise, factory));
+			return provide(SettleHolds, hold, factory);
 		};
 		// A self-spaced block keeps its blank rows; any other has them trimmed (the separator spaces it).
 		const entry = options?.spacedBelow
 			? mountNode(build, "A transcript block")
 			: mountNode(() => <col role="omp.block">{build()}</col>, "A transcript block");
 		this.#holds.set(entry.node, holds!);
-		const own: readonly UiNode[] = [entry.node];
-		const native: Accessor<readonly UiNode[]> = options?.spacedBelow
-			? options.inline
-				? () => entry.node.children()
-				: () => own
-			: () => entry.node.children();
-		// A `select` nothing inside the block took (a link label in Markdown) reaches the transcript,
-		// as does an action nothing inside it handled (a task card's agent row). Natively the
-		// block's own nodes are the top of the path: they carry the fallbacks too.
 		this.#fallback(entry.node);
-		let fallen: readonly UiNode[] | undefined;
-		// Every native region pass reads each block's packing: memoized, a change elsewhere in a block
-		// (a streaming tool's args) does not recompute it, nor make the region pass again.
 		const compact = options?.compact;
 		const block: TranscriptBlock = {
 			...entry,
@@ -581,294 +494,10 @@ export class Transcript {
 			spacedBelow: options?.spacedBelow === true,
 			head: options?.head === true,
 			...(options?.prompt ? { prompt: true } : {}),
-			native: () => {
-				const nodes = native();
-				if (nodes !== fallen) {
-					fallen = nodes;
-					const final = untrack(() => isSettled(entry.node));
-					for (const node of nodes) {
-						this.#fallback(node);
-						// Rows redrawn by a final block stay final too; otherwise Tern retains them as live.
-						if (final) settle(node);
-					}
-				}
-				return nodes;
-			},
 		};
 		this.#byNode.set(entry.node, block);
 		return block;
 	}
-}
-
-/** Blocks per chunk of {@link NativeRuns}. */
-const CHUNK_BLOCKS = 64;
-const NO_WRAPPERS: readonly CompactRun[] = [];
-
-/** A chunk's share of the native region; its edge compact blocks are joined with its neighbours' by the pass. */
-interface ChunkRuns {
-	/** Compact blocks at its start (all of them when every block is compact). */
-	readonly head: number;
-	/** Compact blocks after its last non-compact one. */
-	readonly tail: number;
-	/** The native nodes of the blocks between, their compact runs wrapped. */
-	readonly nodes: readonly UiNode[];
-}
-
-interface Chunk {
-	readonly blocks: readonly TranscriptBlock[];
-	readonly runs: Accessor<ChunkRuns>;
-	/** Join checkpoint just before the trailing compact run (which may cross several chunks). */
-	joined?: ChunkRuns;
-	nodeCount: number;
-	edgeCount: number;
-	openRun: number;
-	/** The wrappers of its compact runs (held). */
-	wrappers: readonly CompactRun[];
-	readonly dispose: () => void;
-}
-
-/**
- * Blocks as Tern receives them: runs of two or more consecutive compact blocks wrapped in one
- * gapless `col`. A wrapper in the registry is reused while its run starts with the same block and
- * settles with its last member; the others are disposed (a parked one is kept).
- *
- * The blocks are taken in chunks, each a cached computation over its own blocks: a pass recomputes
- * only the chunks whose blocks, or whose blocks' nodes, packing or settledness, changed (an append,
- * a streaming block), and joins the runs crossing chunk edges.
- */
-class NativeRuns {
-	readonly #registry: () => Map<UiNode, CompactRun>;
-	readonly #parked: () => ReadonlyMap<UiNode, CompactRun>;
-	/** Set before any edit other than appending: complete chunks may no longer be in place. */
-	checkOrder = false;
-	readonly #chunks: Chunk[] = [];
-	/** Private join buffers. Only a snapshot of the nodes escapes to readers. */
-	readonly #nodes: UiNode[] = [];
-	readonly #edges: CompactRun[] = [];
-	/** Wrappers a chunk or the edge runs let go of: disposed at the end of the pass unless held again. */
-	readonly #dropped: CompactRun[] = [];
-
-	constructor(registry: () => Map<UiNode, CompactRun>, parked: () => ReadonlyMap<UiNode, CompactRun>) {
-		this.#registry = registry;
-		this.#parked = parked;
-	}
-
-	nodes(blocks: readonly TranscriptBlock[], previous: readonly UiNode[] | undefined): readonly UiNode[] {
-		const count = Math.ceil(blocks.length / CHUNK_BLOCKS);
-		let first = count;
-		for (let c = 0; c < count; c++) {
-			const start = c * CHUNK_BLOCKS;
-			const end = Math.min(start + CHUNK_BLOCKS, blocks.length);
-			let chunk = this.#chunks[c];
-			if (
-				!chunk ||
-				chunk.blocks.length !== end - start ||
-				(this.checkOrder && !sameRange(chunk.blocks, blocks, start, end))
-			) {
-				if (chunk) {
-					this.#release(chunk.wrappers);
-					chunk.dispose();
-				}
-				chunk = this.#chunk(blocks.slice(start, end));
-				this.#chunks[c] = chunk;
-			}
-			// Subscribe even to unchanged chunks: a historical block can change packing or settle.
-			const runs = chunk.runs();
-			if (runs !== chunk.joined) {
-				first = Math.min(first, c);
-				chunk.joined = runs;
-			}
-		}
-		this.checkOrder = false;
-		while (this.#chunks.length > count) {
-			const chunk = this.#chunks.pop()!;
-			this.#release(chunk.wrappers);
-			chunk.dispose();
-		}
-		const prefix = this.#chunks[first - 1];
-		const offset = prefix?.nodeCount ?? 0;
-		const nodes = this.#nodes;
-		nodes.length = offset;
-		const edges = this.#edges;
-		this.#release(edges, prefix?.edgeCount ?? 0);
-		edges.length = prefix?.edgeCount ?? 0;
-		// Edge dependencies live in the chunks, not this join: skipping a prefix must not unsubscribe them.
-		untrack(() => {
-			let run = prefix?.openRun ?? -1;
-			for (let c = first; c < count; c++) {
-				const chunk = this.#chunks[c]!;
-				const runs = chunk.joined!;
-				const start = c * CHUNK_BLOCKS;
-				if (runs.head > 0 && run < 0) run = start;
-				if (runs.head !== chunk.blocks.length) {
-					if (run >= 0) this.#run(blocks, run, start + runs.head, nodes, edges);
-					pushAll(nodes, runs.nodes);
-					run = runs.tail > 0 ? start + chunk.blocks.length - runs.tail : -1;
-				}
-				chunk.nodeCount = nodes.length;
-				chunk.edgeCount = edges.length;
-				chunk.openRun = run;
-			}
-			if (run >= 0) this.#run(blocks, run, blocks.length, nodes, edges);
-		});
-		for (const wrapper of this.#dropped) {
-			if (wrapper.holds > 0) continue;
-			const first = wrapper.blocks[0]!.node;
-			if (this.#parked().get(first) === wrapper) continue;
-			const registry = this.#registry();
-			if (registry.get(first) === wrapper) registry.delete(first);
-			wrapper.dispose();
-		}
-		this.#dropped.length = 0;
-		if (previous && previous.length === nodes.length) {
-			let i = offset;
-			while (i < nodes.length && previous[i] === nodes[i]) i++;
-			if (i === nodes.length) return previous;
-		}
-		return nodes.slice();
-	}
-
-	#release(previous: readonly CompactRun[], from = 0): void {
-		for (let i = from; i < previous.length; i++) {
-			const wrapper = previous[i]!;
-			wrapper.holds--;
-			this.#dropped.push(wrapper);
-		}
-	}
-
-	#chunk(blocks: readonly TranscriptBlock[]): Chunk {
-		// Owned by no pass: a chunk outlives the region computation that made it.
-		return createRoot(dispose => {
-			const chunk: Chunk = {
-				blocks,
-				nodeCount: 0,
-				edgeCount: 0,
-				openRun: -1,
-				wrappers: [],
-				dispose,
-				// It may run ahead of the pass (a pass's reader checking its sources): held wrappers are
-				// counted, so the pass disposes only those nothing holds.
-				runs: computed(() => {
-					let head = 0;
-					while (head < blocks.length && blocks[head]!.compact()) trackEdge(blocks[head++]!);
-					if (head === blocks.length) {
-						this.#release(chunk.wrappers);
-						chunk.wrappers = NO_WRAPPERS;
-						return { head, tail: 0, nodes: [] };
-					}
-					let last = blocks.length;
-					while (blocks[last - 1]!.compact()) trackEdge(blocks[--last]!);
-					const nodes: UiNode[] = [];
-					const wrappers: CompactRun[] = [];
-					let end = head;
-					for (let start = head; start < last; start = end) {
-						end = start + 1;
-						if (!blocks[start]!.compact()) {
-							pushAll(nodes, blocks[start]!.native());
-							continue;
-						}
-						while (blocks[end]!.compact()) end++;
-						this.#run(blocks, start, end, nodes, wrappers);
-					}
-					this.#release(chunk.wrappers);
-					chunk.wrappers = wrappers;
-					return { head, tail: blocks.length - last, nodes };
-				}),
-			};
-			return chunk;
-		});
-	}
-
-	/** Add the compact run `blocks[start..end)` to `nodes`: a lone block's nodes, else its wrapper (into `used`). */
-	#run(blocks: readonly TranscriptBlock[], start: number, end: number, nodes: UiNode[], used: CompactRun[]): void {
-		const block = blocks[start]!;
-		if (end - start === 1) {
-			pushAll(nodes, block.native());
-			return;
-		}
-		const registry = this.#registry();
-		let wrapper = registry.get(block.node);
-		// Settling is final: a settled run of the same blocks needs no settledness read.
-		const same = wrapper !== undefined && sameRange(wrapper.blocks, blocks, start, end);
-		let settled = same && wrapper!.settled;
-		if (!settled) {
-			settled = true;
-			for (let i = start; i < end && settled; i++) settled = isSettled(blocks[i]!.node);
-		}
-		// A run growing past its settled wrapper gets a fresh one (taking over the old one's wire id):
-		// Tern follows the new member's changes, instead of getting the whole run again on each.
-		if (wrapper?.settled && !settled) wrapper = undefined;
-		if (!wrapper) {
-			wrapper = compactRun(runMembers(blocks, start, end), blocks.slice(start, end));
-			registry.set(block.node, wrapper);
-		} else {
-			if (!same) wrapper.blocks = blocks.slice(start, end);
-			if (!sameMembers(wrapper.members.peek(), blocks, start, end))
-				wrapper.members.set(runMembers(blocks, start, end));
-		}
-		if (settled && !wrapper.settled) {
-			wrapper.settled = true;
-			settle(wrapper.node);
-		}
-		wrapper.holds++;
-		used.push(wrapper);
-		nodes.push(wrapper.node);
-	}
-}
-
-/** A chunk must invalidate the join if any member of its open runs changes. */
-function trackEdge(block: TranscriptBlock): void {
-	block.native();
-	isSettled(block.node);
-}
-
-function pushAll<T>(out: T[], items: readonly T[]): void {
-	for (let i = 0; i < items.length; i++) out.push(items[i]!);
-}
-
-/** The native nodes of `blocks[start..end)`. */
-function runMembers(blocks: readonly TranscriptBlock[], start: number, end: number): UiNode[] {
-	const members: UiNode[] = [];
-	for (let i = start; i < end; i++) pushAll(members, blocks[i]!.native());
-	return members;
-}
-
-/** Whether `members` are the native nodes of `blocks[start..end)` (each block's are read). */
-function sameMembers(
-	members: readonly UiNode[],
-	blocks: readonly TranscriptBlock[],
-	start: number,
-	end: number,
-): boolean {
-	let at = 0;
-	let same = true;
-	for (let i = start; i < end; i++) {
-		const native = blocks[i]!.native();
-		if (!same) continue;
-		for (let j = 0; j < native.length && same; j++) same = members[at++] === native[j];
-	}
-	return same && at === members.length;
-}
-
-/** Whether `run` is `blocks[start..end)`. */
-function sameRange(
-	run: readonly TranscriptBlock[],
-	blocks: readonly TranscriptBlock[],
-	start: number,
-	end: number,
-): boolean {
-	if (run.length !== end - start) return false;
-	for (let i = start; i < end; i++) if (run[i - start] !== blocks[i]) return false;
-	return true;
-}
-
-/** Mark `block` final: its node, and the nodes Tern receives for it. */
-function settleBlock(block: TranscriptBlock): void {
-	settle(block.node);
-	// A retired block left the transcript: no native nodes to settle (like `buildTree`, never read
-	// a disposed node's children — a list that never resolved before disposal has no value).
-	if (block.node.disposed) return;
-	for (const node of block.native()) settle(node);
 }
 
 /** Resolve every child list under `node` (disposed nodes have none). */
@@ -921,31 +550,3 @@ function paintBlock(node: UiNode, cx: PaintContext): Block {
 }
 
 defineRolePainter("col", "omp.block", paintBlock);
-
-/** The native wrapper of a compact run: a gapless column over the run's members. */
-interface CompactRun {
-	readonly node: UiNode;
-	readonly members: Signal<readonly UiNode[]>;
-	/** The blocks it was last built over. */
-	blocks: readonly TranscriptBlock[];
-	/** Its node was settled (with every member). */
-	settled: boolean;
-	/** How many {@link NativeRuns} chunks (or its edge runs) use it. */
-	holds: number;
-	dispose(): void;
-}
-
-function compactRun(initial: readonly UiNode[], blocks: readonly TranscriptBlock[]): CompactRun {
-	const members = signal(initial);
-	// Members belong to their blocks; the wrapper only lists them, so it is built outside the
-	// region's reactive scope (a recompute must not dispose it).
-	const entry = mountNode(
-		() => (
-			<col role="omp.compact" gap="none">
-				{members}
-			</col>
-		),
-		"A compact run",
-	);
-	return { node: entry.node, members, blocks, settled: false, holds: 0, dispose: entry.dispose };
-}

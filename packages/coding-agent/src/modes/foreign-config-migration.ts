@@ -461,7 +461,7 @@ function display(text: string): string {
 function describe(found: InheritedConfig, agentDir: string): string {
 	const lines = [`omp no longer reads ${found.tool.label} config from ${shortenPath(found.tool.root)}.`];
 	if (found.items.length > 0) {
-		// One line per kind: column padding only lines up in monospace, and Tern draws dialogs proportionally.
+		// One line per kind: column padding only lines up in monospace.
 		lines.push("You were inheriting:");
 		for (const [kind, heading] of KIND_HEADINGS) {
 			const names = found.items.filter(item => item.kind === kind).map(item => display(item.name));

@@ -18,7 +18,6 @@ import {
 	terminalLaunchCapabilities,
 } from "../../../src/subprocess/terminal-launch";
 import { initTheme } from "../../../src/ui/theme/service";
-import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "../../tools/tern-fake-daemon";
 
 let tempDirectory: string;
 let sourceSessionFile: string;
@@ -432,84 +431,5 @@ describe("/fork terminal placement", () => {
 		});
 		await controller.handleForkCommand("pane");
 		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("TMUX_PANE"));
-	});
-});
-
-describe("/fork inside Tern", () => {
-	let daemon: FakeDaemon | undefined;
-
-	beforeAll(() => initTheme());
-	afterEach(async () => {
-		await daemon?.close();
-		daemon = undefined;
-	});
-
-	/** A fake Tern answering forks with `answer`, and a context in its pane 5. */
-	async function inTern(answer: FakeAnswer, options: ContextOptions = {}, extraEnv: NodeJS.ProcessEnv = {}) {
-		daemon = await startFakeDaemon(() => ({ ok: {} }), { welcome: { ops: ["browser", "fork"] }, fork: () => answer });
-		const environment = { TERN_PANE_SOCKET: daemon.socketPath, TERN_PANE: "5", ...extraEnv };
-		return { tern: daemon, ...createContext({ ...options, environment: () => environment }) };
-	}
-
-	const declined: FakeAnswer = { error: { kind: "not_agent", message: "no session file" } };
-
-	it("forks into a new pane while a turn is running, leaving the running session in place", async () => {
-		const { tern, controller, ctx, session } = await inTern({ ok: { block: 9 } }, { streaming: true });
-		await controller.handleForkCommand();
-		expect(tern.forks).toEqual([{ id: 1, op: { block: 5 } }]);
-		expect(session.flushToDisk).toHaveBeenCalledTimes(1);
-		expect(session.fork).not.toHaveBeenCalled();
-		expect(ctx.showWarning).not.toHaveBeenCalled();
-		expect(ctx.present).toHaveBeenCalledTimes(1);
-	});
-
-	it("forks into a new pane during the first turn, before the first reply writes the session file", async () => {
-		const { tern, controller, ctx, session } = await inTern(
-			{ ok: { block: 9 } },
-			{ streaming: true, unwritten: true },
-		);
-		await controller.handleForkCommand();
-		expect(tern.forks).toEqual([{ id: 1, op: { block: 5 } }]);
-		expect(ctx.sessionManager.isSessionOnDisk()).toBe(true);
-		expect(session.abort).not.toHaveBeenCalled();
-		expect(session.fork).not.toHaveBeenCalled();
-	});
-
-	it("aborts the running turn and forks in place when Tern declines the fork", async () => {
-		const { tern, controller, ctx, session } = await inTern(declined, { streaming: true });
-		await controller.handleForkCommand();
-		expect(tern.forks).toHaveLength(1);
-		expect(session.abort.mock.invocationCallOrder[0]).toBeLessThan(session.fork.mock.invocationCallOrder[0]!);
-		expect(session.fork).toHaveBeenCalledTimes(1);
-		expect(ctx.showWarning).not.toHaveBeenCalled();
-	});
-
-	it("opens /fork window as a Tern tab when no multiplexer is detected", async () => {
-		const { tern, controller, ctx, session, launchTerminal } = await inTern({ ok: { block: 9, tab: 4 } });
-		await controller.handleForkCommand("window");
-		expect(tern.forks).toEqual([{ id: 1, op: { block: 5, tab: true } }]);
-		expect(launchTerminal).not.toHaveBeenCalled();
-		expect(session.fork).not.toHaveBeenCalled();
-		expect(ctx.showError).not.toHaveBeenCalled();
-		expect(ctx.present).toHaveBeenCalledTimes(1);
-	});
-
-	it("reports Tern's refusal of /fork window instead of forking in place", async () => {
-		const { controller, ctx, session, launchTerminal } = await inTern(declined);
-		await controller.handleForkCommand("window");
-		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("no session file"));
-		expect(session.fork).not.toHaveBeenCalled();
-		expect(launchTerminal).not.toHaveBeenCalled();
-	});
-
-	it("prefers a multiplexer running inside Tern for /fork window", async () => {
-		const { tern, controller, launchTerminal } = await inTern(
-			{ ok: { block: 9 } },
-			{},
-			{ TMUX: "server,1,0", TMUX_PANE: "%1" },
-		);
-		await controller.handleForkCommand("window");
-		expect(launchTerminal).toHaveBeenCalledTimes(1);
-		expect(tern.forks).toHaveLength(0);
 	});
 });

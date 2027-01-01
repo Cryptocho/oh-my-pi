@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as stats from "@oh-my-pi/omp-stats";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import * as statsCli from "../src/cli/stats-cli";
-import * as ternPages from "../src/tools/browser/tern/user-page";
 import Stats from "../src/commands/stats";
 import * as themeService from "../src/ui/theme/service";
 import * as openUtils from "../src/utils/open";
@@ -60,15 +60,34 @@ describe("stats dashboard host arguments", () => {
 			stop() {},
 		});
 		const log = vi.spyOn(console, "log").mockImplementation(() => {});
-		const openTernPage = vi.spyOn(ternPages, "openTernPage");
 		const openPath = vi.spyOn(openUtils, "openPath").mockImplementation(() => {});
 
 		await statsCli.runStatsCommand({ port: 3847, host: "127.0.0.1", json: false, summary: false });
 
 		expect(log).toHaveBeenCalledTimes(1);
 		expect(log).toHaveBeenCalledWith(url);
-		expect(openTernPage).not.toHaveBeenCalled();
 		expect(openPath).not.toHaveBeenCalled();
+	});
+
+	it("opens a newly started dashboard in the system browser", async () => {
+		const url = "http://127.0.0.1:3847";
+		vi.spyOn(stats, "startServer").mockResolvedValue({
+			hostname: "127.0.0.1",
+			port: 3847,
+			reused: false,
+			stop() {},
+		});
+		const stopAtRegistration = new Error("stop test");
+		vi.spyOn(postmortem, "register").mockImplementation(() => {
+			throw stopAtRegistration;
+		});
+		const openPath = vi.spyOn(openUtils, "openPath").mockImplementation(() => {});
+		vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await expect(
+			statsCli.runStatsCommand({ port: 3847, host: "127.0.0.1", json: false, summary: false }),
+		).rejects.toBe(stopAtRegistration);
+		expect(openPath).toHaveBeenCalledWith(url);
 	});
 
 	it("reports a dashboard startup error without opening a browser or printing a URL", async () => {
@@ -78,7 +97,6 @@ describe("stats dashboard host arguments", () => {
 		);
 		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 		const log = vi.spyOn(console, "log").mockImplementation(() => {});
-		const openTernPage = vi.spyOn(ternPages, "openTernPage");
 		const openPath = vi.spyOn(openUtils, "openPath").mockImplementation(() => {});
 		try {
 			await statsCli.runStatsCommand({ port: 3847, host: "127.0.0.1", json: false, summary: false });
@@ -86,7 +104,6 @@ describe("stats dashboard host arguments", () => {
 			expect(process.exitCode).toBe(1);
 			expect(stderr.mock.calls.map(([chunk]) => String(chunk)).join("")).toContain("Stats dashboard unavailable:");
 			expect(log).not.toHaveBeenCalled();
-			expect(openTernPage).not.toHaveBeenCalled();
 			expect(openPath).not.toHaveBeenCalled();
 		} finally {
 			process.exitCode = previousExitCode ?? 0;

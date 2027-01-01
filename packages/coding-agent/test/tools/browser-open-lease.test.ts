@@ -26,8 +26,6 @@ function makeSession(): ToolSession {
 			"browser.cmux": true,
 			// Relay lease tests substitute cmux at acquisition; never discover a real user's browser.
 			"browser.relayUrl": "http://127.0.0.1:1",
-			// Tern resolves before cmux; keep an ambient Tern pane from capturing the open.
-			"browser.tern": false,
 			"tools.maxTimeout": 0,
 		}),
 		getSessionId: () => "session-open-lease",

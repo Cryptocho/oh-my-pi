@@ -1106,7 +1106,6 @@ export class ExtensionUiController {
 				{
 					focused: false,
 					vim: this.ctx.dialogVim(),
-					native: () => this.ctx.shell.native(),
 					actions: declinable ? DECLINE_ACTIONS : undefined,
 				},
 			);
@@ -1194,7 +1193,7 @@ export class ExtensionUiController {
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
 				},
-				{ focused: false, native: () => this.ctx.shell.native() },
+				{ focused: false },
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions.timeout;
@@ -1397,9 +1396,8 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. Tern draws it as
-	 * a card over the composer (`inline`) unless the caller says otherwise; `extra.confirm` asks a yes/no
-	 * question there with the options as buttons.
+	 * Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise.
+	 * `extra.confirm` asks a yes/no question with the options as buttons.
 	 */
 	showHookSelector(
 		title: string,
@@ -1420,7 +1418,6 @@ export class ExtensionUiController {
 				() =>
 					HookSelector({
 						...dialogOptions,
-						inline: dialogOptions?.inline ?? this.ctx.shell.native(),
 						confirm: extra?.confirm,
 						initialIndex: dialogOptions?.initialIndex,
 						title,
@@ -1457,8 +1454,6 @@ export class ExtensionUiController {
 						onCancel: () => settle(undefined),
 						maxVisible,
 						helpText: dialogOptions?.helpText,
-						anchor: this.ctx.shell.native() ? "composer" : undefined,
-						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
 				focusKind("picker", "list"),
 			);
@@ -1636,12 +1631,11 @@ export class ExtensionUiController {
 					return;
 				}
 				const fullscreen = options.fullscreen === true;
-				const native = this.ctx.shell.native();
 				let node: UiNode | undefined;
-				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
+				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen), {
 					// A view that is its own sheet takes the keys on the screen inside it.
 					focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
-					blockUnderlyingFocus: fullscreen && !native,
+					blockUnderlyingFocus: fullscreen,
 					mouse: options.mouse,
 				});
 				options.onHandle?.({

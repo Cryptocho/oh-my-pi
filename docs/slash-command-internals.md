@@ -259,7 +259,7 @@ The interrupt key (Esc by default), Enter, Space, or Ctrl+C resumes; Ctrl+C does
 | `/annotate path/to/file`        | Text read from a file                                                        |
 | `/annotate "text"`              | Literal text                                                                 |
 
-`/copy` and `/annotate session` use the same picker. Highlight a message and choose **Blocks** in Tern (or press Right) to browse its blocks. Choose **Copy** or **Select** (or press Enter) to accept the highlighted message or block. When Tern has room for a side preview, you can also click a preview section to accept its full text and close the picker.
+`/copy` and `/annotate session` use the same picker. Highlight a message and press Right to browse its blocks. Choose **Copy** or **Select** (or press Enter) to accept the highlighted message or block.
 
 The whole remainder after `/annotate` is one source specification and is
 received verbatim as `rawArgs`:
@@ -271,7 +271,7 @@ received verbatim as `rawArgs`:
 Argument completion offers the modes, a `./` file-path starter, and a quote
 starter. File suggestions follow the live session cwd after `/move` and `/wt`.
 
-The annotation pane syntax-highlights supported file types, selected code blocks with a known language, and diff contents in ANSI terminals and Tern. In ANSI, added and removed code keeps a distinct background tint even when syntax colors are active. Line notes still refer to the original source line or old/new diff line, including when the display wraps.
+The annotation pane syntax-highlights supported file types, selected code blocks with a known language, and diff contents in the terminal. Added and removed code keeps a distinct background tint even when syntax colors are active. Line notes still refer to the original source line or old/new diff line, including when the display wraps.
 
 **Code review.** The menu lists up to three GitHub PRs or GitLab MRs referenced in the conversation, then the local diff kinds. `/annotate code-review` takes the same arguments as `/review`; a ref or `#N`/`!N` skips the menu. The diff is resolved once in the review checkout and frozen; the overlay and reviewer prompt use the same snapshot and exclusion rules. The overlay offers **Continue with LLM review** (submits the `/review` prompt with the notes as operator focus) and **Paste annotations into prompt**. Both include the optional `[focus]` text. Nothing is posted to GitHub or GitLab.
 
@@ -310,7 +310,7 @@ Instruction files and skill listings stay in the provider-facing system prompt b
 
 Estimate rules: Overview category and per-tool rows split the reported Used total by each row's estimated share, while entry headers show their own unscaled estimates, so the entries in a category need not add up to its Overview row; the Overview notes this under its legend. Multiple thinking blocks in one message share a total shown on a group heading, and grouped entries show `—`; empty interrupted thinking without usage shows `N/A · Interrupted`, not zero. Search calls and results appear in Tool Calls and Tool Output as JSON; opaque provider data (thinking signatures, `encrypted_content`, `encrypted_index`) is shown only as its size, such as `signature · 1,024 chars`, while still counted.
 
-Navigation uses the `tui.select.*` bindings: up/down select and scroll, confirm opens an entry, cancel goes back or closes, and page up/down scroll full-content view (see [keybindings](./keybindings.md)). In Tern, click selects, double-click opens, and the mouse wheel scrolls. Categories without entries cannot be opened. Opening the viewer does not submit the composer draft or interrupt a background turn.
+Navigation uses the `tui.select.*` bindings: up/down select and scroll, confirm opens an entry, cancel goes back or closes, and page up/down scroll full-content view (see [keybindings](./keybindings.md)). Categories without entries cannot be opened. Opening the viewer does not submit the composer draft or interrupt a background turn.
 
 ## 15) Bundled command note: `/review`
 

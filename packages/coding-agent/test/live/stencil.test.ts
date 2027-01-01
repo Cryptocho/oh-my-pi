@@ -14,7 +14,7 @@ import {
 import { LiveTransport, resolveLiveProvider } from "@oh-my-pi/pi-coding-agent/live/transport";
 
 /** Variables that would hand the test a real Stencil credential or Cloud deployment. */
-const ISOLATED_ENV = ["STENCIL_API_KEY", "STENCIL_CLOUD_URL", "TERN_PANE", "TERN_PANE_SOCKET"];
+const ISOLATED_ENV = ["STENCIL_API_KEY", "STENCIL_CLOUD_URL"];
 let savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {

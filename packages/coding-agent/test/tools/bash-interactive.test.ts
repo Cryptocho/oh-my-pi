@@ -8,6 +8,7 @@ import type { ExtensionUiHost } from "../../src/extensibility/extensions/render-
 import type { ExtensionCustomFactory } from "../../src/extensibility/extensions/types";
 import { ensureTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { createRoot, type UiNode } from "@oh-my-pi/pi-tui";
+import { bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { extensionTheme } from "../../src/ui/extensions/render-output";
@@ -126,7 +127,7 @@ describe("runInteractiveBashPty", () => {
 		);
 		await started.promise;
 		if (!view) throw new Error("expected the console view");
-		for (const key of ["h", "i", "enter"]) expect(view.handlers.onKey?.(keyEvent(key))).toBe(true);
+		for (const key of ["h", "i", "enter"]) expect(bubbleKey(pathTo([view], view), keyEvent(key))).toBe(true);
 
 		const result = await running;
 		expect(result.exitCode).toBe(0);

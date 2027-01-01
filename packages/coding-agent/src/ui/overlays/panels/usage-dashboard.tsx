@@ -36,7 +36,7 @@ import {
 } from "../../../session/usage-display";
 import "../../styles/panels/usage-dashboard";
 import { rowsRole } from "../sheet";
-import { ActionButton, segmentedVariant } from "./common";
+import { ActionButton } from "./common";
 import {
 	type ActivityFigures,
 	absoluteAmount,
@@ -173,7 +173,6 @@ function Head(props: { readonly model: UsageDashboardModel }): JSXNode {
 						{ id: "detail", label: "Details" },
 					]}
 					active={model.view}
-					variant={segmentedVariant}
 				/>
 				<spacer grow={1} />
 				<row key="checked" gap="xs" align="baseline" shrink={1}>
@@ -187,7 +186,6 @@ function Head(props: { readonly model: UsageDashboardModel }): JSXNode {
 					key="range-tabs"
 					items={RESET_USAGE_RANGES.map(range => ({ id: range, label: range }))}
 					active={model.resetUsageRange}
-					variant={segmentedVariant}
 				/>
 				<text spans={dim("(1–5)")} />
 			</row>

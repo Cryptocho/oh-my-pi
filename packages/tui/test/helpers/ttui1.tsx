@@ -19,7 +19,7 @@ export async function memoryHost(
 ) {
 	const term = memoryTerminal({ columns: 20, rows: 6, ...options.terminal });
 	const surface = createSurface(template);
-	const host = await startHost({ surface, theme: () => theme, native: false, driver: term.options, ...options.host });
+	const host = await startHost({ surface, theme: () => theme, driver: term.options, ...options.host });
 	return {
 		term,
 		surface,
@@ -48,7 +48,6 @@ export const CAPABILITIES: TerminalCapabilities = {
 	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
-	tsp: false,
 	emoji: { vs16Wide: false, bareFits: false },
 	styledUnderlines: false,
 	italics: true,

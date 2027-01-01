@@ -1,11 +1,9 @@
 /**
  * The interactive app's UI shell: one pi-tui surface holding the transcript
- * (main), the dock (composer and live chrome) and the overlay stack (layer),
- * running natively in Tern or in the terminal renderer elsewhere.
+ * (main), the dock (composer and live chrome) and the overlay stack (layer).
  *
  * Controllers never build regions themselves: they append transcript blocks,
- * fill dock slots and open overlays; the shell orders them for the renderer
- * in use.
+ * fill dock slots and open overlays; the shell orders them for the renderer.
  *
  * @example
  * ```ignore
@@ -38,23 +36,19 @@ import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
+import { Dock, type DockSlot, TERMINAL_DOCK } from "./dock";
+import { Overlays } from "./overlays";
+import { Transcript } from "./transcript";
 
 let terminalStylesLoaded = false;
-/**
- * Register every terminal look on first terminal-renderer start. Native Tern
- * surfaces render in the terminal itself and never consult terminal painters,
- * keeping the ~330 style modules off native startup.
- */
+/** Keep terminal-only style modules off non-interactive startup. */
 function ensureTerminalStylesLoaded(): void {
 	if (terminalStylesLoaded) return;
 	terminalStylesLoaded = true;
 	require("../styles");
 }
-import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
-import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
-import { Overlays } from "./overlays";
-import { Transcript } from "./transcript";
 
 /** Configuration of {@link Shell.start}. */
 export interface ShellStartOptions extends Pick<
@@ -70,13 +64,8 @@ export interface ShellStartOptions extends Pick<
 > {
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
-	/** The native surface's role (Tern treats `omp.session` as omp's chat session). */
-	readonly role?: string;
-	readonly version?: string;
 	/** Keys nothing on the focus path consumed: the app's global bindings. Return true when handled. */
 	readonly onKey?: (key: KeyEvent) => boolean;
-	/** Render natively when the terminal speaks TSP. Default true. */
-	readonly native?: boolean;
 	readonly driver?: TerminalDriverOptions;
 	/** Shortest gap between terminal frames, ms (may change at runtime: `tui.maxFps`). */
 	readonly frameInterval?: Reactive<number>;
@@ -107,14 +96,11 @@ export class Shell {
 	readonly dock = new Dock();
 	readonly overlays: Overlays;
 	readonly surface: Surface;
-	readonly #native: Signal<boolean> = signal(false);
-	readonly #hour12: Signal<boolean | undefined> = signal<boolean | undefined>(undefined);
 	readonly #size: Signal<TerminalSize> = signal<TerminalSize>({
 		columns: process.stdout.columns || 80,
 		rows: process.stdout.rows || 24,
 	});
 	#unwatchResize: (() => void) | undefined;
-	#unwatchHost: (() => void) | undefined;
 	#unwatchMouse: (() => void) | undefined;
 	readonly #inlineMouse = signal<MouseTracking>("off");
 	readonly #interceptors: InputInterceptor[] = [];
@@ -135,22 +121,13 @@ export class Shell {
 			fallback: () => this.#home,
 		});
 		const terminalDock = this.dock.terminalViews();
-		const nativeDock = this.dock.views(NATIVE_DOCK);
-		const nativeTail = this.dock.views(NATIVE_TAIL);
 		this.surface = createSurface(() => ({
-			main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
-			dock: () => (this.#native() ? nativeDock : terminalDock),
+			main: this.transcript.nodes,
+			dock: terminalDock,
 			layer: this.overlays.nodes,
-			coverInline: this.transcript.parked,
 			holdDock: () => this.dock.held(),
 		}));
 	}
-
-	/** Whether Tern renders the UI natively (reactive; false until started). */
-	readonly native: Accessor<boolean> = () => this.#native();
-
-	/** The terminal's clock (`hour12` from Tern's hello; undefined in a plain terminal or before start). */
-	readonly hour12: Accessor<boolean | undefined> = () => this.#hour12();
 
 	/** The terminal's size in cells (reactive; follows resizes once started). */
 	readonly size: Accessor<TerminalSize> = () => this.#size();
@@ -176,7 +153,7 @@ export class Shell {
 	 */
 	nextFrame(): Promise<void> {
 		const host = this.#host;
-		if (!host || host.native) return Promise.resolve();
+		if (!host) return Promise.resolve();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const stop = host.onFrame(() => {
 			stop();
@@ -189,7 +166,7 @@ export class Shell {
 
 	/**
 	 * Scroll the fullscreen transcript (a page, a line, its start or end); its end follows the tail
-	 * again. False when none is on screen (inline mode, a page up, Tern, not started).
+	 * again. False when none is on screen (inline mode, an overlay up, not started).
 	 */
 	scrollTranscript(by: TranscriptScroll): boolean {
 		return this.#host?.scroll(by) ?? false;
@@ -221,15 +198,8 @@ export class Shell {
 			theme: options.theme,
 			separator: this.transcript.separator,
 			...(options.title ? { title: options.title } : {}),
-			// Tern names every omp surface "omp"; the terminal title is the session's own business.
-			surfaceTitle: "omp",
-			...(options.role ? { role: options.role } : {}),
-			...(options.version ? { version: options.version } : {}),
-			// `/live` can hand its microphone and speaker to a remote Tern viewer (`src/live/remote-audio.ts`).
-			features: ["live-audio"],
 			onKey: key => (options.onKey?.(key) ?? false) || this.#globalKeys.toReversed().some(handler => handler(key)),
 			intercept: event => this.#intercept(event, this.#interceptors.length - 1),
-			...(options.native === undefined ? {} : { native: options.native }),
 			...(options.driver ? { driver: options.driver } : {}),
 			...(options.frameInterval !== undefined ? { frameInterval: options.frameInterval } : {}),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
@@ -254,8 +224,8 @@ export class Shell {
 		this.#unwatchMouse = createRoot(dispose => {
 			effect(() => {
 				const inline = this.#inlineMouse();
-				// Fullscreen owns button drags; native surfaces keep their existing mouse mode.
-				const fullscreen = !host.native && options.screen?.() === "fullscreen";
+				// Fullscreen owns button drags.
+				const fullscreen = options.screen?.() === "fullscreen";
 				const tracking = !fullscreen
 					? inline
 					: options.fullscreenMouse?.() === false
@@ -268,13 +238,6 @@ export class Shell {
 			return dispose;
 		});
 		this.#theme = options.theme;
-		this.#native.set(host.native);
-		this.#hour12.set(host.hour12);
-		// An unconfirmed optimistic Tern start falls back to rows; its reply may carry the clock.
-		this.#unwatchHost = host.onChange(() => {
-			this.#native.set(host.native);
-			this.#hour12.set(host.hour12);
-		});
 		this.#size.set({ columns: host.driver.columns, rows: host.driver.rows });
 		this.#unwatchResize = host.driver.onResize((columns, rows) => this.#size.set({ columns, rows }));
 		this.transcript.attach(host);
@@ -282,11 +245,11 @@ export class Shell {
 
 	/**
 	 * Rows the terminal dock draws below `slot` at the current width (the composer and the chrome
-	 * under it); undefined natively or before start.
+	 * under it); undefined before start.
 	 */
 	rowsBelow(slot: DockSlot): number | undefined {
 		const theme = this.#theme;
-		if (!theme || this.#native.peek()) return undefined;
+		if (!theme) return undefined;
 		ensureTerminalStylesLoaded();
 		const env = staticEnvironment(untrack(theme));
 		const { columns } = this.#size.peek();
@@ -309,8 +272,6 @@ export class Shell {
 		this.#host = undefined;
 		this.#unwatchResize?.();
 		this.#unwatchResize = undefined;
-		this.#unwatchHost?.();
-		this.#unwatchHost = undefined;
 		this.#unwatchMouse?.();
 		this.#unwatchMouse = undefined;
 		this.transcript.attach(undefined);

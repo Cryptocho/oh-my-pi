@@ -2,15 +2,13 @@
  * Corpus checks for `overlays/<screen>` picker screens.
  *
  * A case records a screen built from fixture data and driven through steps
- * (UI events a Tern terminal would send, raw keys through `handleInput`).
+ * (terminal UI events, raw keys through `handleInput`).
  * The harness mounts the screen's tree, replays each step the way the
  * terminal backend would (keys offer themselves to `onKey` handlers from the
  * focused node up, then to the focused kind's widget; UI events bubble from
- * the node their keypath names), and compares every stage: the described
- * native tree must equal the recorded one, and the painted rows must equal
- * the recorded rows cell by cell unless the stage is a listed deviation
- * (`../../deviations.ts`; some cover only matching rows or rewrite the
- * recorded tree, so the rest of the stage stays checked).
+ * the node their keypath names), and compares painted rows to the recorded
+ * rows cell by cell unless the stage is a listed deviation
+ * (`../../deviations.ts`; a row mask covers only matching rows).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -33,14 +31,7 @@ import { paintNode, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { widgetFor, widgetState, type WidgetContext } from "@oh-my-pi/pi-tui/term/widgets";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	firstDiff,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { captureStage, deviationsAt, skipsAt } from "../../deviations";
 
 /** What a step may do to the mounted screen. */
@@ -204,7 +195,6 @@ function createDriver(rootOf: () => UiNode, env: StaticEnvironment, pageRows: nu
 interface StageResult {
 	readonly index: number;
 	readonly label: string;
-	readonly native: string | null;
 	readonly rows: Readonly<Record<string, string | null>>;
 	/** Recorded rows left out by listed row masks (`rowsContaining`). */
 	readonly masked: number;
@@ -272,19 +262,14 @@ async function runCase(
 				}
 				rows[String(width)] = firstCellDiff(expected, actual);
 			}
-			let recorded = stageNative(corpusCase, index);
-			for (const { normalize } of deviationsAt(ref, "native")) if (normalize) recorded = normalize(recorded);
-			const described = describeTree(currentRoot(), env);
-			const native = firstDiff(recorded, described);
 			captureStage({
 				screen: screen.dir,
 				file: path.basename(file),
 				index,
 				label: stage.label,
 				rows: painted,
-				native: described,
 			});
-			results.push({ index, label: stage.label, native, rows, masked });
+			results.push({ index, label: stage.label, rows, masked });
 		}
 	} finally {
 		mounted.dispose?.();
@@ -308,12 +293,9 @@ export function pickerSuite(screen: PickerScreen): void {
 			const caseName = path.basename(file).replace(/\.[a-z]+\.json$/, "");
 			test(caseName, async () => {
 				const { results } = await runCase(screen, file);
-				const nativeFailures: string[] = [];
 				const rowFailures: string[] = [];
 				for (const result of results) {
 					const ref = { screen: screen.dir, case: caseName, index: result.index, label: result.label };
-					if (result.native && !skipsAt(ref, "native"))
-						nativeFailures.push(`[${result.index}] ${result.label}: ${result.native}`);
 					for (const width in result.rows) {
 						const diff = result.rows[width];
 						if (diff && !skipsAt(ref, "rows", width))
@@ -323,7 +305,7 @@ export function pickerSuite(screen: PickerScreen): void {
 				if (process.env.PICKER_REPORT) {
 					const exact = (r: StageResult): boolean => {
 						for (const width in r.rows) if (r.rows[width]) return false;
-						return r.native === null;
+						return true;
 					};
 					const passed = results.filter(exact).length;
 					const masked = results.filter(r => exact(r) && r.masked > 0).length;
@@ -331,7 +313,6 @@ export function pickerSuite(screen: PickerScreen): void {
 						`${screen.dir}/${caseName}: ${passed}/${results.length} stages exact${masked > 0 ? ` (${masked} with listed rows left out)` : ""}`,
 					);
 				}
-				expect(nativeFailures.slice(0, 5)).toEqual([]);
 				expect(rowFailures.slice(0, 5)).toEqual([]);
 			});
 		}

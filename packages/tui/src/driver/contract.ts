@@ -2,8 +2,8 @@
  * The driver contract: what the backends need from the terminal.
  *
  * `driver/*` implements it from scratch (raw mode, input decoding, probes,
- * the frame writer, images); the terminal backend (`term/*`) and the native
- * backend (`native/*`) only talk to these interfaces.
+ * the frame writer and images); the terminal backend (`term/*`) only talks
+ * to these interfaces.
  */
 import type { KeyEvent, PasteEvent } from "../events";
 import type { EmojiSupport } from "../theme/contract";
@@ -24,14 +24,7 @@ export type InputEvent =
 	| { readonly type: "mouse"; readonly mouse: MouseEvent }
 	| { readonly type: "focus"; readonly focused: boolean }
 	/** An OSC sequence the driver does not consume itself (raw, terminator included). */
-	| { readonly type: "osc"; readonly raw: string }
-	/** A Tern Surface Protocol message from the terminal (APC `tsp;…`), body still encoded. */
-	| {
-			readonly type: "tsp";
-			readonly verb: string;
-			readonly params: Readonly<Record<string, string>>;
-			readonly body: string;
-	  };
+	| { readonly type: "osc"; readonly raw: string };
 
 /** What the driver knows about the terminal (probed or from the environment); fields fill in as replies arrive. */
 export interface TerminalCapabilities {
@@ -58,8 +51,6 @@ export interface TerminalCapabilities {
 	readonly cellAspect: number | null;
 	/** The multiplexer the program runs in, if any. */
 	readonly multiplexer: "tmux" | "zellij" | "screen" | null;
-	/** A Tern terminal answered the TSP hello: native rendering is possible. */
-	readonly tsp: boolean;
 	/** How emoji-capable glyphs advance and draw (profile, refined by the DECRQM 2027 reply or a width probe). */
 	readonly emoji: EmojiSupport;
 	/** Draws colon-form styled underlines: `CSI 4:3 m` curly plus a `CSI 58` underline color. */
@@ -134,8 +125,6 @@ export interface TerminalDriver {
 	viewportRow?(screenRow: number): number | null;
 	/** Write raw bytes (protocol messages, images); bypasses frame diffing. */
 	writeRaw(data: string): void;
-	/** If output is backlogged, call `resume` once it drains and return true. Otherwise return false. */
-	deferOutput?(resume: () => void): boolean;
 	onInput(listener: (event: InputEvent) => void): () => void;
 	onResize(listener: (columns: number, rows: number) => void): () => void;
 	/** Capabilities changed (late probe replies, appearance switch). */

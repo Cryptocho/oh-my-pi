@@ -1,13 +1,13 @@
 # @oh-my-pi/pi-tui
 
-TSP-first terminal UI: one retained tree of [Tern Surface Protocol](../wire/src/tsp.ts) nodes, rendered natively by terminals that speak TSP (Tern) and as rows by an in-process renderer everywhere else.
+Terminal UI: one retained tree of shared UI nodes, rendered as rows by the in-process terminal backend.
 
 ## Overview
 
 - **Runtime.** Synchronous, glitch-free signals (`signal`, `computed`, `effect`, `createRoot`) and a compiler-free JSX runtime: component functions run once; anything that should update is a function or a signal.
-- **Nodes.** Lowercase JSX tags are TSP kinds (`col`, `row`, `text`, `md`, `tool`, `picker`, `editor`, …) plus the terminal-only `canvas`. A node carries reactive props, children and handlers (`onAction`, `onSelect`, `onEdit`, `onKey`, …). JSX `key` is node identity; `propKey`/`propRef` set the wire props `key`/`ref`; the `term` prop carries terminal-only look facts and is never sent natively.
+- **Nodes.** Lowercase JSX tags are shared UI kinds (`col`, `row`, `text`, `md`, `tool`, `picker`, `editor`, …) plus the terminal-only `canvas`. A node carries reactive props, children and handlers (`onAction`, `onSelect`, `onEdit`, `onKey`, …). JSX `key` is node identity; `propKey`/`propRef` set node props `key`/`ref`; the `term` prop carries terminal-only look facts.
 - **Surface.** A program declares three regions: `main` (the flowing document — settled nodes retire into terminal scrollback exactly once), `dock` (live chrome) and `layer` (overlays, sheets, toasts; fullscreen layers take the alternate screen).
-- **Host.** `startHost` starts the terminal driver, negotiates TSP and renders the surface with the native backend (Tern) or the terminal backend. Both route the same events to the same handlers.
+- **Host.** `startHost` starts the terminal driver and renders the surface with the terminal backend.
 - **Terminal backend.** One painter per kind, optionally overridden per role (`defineRolePainter`), like CSS classes; widgets (`defineWidget`/`defineRoleWidget`) give focusable kinds their keys. Frames compose from the viewport tail; history retires in order, streaming answers emit their stable head early, and a lost display replays the committed ledger.
 - **Driver.** Raw mode, input decoding (legacy/kitty/win32 keys, bracketed paste, SGR mouse, focus, terminal replies), capability and appearance probes, multiplexer passthrough, synchronized output, resize policies, inline images (kitty, SIXEL, iTerm2), notifications, OSC 8/52/66.
 - **Text and theme.** Width/wrap/truncate, ANSI tokenizing, Markdown (streaming-aware), syntax highlighting, diffs, LaTeX; theme files, color depths, symbol presets.
@@ -42,12 +42,10 @@ const host = await startHost({
 
 ## Testing
 
-- `bun run test:tern` (repo root) drives a headless Tern with a temporary profile. It clicks an autocomplete row, the effort ring, the model chip and a model result, then checks the model and draft. The regular test suite runs this on POSIX hosts with `tern` on `PATH`; the explicit command fails instead of skipping if unavailable. It does not access your panes or send a prompt.
-
 - `@oh-my-pi/pi-tui/testing/terminal` — `createTestTerminal(template)` runs a surface on the real terminal backend over an in-memory driver (`press`, `type`, `paste`, `mouse`, `tick`, `resize`, `screen`, `cursor`).
-- `TspEvent` is a closed union; its decoder and dispatch are checked against it. Application action IDs are open strings. For a new action, send the event to the control the live shell rendered and check its effect: the sheet opened, the field changed, or the selection was applied. A snapshot or a key-decoder test cannot prove that.
+- `UiEvent` is a closed union; application action IDs are open strings. For a new action, send the event to the control the shell rendered and check its effect: the sheet opened, the field changed, or the selection was applied. A snapshot or a key-decoder test cannot prove that.
 - `@oh-my-pi/pi-tui/testing/cells` — rendered-cell comparison of ANSI rows (glyph, colors, attributes, links).
-- `@oh-my-pi/pi-tui/testing/corpus` — `describeTree` (the native description of a node) and helpers for corpus parity suites.
+- `@oh-my-pi/pi-tui/testing/corpus` — `describeTree` and helpers for corpus parity suites.
 
 ## Debugging
 

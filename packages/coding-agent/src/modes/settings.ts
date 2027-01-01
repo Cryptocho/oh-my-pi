@@ -6,10 +6,8 @@ import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
-	COMPOSER_BAR_ITEMS,
 	CONTEXT_LINE_MODE_VALUES,
 	CUSTOM_STATUS_LINE_DEFAULTS,
-	DEFAULT_COMPOSER_BAR,
 	STATUS_LINE_PRESET_VALUES,
 	STATUS_LINE_SEGMENT_IDS,
 	STATUS_LINE_SEPARATOR_VALUES,
@@ -179,57 +177,7 @@ export const cfgComposerTokenRate = register({
 		group: "Composer",
 		label: "Generation Rate",
 		description:
-			"Show a live generation tok/s readout: on the working row next to the session title, or in the native composer bar right after the thinking level, where the last reading stays between turns. Estimated from streamed deltas and corrected by the provider's billed output count as each message completes.",
-	},
-});
-
-export const cfgComposerProviderIcon = register({
-	id: "composer.providerIcon",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "appearance",
-		group: "Composer",
-		label: "Provider Icon",
-		description:
-			"In the native composer bar, lead the model name with the provider's icon: the one set in the /model hub (`providerIcons` in models.yml), else Tern's logo for it.",
-	},
-});
-
-export const cfgComposerBar = register({
-	id: "composer.bar",
-	type: "array",
-	default: [...DEFAULT_COMPOSER_BAR],
-	items: { values: COMPOSER_BAR_ITEMS, label: "composer bar item" },
-	ui: {
-		tab: "appearance",
-		group: "Composer",
-		label: "Composer Bar",
-		description:
-			"What the native composer bar (Tern's) shows beside the model, effort and Send. The folder, branch and pull request keep their place before the rest and the cost its place after them; the rest show left to right in this order, and when the bar is too narrow, the last ones go first",
-		options: [
-			{ value: "mode", label: "Mode", description: "Plan, a goal and its budget, a loop and its limit" },
-			{ value: "path", label: "Folder", description: "Where the session works; click to move it" },
-			{ value: "git", label: "Branch", description: "The branch and what changed" },
-			{ value: "pr", label: "Pull request", description: "The branch's pull request" },
-			{ value: "cost", label: "Cost", description: "What the session spent" },
-			{ value: "usage", label: "Plan usage", description: "Your subscription's limits" },
-			{ value: "tree", label: "Session tree", description: "Where you are when off the latest turn" },
-			{ value: "cache", label: "Prompt cache", description: "Whether the next message reads from cache" },
-			{ value: "cache_hit", label: "Cache hit rate" },
-			{ value: "cache_read", label: "Cache reads" },
-			{ value: "cache_write", label: "Cache writes" },
-			{ value: "token_total", label: "Tokens" },
-			{ value: "token_in", label: "Input tokens" },
-			{ value: "token_out", label: "Output tokens" },
-			{ value: "time_spent", label: "Time spent", description: "How long the agent worked" },
-			{ value: "time", label: "Clock" },
-			{ value: "status", label: "Extension status", description: "What extensions report, as one item" },
-			{ value: "stream", label: "Stream", description: "Viewers of a streamed session" },
-			{ value: "hostname", label: "Host" },
-			{ value: "session", label: "Session ID" },
-		],
-		ordered: true,
+			"Show a live generation tok/s readout on the working row next to the session title. Estimated from streamed deltas and corrected by the provider's billed output count as each message completes.",
 	},
 });
 
@@ -344,7 +292,7 @@ export const cfgStatusLineCompactThinkingLevel = register({
 		group: "Status Line",
 		label: "Compact Thinking Level",
 		description:
-			"Show the thinking level as a single icon on the model name instead of a separate ` · <level>` suffix; in Tern's composer, as the model chip's icon instead of a separate chip (click the icon to cycle it).",
+			"Show the thinking level as a single icon on the model name instead of a separate ` · <level>` suffix.",
 	},
 });
 
@@ -507,7 +455,7 @@ export const cfgTuiScreen = register({
 		label: "Screen",
 		get description() {
 			const shift = formatKeyHint("shift");
-			return `Where the session draws in a plain terminal (Tern draws its own): inline keeps the transcript in terminal scrollback; fullscreen uses the alternate screen with the composer pinned to the bottom and the transcript scrolled in omp (PgUp/PgDn, Ctrl+Home/Ctrl+End, mouse wheel), written to the terminal on exit unless Fullscreen Exit Transcript is off. Drag to select text; double-click selects a word, triple-click a line. ${shift}+drag (Option+drag in iTerm2) bypasses omp selection`;
+			return `Where the session draws in the terminal: inline keeps the transcript in terminal scrollback; fullscreen uses the alternate screen with the composer pinned to the bottom and the transcript scrolled in omp (PgUp/PgDn, Ctrl+Home/Ctrl+End, mouse wheel), written to the terminal on exit unless Fullscreen Exit Transcript is off. Drag to select text; double-click selects a word, triple-click a line. ${shift}+drag (Option+drag in iTerm2) bypasses omp selection`;
 		},
 		options: [
 			{
@@ -594,8 +542,7 @@ export const cfgTerminalShowProgress = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Native Terminal Progress",
-		description:
-			"Emit OSC 9;4 indeterminate progress while the agent or context maintenance is running (always on in Tern)",
+		description: "Emit OSC 9;4 indeterminate progress while the agent or context maintenance is running",
 	},
 });
 
@@ -757,7 +704,7 @@ export const cfgTuiTitleState = register({
 		group: "Display",
 		label: "Terminal Title Run State",
 		description:
-			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you. Left out in terminals that show the run state themselves over OSC 7501",
+			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you. Left out in terminals that show the run state themselves over OSC 7501.",
 	},
 });
 
@@ -1005,8 +952,7 @@ export const cfgDisplaySmoothStreaming = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Smooth Streaming",
-		description:
-			"Reveal assistant text and streamed tool input smoothly while chunks arrive (Tern types assistant text out itself)",
+		description: "Reveal assistant text and streamed tool input smoothly while chunks arrive",
 	},
 });
 
@@ -1802,8 +1748,8 @@ export const cfgUpdateChannel = register({
 /**
  * Background self-update: a launch that finds a newer release installs it the
  * way `omp update` would, showing progress beside the welcome banner's version;
- * the next launch runs it. Ignored where omp cannot update itself (Tern, Nix, a
- * source checkout). Offered by the setup wizard.
+ * the next launch runs it. Ignored for package-manager installs and source
+ * checkouts. Offered by the setup wizard.
  */
 export const cfgUpdateAuto = register({
 	id: "update.auto",

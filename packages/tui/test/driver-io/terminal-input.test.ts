@@ -105,34 +105,6 @@ async function started(options: Partial<ProcessInputOptions> = {}) {
 }
 
 describe("ProcessTerminalInput lifecycle", () => {
-	it("waits for the shutdown fence and trailing replies after a slow Tern flush", async () => {
-		const h = setup({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\" });
-		const starting = h.input.start();
-		h.feed('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
-		h.settle();
-		await starting;
-		h.feed(DA1); // Settle the width probe before issuing the shutdown fence.
-		h.received.length = 0; // Only input delivered during handoff counts.
-		const gate = Promise.withResolvers<void>();
-		const draining = h.input.drainInput(() => gate.promise).then(() => h.input.stop());
-		h.clock.advance(1500);
-		gate.resolve();
-		await gate.promise;
-		h.clock.advance(100);
-		await Promise.resolve();
-		expect(h.stdin.isRaw).toBe(true);
-		h.feed(DA1);
-		h.clock.advance(49);
-		h.feed('\x1b_tsp;e;{"ev":"ack","sf":"s:1","s":2}\x1b\\');
-		h.clock.advance(49);
-		await Promise.resolve();
-		expect(h.stdin.isRaw).toBe(true);
-		h.clock.advance(1);
-		await draining;
-		expect(h.stdin.isRaw).toBe(false);
-		expect(h.received).toEqual([]);
-	});
-
 	it("enters raw mode, normalizes the keypad, and guards every startup probe behind DA1 sentinels", async () => {
 		const h = setup();
 		const done = h.input.start();
@@ -489,35 +461,6 @@ describe("ProcessTerminalInput probe replies", () => {
 		expect(h.input.capabilities.cell).toEqual({ w: 24, h: 48 });
 		expect(h.received).toEqual([]);
 	});
-	it("marks TSP from the hello reply and still forwards it", () => {
-		const hello = '\x1b_tsp;q;{"q":"hello","v":[1],"app":"omp"}\x1b\\';
-		const h = begin({ hello });
-		expect(h.out()).toContain(`${hello}\x1b[c`);
-		h.bytes('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
-		expect(h.input.capabilities.tsp).toBe(true);
-		expect(h.received).toEqual([
-			{ type: "tsp", verb: "r", params: {}, body: '{"r":"hello","v":1,"term":"tern","kinds":[]}' },
-		]);
-	});
-
-	it("keeps Tern's profile only when the hello batch's reply comes before its DA1", async () => {
-		// An editor's xterm.js terminal launched from a Tern shell inherits TERM_PROGRAM=tern and Tern's kitty markers.
-		const env = { TERM_PROGRAM: "tern", TERM: "xterm-256color", COLORTERM: "truecolor", KITTY_WINDOW_ID: "1" };
-		const hello = '\x1b_tsp;q;{"q":"hello","v":[1],"app":"omp"}\x1b\\';
-		const facts = (input: ProcessTerminalInput) => [
-			input.identity.id,
-			input.identity.notify,
-			input.capabilities.images,
-			input.tspExpected,
-		];
-		const inherited = await started({ env, hello });
-		expect(facts(inherited.input)).toEqual(["trueColor", "bell", null, false]);
-		const tern = begin({ env, hello });
-		tern.bytes('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
-		tern.settle();
-		expect(facts(tern.input)).toEqual(["tern", "osc99", "kitty", true]);
-	});
-
 	it("answers cursor queries 0-based, and null when the terminal stays silent", async () => {
 		const h = begin();
 		const position = h.input.queryCursor();
@@ -848,41 +791,6 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		h.clock.advance(1000);
 		h.feed("t");
 		expect(h.received).toHaveLength(1);
-	});
-
-	it("sends the TSP hello only where APC reaches the terminal", () => {
-		const HELLO = "\x1b_tsp;hello\x1b\\";
-		const sent = (env: Record<string, string>, tmux: ProcessInputOptions["tmux"] = () => null) =>
-			begin({ env, hello: HELLO, tmux }).out().includes(HELLO);
-		expect(sent({})).toBe(true);
-		expect(sent({ PI_TUI_NATIVE: "0" })).toBe(false);
-		expect(sent({ TERM_PROGRAM: "tern", TERN_TSP: "0" })).toBe(false);
-		expect(sent({ TERN_TSP: "0", PI_TUI_NATIVE: "1" })).toBe(false);
-		expect(sent({ TERN_TSP: "1" })).toBe(true);
-		expect(sent({ STY: "1.pts" })).toBe(false);
-		expect(sent({ ZELLIJ: "0", PI_TUI_NATIVE: "1" })).toBe(true);
-		expect(sent({ DEVENV_RELOAD_FILE: "/tmp/r" })).toBe(false);
-		// A Tern pane trusts session markers only, not a multiplexer TERM it inherited.
-		expect(sent({ TERM_PROGRAM: "tern", TERM: "screen-256color" })).toBe(true);
-		expect(sent({ TERM_PROGRAM: "tern", HERDR_ENV: "1" })).toBe(false);
-		// tmux: only when the hosting terminal set `@tern-tsp`, whatever PI_TUI_NATIVE says.
-		expect(sent({ ...TMUX, PI_TUI_NATIVE: "1" })).toBe(false);
-		expect(sent(TMUX, args => (args.includes("@tern-tsp") ? "1\n" : null))).toBe(true);
-	});
-
-	it("keeps tmux from turning TSP messages into the pane title while it runs", async () => {
-		const calls: string[] = [];
-		const h = await started({
-			env: { ...TMUX, TMUX_PANE: "%3" },
-			hello: "\x1b_tsp;hello\x1b\\",
-			tmux: args => {
-				calls.push(args.join(" "));
-				return args.includes("@tern-tsp") ? "1" : "";
-			},
-		});
-		expect(calls).toContain("set-option -p -t %3 allow-set-title off");
-		await h.input.stop();
-		expect(calls.at(-1)).toBe("set-option -pu -t %3 allow-set-title");
 	});
 
 	it("registers the bundled icons over the Glyph Protocol and reports the late confirmation", async () => {

@@ -32,6 +32,7 @@ import {
 	type TabSession,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { sonnet } from "../helpers/agent-session-8";
 import { rejectionOf } from "../helpers/rejection";
 import { browserHarness, browserSession, resultText, toolSession } from "../helpers/Ucodingagen5";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -195,7 +196,10 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		const registry = new AgentRegistry();
 		const keys = new Map<string, string>();
 		const register = (id: string, parentId: string, parentSessionKey: string | undefined) => {
-			const { session } = harness.createTestSession(id === "Lister" ? { sessionManager: "persisted" } : {});
+			const { session } = harness.createTestSession({
+				model: sonnet(),
+				...(id === "Lister" ? { sessionManager: "persisted" } : {}),
+			});
 			keys.set(id, session.instanceKey);
 			registry.register({ id, displayName: id, kind: "sub", parentId, parentSessionKey, session });
 			return session;
@@ -285,6 +289,7 @@ describe("browser lifecycle — persist is scoped to its conversation", () => {
 	it("keeps persist tabs across a fork and releases them on /clear and /new", async () => {
 		const owner = "persist-scope-owner";
 		const { session, sessionManager } = harness.createTestSession({
+			model: sonnet(),
 			sessionManager: "persisted",
 			config: { evalKernelOwnerId: owner },
 		});
@@ -310,19 +315,13 @@ describe("browser lifecycle — persist is scoped to its conversation", () => {
 		const tabs = getTabsMapForTest();
 		const owned = stubTab("persist-owned");
 		const relay = stubTab("persist-relay", { kindTag: "relay" });
-		const adopted = stubTab("persist-tern", {
-			backend: "tern",
-			kindTag: "tern",
-			ternTab: { adopted: { block: 3 } },
-		});
 		const otherOwner = stubTab("persist-other", { ownerSessionId: "session-B" });
 		const plain = stubTab("persist-plain", { persist: false });
-		for (const tab of [owned, relay, adopted, otherOwner, plain]) tabs.set(tab.name, tab);
+		for (const tab of [owned, relay, otherOwner, plain]) tabs.set(tab.name, tab);
 		try {
 			expect(demotePersistTabsForOwner("session-A")).toBe(1);
 			expect(owned.persist).toBe(false);
 			expect(relay.persist).toBe(true);
-			expect(adopted.persist).toBe(true);
 			expect(otherOwner.persist).toBe(true);
 			expect(plain.persist).toBe(false);
 			expect(demotePersistTabsForOwner("")).toBe(0);
@@ -330,7 +329,7 @@ describe("browser lifecycle — persist is scoped to its conversation", () => {
 			expect(isIdleCloseCandidate(owned, "session-A", 60_000, 30_000)).toBe(true);
 			expect(isIdleCloseCandidate(relay, "session-A", 60_000, 30_000)).toBe(false);
 		} finally {
-			for (const tab of [owned, relay, adopted, otherOwner, plain]) tabs.delete(tab.name);
+			for (const tab of [owned, relay, otherOwner, plain]) tabs.delete(tab.name);
 		}
 	});
 });

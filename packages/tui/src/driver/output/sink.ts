@@ -74,8 +74,8 @@ function realEsc(code: (i: number) => number, at: number): boolean {
  * Whether a write may end right before `at` of the output `code` reads: past a line terminator
  * (`\n`, or a `\r` not opening `\r\n`), past a string terminator (`ESC \`), or before a CSI. The
  * terminal reads a write's end as nothing special, but another process writing to the same
- * terminal lands its bytes there: inside a row they garble it, inside an escape sequence they
- * corrupt it, and inside a TSP message the terminal rejects the whole message.
+ * terminal lands its bytes there: inside a row they garble it or inside an escape sequence they
+ * corrupt it.
  */
 function mayEndBefore(code: (i: number) => number, at: number): boolean {
 	const prev = code(at - 1);

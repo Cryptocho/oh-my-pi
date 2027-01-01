@@ -51,13 +51,6 @@ describe("InteractiveMode deferred command preview", () => {
 		expect(mode.shell.transcript.blocks()).toHaveLength(0);
 	});
 
-	it("mounts mid-turn output straight into the transcript on a Tern surface", () => {
-		vi.spyOn(h.mode.shell, "native").mockReturnValue(true);
-		h.mode.presentCommandOutput(panel("Context 112K / 1m"));
-		expect(notice()).toBe("");
-		expect(transcript()).toContain("Context 112K / 1m");
-	});
-
 	it("caps a tall panel so the prompt stays on screen", () => {
 		h.mode.presentCommandOutput(panel(Array.from({ length: 200 }, (_, i) => `row ${i}`).join("\n")));
 		const rows = renderRows(() => DeferredCommand({ model: h.mode.hud.deferred }));

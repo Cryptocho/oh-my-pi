@@ -5,7 +5,7 @@
  */
 import { type Accessor, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { CellSize } from "@oh-my-pi/pi-tui/driver/images/fit";
-import { releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { releaseBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { flattenLine } from "@oh-my-pi/pi-utils";

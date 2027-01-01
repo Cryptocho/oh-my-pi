@@ -265,6 +265,7 @@ describe("pre-approval refusal gate", () => {
 			getUIContext: () => ({ select }),
 			hasSessionApproval: () => false,
 			sessionId: "bash-approval-test",
+			continuesSession: () => true,
 			cwd: process.cwd(),
 			runScoped: <T>(fn: () => T): T => fn(),
 		} as unknown as ExtensionRunner;

@@ -44,9 +44,9 @@ function buildSshItem(host: SSHHost, tier: MatchTier): MentionItem {
 		appendSpace: true,
 		label: host.name,
 		description: detail,
-		nativeDetail: detail,
+
 		icon: currentTheme().symbols.symbol("mention.ssh"),
-		iconName: "host",
+
 		pickerItem: {
 			id: `ssh:${host.name}`,
 			label: host.name,

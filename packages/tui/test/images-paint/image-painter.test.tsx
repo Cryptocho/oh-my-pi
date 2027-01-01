@@ -5,7 +5,7 @@ import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { kittyPlacementRows, kittyTransmit } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages, type TerminalImagesOptions } from "@oh-my-pi/pi-tui/driver/images/store";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { driverImages, TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { type PaintEnvironment, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import "@oh-my-pi/pi-tui/term/painters/index";

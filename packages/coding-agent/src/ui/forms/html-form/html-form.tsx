@@ -10,7 +10,7 @@ import { flattenLine } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { richTextToSpans } from "../../../atoms";
-import { nativeAtomDecoration } from "../../composer/atom-decor";
+import { atomEditorDecoration } from "../../composer/atom-decor";
 import type { AtomDocument } from "../../composer/atom-doc";
 import type { ChoiceField, FormBlock, FormField, FormSpan, FormSpanStyle } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
@@ -61,7 +61,7 @@ export function tspSpans(spans: readonly FormSpan[]): TspSpan[] {
 }
 
 function editorDecor(document: AtomDocument | undefined) {
-	return document?.atoms.length ? document.atoms.map(atom => nativeAtomDecoration(atom)) : undefined;
+	return document?.atoms.length ? document.atoms.map(atom => atomEditorDecoration(atom)) : undefined;
 }
 
 /** Project only owned chips; a matching glyph/number typed by the user stays in a plain run. */
@@ -87,7 +87,7 @@ function mask(text: string): string {
 	return "•".repeat([...text].length);
 }
 
-/** A text box's Vim state as Tern shows it: the mode badge and, in Visual modes, the selection's anchor. */
+/** A text box's Vim state: the mode badge and, in Visual modes, the selection's anchor. */
 function vimProps(model: HtmlFormModel, box: TextBox, cursor: number): { mode?: string; anchor?: number } {
 	const vim = model.vim(box);
 	if (!vim) return {};
@@ -96,7 +96,7 @@ function vimProps(model: HtmlFormModel, box: TextBox, cursor: number): { mode?: 
 	const anchor = vim.anchorOffset();
 	const selection = vim.selection();
 	if (anchor === null || selection === null) return {};
-	// Tern selects from the anchor to the caret; Visual line mode reaches the far end of the anchor's line.
+	// Visual mode selects from the anchor to the caret; line mode reaches the far end of the anchor's line.
 	if (mode === "visual") return { mode: "VISUAL", anchor };
 	return { mode: "VISUAL", anchor: anchor <= cursor ? selection.from : selection.to };
 }
@@ -288,7 +288,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 		const typed = answer.other.text.trim().replaceAll("\n", " ");
 		// The Other answer counts once it has text.
 		const counts = answer.otherChosen && typed !== "";
-		// Highlighted, the row is the answer's text box: Tern draws it in the label's place.
+		// Highlighted, the row is the answer's text box, drawn in place of the label.
 		items.push(
 			<item
 				key="other"

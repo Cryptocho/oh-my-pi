@@ -12,12 +12,12 @@ describe("async-result rows (#21357)", () => {
 		});
 		const heads = rows.map(row => {
 			const head = row.parts[0]?.text ?? "";
-			return [head.slice(head.indexOf(" ") + 1), row.parts[0]?.color, row.native.tone];
+			return [head.slice(head.indexOf(" ") + 1), row.parts[0]?.color];
 		});
 		expect(heads).toEqual([
-			["Background job completed", "success", "success"],
-			["Background job failed", "error", "error"],
-			["Background job cancelled", "warning", "warning"],
+			["Background job completed", "success"],
+			["Background job failed", "error"],
+			["Background job cancelled", "warning"],
 		]);
 	});
 });

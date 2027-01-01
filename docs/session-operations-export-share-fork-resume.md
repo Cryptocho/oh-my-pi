@@ -292,13 +292,7 @@ Placement commands autodetect tmux, Zellij, Herdr, CMUX, or Orca from the termin
 `/fork auto` is not a subcommand (valid arguments are `pane`, `window`, and
 `tab`). `window` maps to a tmux window, a Zellij/Herdr/Orca tab, or a CMUX workspace.
 Plain terminals, `screen`, and `wmux` cannot host this fork placement and receive
-an explicit error; use bare `/fork` there instead. Inside a Tern pane with no
-multiplexer running in it, Tern opens the fork: `/fork pane` (like bare `/fork`
-there) in a new pane beside this one, `/fork window` and `/fork tab` in a new
-tab right after this one's, held to that tab's resource limits. A Tern whose
-session daemon predates fork tabs opens a pane instead, and omp says so. Where
-bare `/fork` would fall back to forking in place, a placement reports why Tern
-did not open the fork.
+an explicit error; use bare `/fork` there instead.
 
 ### Preconditions and immediate guards
 
@@ -457,10 +451,8 @@ replaced under a session that went on in a sibling (see above).
 
 `--restore [value]` selects and opens its session exactly as `--resume [value]`
 does, then, once the interactive TUI is up, goes on with what the session's last
-process left unfinished when it ended (`task/restore.ts`, `restoreSession`). Tern's
-session daemon relaunches omp panes with it after a crash: omp reports
-`omp_restore=1` (OSC 1337 user variable) beside its session file to say it
-understands the flag. `/restart` relaunches with it too.
+process left unfinished when it ended (`task/restore.ts`, `restoreSession`).
+`/restart` relaunches with it too.
 
 A turn the process teardown cut off counts as left mid-turn, even though the
 teardown was clean: a process-exit dispose (`postmortem.Reason.EXIT`, also used by

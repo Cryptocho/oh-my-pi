@@ -1,12 +1,11 @@
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { jsx, nativeRendering } from "@oh-my-pi/pi-tui";
+import { jsx } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { KeybindingsManager } from "../../../../config/keybindings/keybindings";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
 import type { ExtensionUiHost } from "../../../../extensibility/extensions/render-types";
-import { AnnotationReview, annotationReviewSheet } from "../../../../ui/overlays/panels/annotation-review";
-import { sheetView } from "../../../../ui/overlays/sheet";
+import { AnnotationReview } from "../../../../ui/overlays/panels/annotation-review";
 import {
 	type AnnotationReviewCallbacks,
 	type AnnotationReviewInput,
@@ -138,11 +137,7 @@ async function showAnnotationReview<T>(
 					reviewKeys(keybindings),
 				);
 				draft.restore(review);
-				return sheetView(
-					nativeRendering(),
-					annotationReviewSheet(review),
-					jsx(AnnotationReview, { model: review }),
-				);
+				return jsx(AnnotationReview, { model: review });
 			},
 			{ overlay: true, fullscreen: true },
 		);

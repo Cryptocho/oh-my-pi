@@ -146,6 +146,7 @@ describe("async speculative compaction", () => {
 			| "findLastAssistantMessage"
 			| "hasSessionBeforeCompactHandlers"
 			| "nonMessageTokenSource"
+			| "getContextUsage"
 		>
 	>;
 
@@ -476,6 +477,94 @@ describe("async speculative compaction", () => {
 		await runThreshold();
 		expect(checks).toEqual([2]);
 		expect(shakes).toBe(1);
+	});
+
+	it("keeps an over-threshold failure blocking instead of deferring its follow-up to speculation", async () => {
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+
+		const failed = await runThreshold(THRESHOLD + 1);
+		expect(failed.automaticContinuationBlocked).toBe(true);
+		expect(defer(SPECULATION_BAND_START)).toBe(false);
+		expect(maintenance.speculationState).toBe("idle");
+
+		await runThreshold(THRESHOLD + 1);
+		expect(compactSpy).toHaveBeenCalledTimes(2);
+		expect(maintenance.speculationState).toBe("idle");
+	});
+
+	it("does not retain a failure marker when the post-prune threshold input is below trigger", async () => {
+		sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage(userMessage("earlier request"));
+		sessionManager.appendMessage(assistantMessage("earlier response", model));
+		sessionManager.appendMessage(userMessage("retained request"));
+		sessionManager.appendMessage(assistantMessage("retained response", model));
+		maintenance = createMaintenance();
+		let calls = 0;
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			calls++;
+			if (calls === 1) throw new Error("400 invalid request");
+			return {
+				summary: "speculative summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			};
+		});
+
+		const failed = await runThreshold(THRESHOLD - 1);
+		expect(failed.automaticContinuationBlocked).not.toBe(true);
+
+		expect(defer(THRESHOLD + 1_000)).toBe(true);
+		await waitForState("armed");
+		expect(compactSpy).toHaveBeenCalledTimes(2);
+		maintenance.cancelSpeculation();
+	});
+
+	it("keeps the failed-threshold marker when an idle shake frees too little context", async () => {
+		maintenance = createMaintenance({
+			getContextUsage: () => ({ tokens: 90_000, contextWindow: CONTEXT_WINDOW, percent: 90 }),
+			shake: async () => ({ mode: "elide", toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 5_000 }),
+		});
+		const repeatedFailure = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		await runThreshold(THRESHOLD + 1);
+		await maintenance.runAutoCompaction("idle", false, {
+			methodsOverride: ["shake"],
+			triggerContextTokens: 90_000,
+		});
+
+		const deferred = defer(SPECULATION_BAND_START);
+		if (deferred) maintenance.cancelSpeculation();
+		expect(deferred).toBe(false);
+		expect(repeatedFailure).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not clear the failed-threshold marker for an idle compaction entry without headroom", async () => {
+		maintenance = createMaintenance({
+			getContextUsage: () => ({ tokens: 90_000, contextWindow: CONTEXT_WINDOW, percent: 90 }),
+		});
+		let calls = 0;
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			calls++;
+			if (calls === 1) throw new Error("400 invalid request");
+			return {
+				summary: "idle summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			};
+		});
+
+		await runThreshold(THRESHOLD + 1);
+		await maintenance.runAutoCompaction("idle", false, {
+			methodsOverride: ["soft"],
+			triggerContextTokens: 90_000,
+		});
+
+		expect(lastCompaction()?.autoCompactionReason).toBe("idle");
+		const deferred = defer(SPECULATION_BAND_START);
+		if (deferred) maintenance.cancelSpeculation();
+		expect(deferred).toBe(false);
+		expect(compactSpy).toHaveBeenCalledTimes(2);
 	});
 
 	it.each([
@@ -969,7 +1058,7 @@ describe("async speculative compaction", () => {
 		agent.replaceMessages(sessionManager.buildSessionContext().messages);
 		stubCompact(() => ({ summary: "expanding summary ".repeat(4_000) }));
 
-		const result = await runThreshold();
+		const result = await runThreshold(THRESHOLD + 1);
 		expect(result.automaticContinuationBlocked).toBe(true);
 		expect(compactions()).toHaveLength(1);
 		expect(agent.state.messages[0]).toEqual(freshUser);

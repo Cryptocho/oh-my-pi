@@ -36,8 +36,6 @@ import {
 	waitForRelayExtension,
 } from "./relay/probe";
 import { ensureSharedBrowser } from "./shared-daemon";
-import type { TernKind } from "./tern/kind";
-import { TernSocketClient } from "./tern/wire";
 import type { UnitLease } from "./unit-lease";
 import { WebKitHost } from "./webkit/host";
 import type { WebKitKind } from "./webkit/kind";
@@ -53,7 +51,7 @@ export type PuppeteerBrowserKind =
 	| { kind: "connected"; cdpUrl: string }
 	| RelayKind;
 
-export type BrowserKind = PuppeteerBrowserKind | CmuxKind | TernKind | WebKitKind;
+export type BrowserKind = PuppeteerBrowserKind | CmuxKind | WebKitKind;
 
 export type BrowserKindTag = BrowserKind["kind"];
 
@@ -87,19 +85,13 @@ export interface CmuxBrowserHandle extends BrowserHandleCommon {
 	surface?: string;
 }
 
-/** A connection to the Tern daemon whose browser PiPs host this handle's tabs. */
-export interface TernBrowserHandle extends BrowserHandleCommon {
-	kind: TernKind;
-	tern: TernSocketClient;
-}
-
 /** omp's own WebKit host process (started and stopped with the handle), whose web views are this handle's tabs. */
 export interface WebKitBrowserHandle extends BrowserHandleCommon {
 	kind: WebKitKind;
 	webkit: WebKitHost;
 }
 
-export type BrowserHandle = PuppeteerBrowserHandle | CmuxBrowserHandle | TernBrowserHandle | WebKitBrowserHandle;
+export type BrowserHandle = PuppeteerBrowserHandle | CmuxBrowserHandle | WebKitBrowserHandle;
 
 /**
  * Durable-ownership scope for a browser handle, or undefined unless it is the project-shared daemon-supervised
@@ -229,8 +221,6 @@ export function browserKey(kind: BrowserKind): string {
 				: `relay-windows:${kind.cdpUrl}:${kind.windowsInstance}`;
 		case "cmux":
 			return `cmux:${kind.socketPath}`;
-		case "tern":
-			return `tern:${kind.socketPath}:${kind.pane}`;
 		case "webkit":
 			return `webkit:${kind.path}`;
 	}
@@ -246,7 +236,6 @@ export interface AcquireBrowserOptions {
 
 function isConnected(handle: BrowserHandle): boolean {
 	if ("client" in handle) return true;
-	if ("tern" in handle) return handle.tern.connected;
 	if ("webkit" in handle) return handle.webkit.client.connected;
 	return handle.browser.connected;
 }
@@ -461,11 +450,6 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 			});
 			return { key, kind, client, surface: kind.surface, refCount: 0 };
 		}
-		case "tern": {
-			const tern = new TernSocketClient({ socketPath: kind.socketPath });
-			await tern.connect();
-			return { key, kind, tern, refCount: 0 };
-		}
 		case "webkit":
 			return { key, kind, webkit: await WebKitHost.launch(kind.path, kind.viewer, opts.signal), refCount: 0 };
 		case "headless": {
@@ -515,7 +499,6 @@ function disconnect(handle: PuppeteerBrowserHandle, which: string): void {
 
 async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserOptions): Promise<void> {
 	if ("client" in handle) return handle.client.close();
-	if ("tern" in handle) return handle.tern.close();
 	// The WebKit host is omp's own process whoever asked: it stops with its last tab, `kill` or not.
 	if ("webkit" in handle) return await handle.webkit.close();
 	const kind = handle.kind.kind;

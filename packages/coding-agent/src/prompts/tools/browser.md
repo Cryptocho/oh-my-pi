@@ -96,17 +96,16 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - `fetchFile(url)`: downloads same-site/CORS URLs using page cookies (Chromium only).
 
 ## Browsers
-- Default (no `app`): relay (if enabled) > `browser.cdpUrl` > Tern > cmux > omp's own (WebKit, else managed Chromium). Subagents skip relay, Tern, and cmux — pass `app: "relay"` or `"tern"` explicitly if needed.
-- `app`: `"relay"` (user's Chrome), `"tern"`, `"webkit"`, `"chromium"` (managed), `"own"` (omp's own; skips relay/CDP/Tern/cmux), `"auto"` (default order without relay), a CDP/relay URL (`http://127.0.0.1:9222`), or an executable path (uses omp profile unless `argv` passes `--user-data-dir`).
-- `targets({app?})` lists adoptable pages/Tern blocks; pass a returned `target`, NEVER guess. `headed`: show/hide window per open (WebKit toggles live where viewer exists; elsewhere Chromium). `insecure`: per-tab TLS bypass.
+- Default (no `app`): relay (if enabled) > `browser.cdpUrl` > cmux > omp's own (WebKit, else managed Chromium). Subagents skip relay and cmux — pass `app: "relay"` explicitly if needed.
+- `app`: `"relay"` (user's Chrome), `"webkit"`, `"chromium"` (managed), `"own"` (omp's own; skips relay/CDP/cmux), `"auto"` (default order without relay), a CDP/relay URL (`http://127.0.0.1:9222`), or an executable path (uses omp profile unless `argv` passes `--user-data-dir`).
+- `targets({app?})` lists adoptable relay or CDP pages; pass a returned `target`, NEVER guess. `headed`: show/hide window per open (WebKit toggles live where viewer exists; elsewhere Chromium). `insecure`: per-tab TLS bypass.
 - WebKit: sees a visible focused window with no automation flag; `target` unsupported. Core ops are engine-native; `route`, `emulate` (`geolocation`/`locale`/`offline`), `vitals`, `reactEnable`, `init_scripts`, recording cursor overlay, and persistent `evaluate` changes inject into page world — AVOID on fingerprinting sites.
 - Relay (`app: "relay"`): no `target` opens a background tab (`url` navigates it); `target` borrows an existing tab by URL/title substring; reopening a name you or a parent opened keeps it. Multi-profile: `targets()` lists all running relays; pass a relay URL in `app` to pin one.
 {% if x11Guidance %}
 {{ x11Guidance }}
 {% endif %}
-- Tern: opens a passive WKWebView PiP over your pane (never steals focus; if open reports PiPs hidden, tell the user). `target` adopts an existing user browser block (pass `url` only when asked). Use `app: "own"` for parallel/headless scraping so PiPs don't stack.
-- Tern & WebKit limits vs Chromium:
-  - WebKit omits response bodies (`request(id)` has no `body`, `response.text()` throws — read via `evaluate`); Tern logs `fetch`/XHR + nav responses only.
+- WebKit limits vs Chromium:
+  - WebKit omits response bodies (`request(id)` has no `body`, `response.text()` throws — read via `evaluate`).
   - `route` supports `fetch`/`xhr` only; `page` in `tab.run` has no `page.on` listeners (use `tab.requests()`/`tab.waitForResponse`).
   - Unsupported APIs (`webmcp*`, `trace*`/`profile*`, WebKit `pdf`, some `emulate` options, CSS-transformed frames) or site quirks (DRM/speech) → reopen with `app: "chromium"`.
 

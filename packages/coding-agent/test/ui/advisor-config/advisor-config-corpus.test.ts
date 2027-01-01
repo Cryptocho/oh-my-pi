@@ -1,7 +1,7 @@
 /**
  * Corpus parity of the advisor-config overlay (`overlays/advisor-config`):
  * every case, both themes, replayed through keys, pointer reports, pastes,
- * native page events and the editor sheet's picker events.
+ * page actions and the editor sheet's picker events.
  */
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
@@ -12,8 +12,6 @@ import { type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/cor
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { loadWatchdogConfigFile, saveWatchdogConfigFile } from "../../../src/advisor/config";
-import { fullscreenMenuView } from "../../../src/modes/controllers/selector-views";
-import { nativeShell } from "../../helpers/native-shell";
 import { nodeAtKeypath } from "../overlays/panels/harness";
 import { caseFiles, checkStage, type Driven, hasCorpus, sendInput } from "../settings/harness";
 import { buildAdvisorConfig, STEPS } from "./fixture";
@@ -69,32 +67,6 @@ async function replay(file: string): Promise<{ passed: number; total: number; fa
 	}
 	return { passed, total: corpus.stages.length, failures };
 }
-
-test("prefs actions under the advisor sheet open, edit and save shared instructions", async () => {
-	await using ui = await nativeShell();
-	let saved: string | undefined;
-	const overlay = ui.shell.overlays.show(() => {
-		const { root } = buildAdvisorConfig("native-prefs", "dark", {
-			save: async (_scope, doc) => {
-				saved = doc.instructions;
-			},
-			close: () => ui.shell.overlays.closeAll(),
-		});
-		return fullscreenMenuView("advisor-config", root);
-	});
-	const sf = ui.sf;
-	const id = ui.node("prefs").id;
-	ui.send({ ev: "action", sf, id, act: "page", value: "shared" });
-	const editor = ui.node("editor");
-	const len = String(editor.p.text).length;
-	ui.send({ ev: "edit", sf, id: editor.id, len, from: 0, to: len, text: "New policy", cursor: 10 });
-	ui.send({ ev: "action", sf, id: ui.node("button", "submit").id, act: "submit" });
-	ui.send({ ev: "action", sf, id, act: "save" });
-	await Promise.resolve();
-	expect(saved).toBe("New policy");
-	ui.send({ ev: "action", sf, id, act: "close" });
-	expect(overlay.closed).toBe(true);
-});
 
 test("an unavailable advisor model survives confirmation until a replacement is selected", async () => {
 	await using temp = await TempDir.create("omp-advisor-picker-");

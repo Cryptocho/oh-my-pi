@@ -137,7 +137,7 @@ pickerSuite({
 			),
 			focus: d => d.root,
 			steps: {
-				"native rewind": d => void d.emit({ type: "action", key: "", act: "rewind", mods: [] }),
+				"rewind action": d => void d.emit({ type: "action", key: "", act: "rewind", mods: [] }),
 				screen: noop,
 			},
 		};

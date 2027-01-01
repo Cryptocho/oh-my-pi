@@ -2,8 +2,7 @@
 /**
  * Corpus checks for grouped reads (`transcript/read-group`): a {@link ReadGroup}
  * driven through the recorded steps (args, results, usage, toggles and renames),
- * its block described against each stage's native tree and
- * painted against its rows.
+ * its block painted against each stage's rows.
  */
 
 import { afterAll, describe, expect, test } from "bun:test";
@@ -12,14 +11,7 @@ import * as path from "node:path";
 import { createRoot, isUiNode, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	firstDiff,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/tools";
@@ -28,7 +20,6 @@ import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../../src/ui/tran
 import { USAGE_ITEMS } from "../../../src/modes/view-model/overlays/usage-row";
 
 const ALL_USAGE = new Set(USAGE_ITEMS);
-import { nativeShell } from "../../helpers/native-shell";
 
 // This file publishes corpus themes as the active theme; put the previous one back for later files.
 const restoreTheme = currentTheme();
@@ -84,7 +75,7 @@ const STEPS: Record<string, (group: ReadGroup) => void> = {
 	"native expand concise a": group => group.toggle("ca", false),
 };
 
-/** Drive a case through its stages; every native or row mismatch, labelled. */
+/** Drive a case through its stages; every painted-row mismatch, labelled. */
 function caseFailures(corpusCase: CorpusCase): string[] {
 	const env = corpusEnvironment(corpusCase.theme);
 	setCurrentTheme(loadThemeSync(corpusCase.theme));
@@ -100,8 +91,6 @@ function caseFailures(corpusCase: CorpusCase): string[] {
 		if (!step) throw new Error(`read group: unknown step ${JSON.stringify(stage.label)}`);
 		step(group);
 		const block = mounted();
-		const native = firstDiff(stageNative(corpusCase, index), describeTree(block, env));
-		if (native) failures.push(`${stage.label} native: ${native}`);
 		for (const width of corpusCase.widths) {
 			const diff = firstCellDiff(stage.rows[String(width)] ?? [], paintNode(env, block, width).rows);
 			if (diff) failures.push(`${stage.label} rows@${width}: ${diff}`);
@@ -127,7 +116,6 @@ function propsOf(node: UiNode): Record<string, unknown> {
 }
 
 if (!Bun.env.PI_UI_SCREEN_RUNNER) {
-	// A new node per delta made the native transcript re-send the whole block on every streamed argument.
 	test("streaming a read redraws the group's node in place", () => {
 		const group = new ReadGroup();
 		const block = mountBlock(group);
@@ -152,22 +140,6 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(block().children()[0]).toBe(row);
 		expect(group.presentation(group.entries()[0]!)).toBe("concise");
 		expect(propsOf(row).term).toMatchObject({ activityLine: expect.any(Object) });
-	});
-
-	test("opening a grouped Markdown preview leaves the other read folded", async () => {
-		const group = new ReadGroup({ showContentPreview: true });
-		for (const id of ["a", "b"]) {
-			group.updateArgs({ path: `${id}.md` }, id);
-			group.updateResult(result(`# ${id}\n\nContents`, { contentType: "text/markdown" }), false, id);
-		}
-		group.seal();
-		await using ui = await nativeShell();
-		const block = ui.shell.transcript.append(() => ReadGroupBlock({ group }));
-		ui.shell.transcript.settle(block);
-		const second = ui.node("card", "mb");
-		ui.send({ ev: "toggle", sf: ui.sf, id: second.id, collapsed: false });
-		expect(ui.node("card", "mb").p.collapsed).toBe(false);
-		expect(ui.node("card", "ma").p.collapsed).toBe(true);
 	});
 
 	const files = fs.existsSync(CASE_DIR)

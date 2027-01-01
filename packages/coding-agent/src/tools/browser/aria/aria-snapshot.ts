@@ -133,7 +133,7 @@ const LEGACY_SELECTOR_PREFIXES = ["p-aria/", "p-text/", "p-xpath/", "p-pierce/"]
 
 /**
  * Reject a selector no backend parses: a non-string, Playwright-only syntax outside a query-handler
- * prefix, or an unknown `p-<engine>/` prefix. The puppeteer and Tern parsers share it so both refuse the same input.
+ * prefix, or an unknown `p-<engine>/` prefix. The puppeteer and WebKit parsers share it so both refuse the same input.
  */
 export function assertSupportedSelector(selector: unknown): asserts selector is string {
 	assertSelectorString(selector);

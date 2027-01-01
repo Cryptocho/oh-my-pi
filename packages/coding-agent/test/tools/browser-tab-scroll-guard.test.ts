@@ -1,22 +1,22 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
-import { TernTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
-import { TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { WebKitTab } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/tab";
+import { WebKitProtocolClient } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/wire";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import { type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
+import { fakeWebKitClient, type FakeHost, startFakeHost } from "./browser-protocol-fake-host";
 
-let daemon: FakeDaemon | undefined;
-let client: TernSocketClient | undefined;
+let daemon: FakeHost | undefined;
+let client: WebKitProtocolClient | undefined;
 
 afterEach(async () => {
 	client?.close();
 	await daemon?.close();
 });
 
-/** A tab on a fake Tern daemon that answers every op, so only argument handling can fail a call; returns its wheel steps. */
-async function openTab(): Promise<{ tab: TernTab; wheels: () => Array<Record<string, unknown>> }> {
-	const fake = await startFakeDaemon(op => {
+/** A tab on a fake WebKit host that answers every op, so only argument handling can fail a call; returns its wheel steps. */
+async function openTab(): Promise<{ tab: WebKitTab; wheels: () => Array<Record<string, unknown>> }> {
+	const fake = await startFakeHost(op => {
 		// The viewport centre a page scroll wheels over comes from the kit's `geometry` read.
 		if (op.op === "eval" && Array.isArray(op.args) && op.args[0] === "geometry") {
 			return { ok: { value: { value: { innerWidth: 800, innerHeight: 600 } } } };
@@ -24,8 +24,8 @@ async function openTab(): Promise<{ tab: TernTab; wheels: () => Array<Record<str
 		return { ok: {} };
 	});
 	daemon = fake;
-	client = new TernSocketClient({ socketPath: fake.socketPath });
-	const tab = new TernTab({
+	client = fakeWebKitClient(fake.socketPath);
+	const tab = new WebKitTab({
 		client,
 		block: 7,
 		name: "main",

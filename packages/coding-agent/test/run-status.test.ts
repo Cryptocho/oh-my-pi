@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
 	disposeProgramStatus,
 	holdBlockedStatus,
@@ -61,12 +61,10 @@ function decodedMsg(sequence: string): Uint8Array {
 describe("run status OSC 7501 reporting", () => {
 	let writes: string[];
 	let restoreTerminal: () => void;
-	let shownByTerminal: Mock<typeof titleGenerator.setTerminalTitleStateShownByTerminal>;
 
 	beforeEach(() => {
 		// The title is a separate surface with its own suite; keep its writes and spinner out of these.
 		vi.spyOn(titleGenerator, "setTerminalTitleState").mockImplementation(() => {});
-		shownByTerminal = vi.spyOn(titleGenerator, "setTerminalTitleStateShownByTerminal").mockImplementation(() => {});
 		({ writes, restore: restoreTerminal } = captureTerminalWrites());
 		// Order-independent baseline: the UI owns the terminal, reporting on, idle reported.
 		initProgramStatus();
@@ -162,18 +160,6 @@ describe("run status OSC 7501 reporting", () => {
 		for (const id of ids) expect(id).toMatch(/^jobs\/[A-Za-z0-9_.+-]{1,32}$/);
 		const title = Buffer.from(reportFields(writes[0]!).get("title")!, "base64");
 		expect(title.length).toBeLessThanOrEqual(192);
-	});
-
-	it("hands the run state to a terminal only while it confirmed OSC 7501 and reporting is on", () => {
-		setProgramStatusSupported(true);
-		expect(shownByTerminal).toHaveBeenLastCalledWith(true);
-		setProgramStatusEnabled(false);
-		expect(shownByTerminal).toHaveBeenLastCalledWith(false);
-		setProgramStatusEnabled(true);
-		expect(shownByTerminal).toHaveBeenLastCalledWith(true);
-		// A new UI claim starts unconfirmed: its probe has not been answered yet.
-		initProgramStatus();
-		expect(shownByTerminal).toHaveBeenLastCalledWith(false);
 	});
 
 	it("cuts a long msg on a character boundary within the protocol's 2048-byte decoded limit", () => {

@@ -4,7 +4,6 @@
  */
 import { describe, expect, test, vi } from "bun:test";
 import { createRoot, signal } from "@oh-my-pi/pi-tui";
-import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
@@ -334,28 +333,6 @@ describe("history recall with attachments", () => {
 		return made;
 	};
 
-	test("native send submits only its own prompt and keeps the displaced image draft for recall", () => {
-		const { composer, type } = withImage("/tmp/shot.png");
-		const persisted: string[] = [];
-		composer.setHistory([], text => persisted.push(text));
-		composer.insertTextAttachment("draft attachment");
-		const draft = composer.expandedText();
-		composer.onSubmit = text => {
-			expect([composer.pendingImages, composer.pendingImageLinks, composer.chips()]).toEqual([[], [], []]);
-			composer.addToHistory(text);
-		};
-		bubbleEvent(pathTo([composer.node], composer.field), { type: "send", key: "composer", text: "independent" });
-		expect(persisted).toEqual(["independent"]);
-		expect(composer.text()).toBe("");
-		type(UP);
-		expect(composer.expandedText()).toBe("independent");
-		expect(composer.pendingImages).toEqual([]);
-		type(UP);
-		expect(composer.expandedText()).toBe(draft);
-		expect(composer.pendingImages).toEqual([IMAGE]);
-		expect(composer.pendingImageLinks).toEqual(["/tmp/shot.png"]);
-	});
-
 	test("a submission the app recorded recalls with its chips, pastes and images", () => {
 		const { composer, type } = withImage("/tmp/shot.png");
 		const sent: string[] = [];
@@ -517,15 +494,12 @@ describe("the completion popup's items", () => {
 			value: "/tmp/work/notes.md",
 			label: "notes.md",
 			description: "work/notes.md",
-			nativeDetail: "/tmp/work",
-			iconName: "file",
+			icon: "file",
 		},
 		{
 			value: "/tmp/work/notes.model",
 			label: "notes.model",
-			description: "Model: demo/demo",
-			nativeDetail: "Switch model",
-			state: "demo/demo",
+			description: "Switch model",
 		},
 	];
 	const typed = async (text: string) => {
@@ -547,24 +521,28 @@ describe("the completion popup's items", () => {
 			?.children()
 			.map(node => node.props()) ?? [];
 
-	test("mark the typed last path segment and carry the provider's native detail and state", async () => {
+	test("mark the typed last path segment and preserve terminal completion details", async () => {
 		const { composer, type } = await typed("/tmp/work/Notes.m");
 		expect(popupItems(composer)).toMatchObject([
 			{
-				icon: "file",
-				label: [{ s: "mark", t: "notes.m" }, { t: "d" }],
-				detail: [{ s: "muted", t: "/tmp/work" }],
+				label: [{ s: "muted", t: "file " }, { s: "mark", t: "notes.m" }, { t: "d" }],
+				term: { glyph: "file", label: "notes.md", detail: "work/notes.md" },
 			},
 			{
 				label: [{ s: "mark", t: "notes.m" }, { t: "odel" }],
-				detail: [{ s: "muted", t: "Switch model" }],
-				value: [{ s: "muted", t: "demo/demo" }],
+				term: { label: "notes.model", detail: "Switch model" },
 			},
 		]);
 		type("d");
 		await settle();
 		// A label typed whole is one marked span, with no empty rest.
-		expect(popupItems(composer)[0]).toMatchObject({ label: [{ s: "mark", t: "notes.md" }] });
+		expect(popupItems(composer)[0]).toMatchObject({
+			label: [
+				{ s: "muted", t: "file " },
+				{ s: "mark", t: "notes.md" },
+			],
+			term: { glyph: "file", label: "notes.md", detail: "work/notes.md" },
+		});
 	});
 
 	test("draws the selected completion with the terminal preset's cursor", async () => {
@@ -598,12 +576,11 @@ describe("pending compaction", () => {
 	test("Backspace at offset 0 cancels the queued compaction, while Backspace inside text edits normally", () => {
 		const cancelled: string[] = [];
 		const { composer, type } = make({ text: "hi" });
-		composer.addActionHandler(act => {
-			if (act !== "compaction.cancel") return false;
-			cancelled.push(act);
+		composer.onCancelPendingCompaction = () => {
+			cancelled.push("compaction.cancel");
 			composer.setState({});
 			return true;
-		});
+		};
 		composer.setState({ pendingCompaction: { method: "spotlight", targetTokens: 64_000 } });
 
 		// Caret at end: Backspace deletes draft text, keeping the compaction.
@@ -684,74 +661,29 @@ describe("push-to-talk mic glyph", () => {
 	});
 });
 
-describe("push-to-talk where Tern reports holds", () => {
-	function hosted(options: ComposerOptions = {}, keys: readonly string[] = ["space"]) {
+describe("push-to-talk hold detection", () => {
+	function setupHold(options: ComposerOptions = {}, keys: readonly string[] = ["space"]) {
 		const made = make(options);
-		const feature = signal(true);
-		const enabled = signal(true);
 		const events: string[] = [];
 		made.composer.setSpaceHold(keys, {
-			enabled: () => enabled(),
-			hosted: () => feature(),
+			enabled: () => true,
 			onStart: () => events.push("start"),
 			onEnd: () => events.push("end"),
 		});
-		const hold = (on: boolean, key = "space") =>
-			made.composer.field.handlers.onHold?.({ type: "hold", key: "input", held: key, on });
-		const listed = () => (made.composer.field.props() as { hold?: readonly string[] }).hold;
-		return { ...made, feature, enabled, events, hold, listed };
+		return { ...made, events };
 	}
-
-	test("a held Space takes back the space its press typed and starts; its end stops", () => {
-		const { composer, type, events, hold } = hosted({ text: "hi" });
-		type(" ");
-		expect(composer.text()).toBe("hi ");
-		hold(true);
-		expect(composer.text()).toBe("hi");
-		expect(events).toEqual(["start"]);
-		hold(false);
-		hold(false);
-		expect(events).toEqual(["start", "end"]);
-	});
-
-	test("a hold keeps the space when the draft changed after it was typed", () => {
-		const { composer, type, events, hold } = hosted({ text: "hi" });
-		type(" ", "x");
-		hold(true);
-		expect(composer.text()).toBe("hi x");
-		expect(events).toEqual(["start"]);
-	});
-
-	test("Space presses at auto-repeat cadence keep typing and start nothing; without the feature the cadence does", () => {
+	test("Space presses at auto-repeat cadence start and stop push-to-talk", () => {
 		const now = vi.spyOn(performance, "now").mockReturnValue(1000);
-		const { composer, type, events, feature } = hosted();
+		const { composer, type, events } = setupHold();
 		try {
 			type(" ", " ", " ", " ");
-			expect(composer.text()).toBe("    ");
-			expect(events).toEqual([]);
-			feature.set(false);
-			type(" ", " ", " ", " ");
-			expect(composer.text()).toBe("    ");
 			expect(events).toEqual(["start"]);
+			expect(composer.text()).toBe("");
+			type("x");
+			expect(events).toEqual(["start", "end"]);
 		} finally {
 			composer.setSpaceHold([], undefined);
 			now.mockRestore();
 		}
-	});
-
-	test("the field lists the keys, in Tern's names, exactly while push-to-talk applies", () => {
-		const { type, feature, enabled, listed } = hosted({ vim: true }, ["space", "ctrl+super+pageUp"]);
-		expect(listed()).toEqual(["space", "ctrl+cmd+page_up"]);
-		type("\x1b");
-		expect(listed()).toBeUndefined();
-		type("i");
-		expect(listed()).toEqual(["space", "ctrl+cmd+page_up"]);
-		enabled.set(false);
-		expect(listed()).toBeUndefined();
-		enabled.set(true);
-		feature.set(false);
-		expect(listed()).toBeUndefined();
-		const off = hosted({}, []);
-		expect(off.listed()).toBeUndefined();
 	});
 });

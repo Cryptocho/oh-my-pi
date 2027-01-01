@@ -34,18 +34,6 @@ test("a host-route call hands the native peer the configured devices and microph
 			subscribe: () => () => {},
 		} as unknown as LiveSessionControllerOptions["session"],
 		extractAssistantText: () => "",
-		// No remote viewers: the call takes the host route, with the devices the settings name.
-		remoteAudio: {
-			state: () => ({ endpoints: [] }),
-			offer: async () => "",
-			answer: async () => {},
-			mute: async () => {},
-			close: async () => {},
-		},
-		hostDevices: () => ({
-			inputs: [{ id: "usb-mic", name: "USB Microphone", isDefault: false }],
-			outputs: [{ id: "desk-speakers", name: "Desk Speakers", isDefault: false }],
-		}),
 		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
 	});
 

@@ -98,7 +98,7 @@ If omitted, export code derives defaults from resolved theme colors.
 
 ### `terminal` section (optional)
 
-Describes the terminal the theme was made for, for hosts that paint the terminal themselves (Tern); omp never sets the terminal's colors. `terminal.ansi` (exactly 16 entries, ANSI 0–15) is also the palette colorful Markdown paints from; a theme without it falls back to the terminal's own ANSI colors. Agent name colors draw on `terminal.ansi` first and check contrast against `terminal.background`.
+Describes the terminal's palette; omp never sets the terminal's colors. `terminal.ansi` (exactly 16 entries, ANSI 0–15) is also the palette colorful Markdown paints from; a theme without it falls back to the terminal's own ANSI colors. Agent name colors draw on `terminal.ansi` first and check contrast against `terminal.background`.
 
 ### `symbols` section (optional)
 
@@ -112,7 +112,7 @@ Runtime precedence:
 2. theme JSON `symbols.preset`
 3. fallback `"unicode"`
 
-In interactive mode, a successful Glyph Protocol handshake upgrades a Unicode preset whose setting provenance is `default` to Nerd Font icons without changing the saved setting. An explicitly configured preset, including `unicode`, is not upgraded. A live Tern native surface forces the Nerd preset process-locally and restores the user's preset when it closes.
+In interactive mode, a successful Glyph Protocol handshake upgrades a Unicode preset whose setting provenance is `default` to Nerd Font icons without changing the saved setting. An explicitly configured preset, including `unicode`, is not upgraded.
 
 Invalid override keys are ignored and logged (`logger.debug`).
 
@@ -120,7 +120,7 @@ Invalid override keys are ignored and logged (`logger.debug`).
 
 All outlined chrome — tool-result frames, overlays, the editor, the welcome banner — draws with the `boxRound.*` tokens: rounded corners (`╭╮╰╯`) plus tee/cross junctions (`├┤┬┴┼`, which have no rounded Unicode form, so they are sourced from the `boxSharp.*` tokens). Markdown tables are the sole exception and keep the fully sharp `boxSharp.*` set (`┌┐└┘`).
 
-Markdown code fences are not framed by default: they render as their literal fence rows (` ```lang ` and ` ``` `) colored with `mdCodeBlockBorder`, with the body between them (indented two spaces in thinking blocks, flush left in assistant replies). No `boxRound.*` or `boxSharp.*` token affects them. With the `tui.codeFrame` setting on (off by default), the fence rows are replaced by a dashed hairline carrying the language above the code (`╌╌ ts ╌╌╌╌╌╌╌╌╌`) and a bare one below it, colored with `mdCodeBlockBorder`; the hairline glyph is `╌` (`-` under the ascii symbol preset) and is not a themeable token. Indented (four-space) code blocks, which the renderer draws with the same rows, are framed too. Hairlines are at most 80 cells wide, like a thematic break. The frame adds no characters to the code rows and no side rails, so selecting them in the terminal copies the same text as without the setting (source tabs are expanded to spaces either way); selecting the whole block copies the hairlines in place of the ` ``` ` fence rows. The setting applies to the plain terminal renderer only: Tern's native view is sent the Markdown without the host's Markdown look, so it does not frame code blocks.
+Markdown code fences are not framed by default: they render as their literal fence rows (` ```lang ` and ` ``` `) colored with `mdCodeBlockBorder`, with the body between them (indented two spaces in thinking blocks, flush left in assistant replies). No `boxRound.*` or `boxSharp.*` token affects them. With the `tui.codeFrame` setting on (off by default), the fence rows are replaced by a dashed hairline carrying the language above the code (`╌╌ ts ╌╌╌╌╌╌╌╌╌`) and a bare one below it, colored with `mdCodeBlockBorder`; the hairline glyph is `╌` (`-` under the ascii symbol preset) and is not a themeable token. Indented (four-space) code blocks, which the renderer draws with the same rows, are framed too. Hairlines are at most 80 cells wide, like a thematic break. The frame adds no characters to the code rows and no side rails, so selecting them in the terminal copies the same text as without the setting (source tabs are expanded to spaces either way); selecting the whole block copies the hairlines in place of the ` ``` ` fence rows.
 
 Override behavior follows from that split:
 

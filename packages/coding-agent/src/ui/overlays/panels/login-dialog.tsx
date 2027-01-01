@@ -15,7 +15,7 @@
  */
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthPrompt } from "@oh-my-pi/pi-ai/oauth/types";
-import { type JSXNode, nativeRendering, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
+import { type JSXNode, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import "../../styles/panels/login-dialog";
@@ -373,8 +373,7 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 				pieces: state.pieces(),
 				caret: state.focused() && !state.terminalCursor(),
 			})}
-			// The terminal's dialog box; Tern draws the sheet alone and gets a bare column where it is mounted.
-			role={() => (nativeRendering() ? undefined : "omp.login")}
+			role="omp.login"
 			onKey={key => {
 				if (matchesSelectCancel(key)) state.cancel();
 				else if (getKeybindings().matches(key, "tui.input.submit")) state.submit();

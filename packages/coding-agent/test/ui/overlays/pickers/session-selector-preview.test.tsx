@@ -1,21 +1,14 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The session picker's native and terminal surfaces, including late listing metadata.
+ * Session picker metadata and terminal rendering.
  */
 import { describe, expect, test } from "bun:test";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { SessionSelectorEntry } from "../../../../src/modes/view-model/overlays/session-selector";
 import { SessionSelector, type SessionSelectorProps } from "../../../../src/ui/overlays/pickers/session-selector";
 
 const NOW = Date.parse("2026-11-23T12:00:00Z");
-
-interface Described {
-	readonly k: string;
-	readonly p?: Record<string, unknown>;
-	readonly c?: readonly Described[];
-}
 
 const preliminary: SessionSelectorEntry = {
 	path: "/w/a/s.jsonl",
@@ -34,8 +27,10 @@ const complete: SessionSelectorEntry = {
 	allMessagesText: "first prompt\nlast answer",
 };
 
-function mount(props: Partial<SessionSelectorProps>): { picker(): Described; dispose(): void } {
-	const env = corpusEnvironment("dark");
+function mount(props: Partial<SessionSelectorProps>): {
+	picker(): Record<string, unknown>;
+	dispose(): void;
+} {
 	const term = createTestTerminal(
 		() => ({
 			layer: (
@@ -60,35 +55,18 @@ function mount(props: Partial<SessionSelectorProps>): { picker(): Described; dis
 					.map(find)
 					.find(found => found !== undefined);
 	const picker = find(term.surface.layer()[0]!)!;
-	return { picker: () => describeTree(picker, env) as Described, dispose: () => term.dispose() };
+	return { picker: () => picker.props() as Record<string, unknown>, dispose: () => term.dispose() };
 }
 
-describe("session picker for Tern", () => {
-	test("the compact row gains its real project tooltip when its listing completes", async () => {
-		const listing = Promise.withResolvers<readonly SessionSelectorEntry[]>();
-		const { picker, dispose } = mount({ completeSessions: listing.promise });
-		try {
-			const tooltip = (): string | undefined => {
-				const items = picker().p?.items;
-				return Array.isArray(items) ? items[0]?.title : undefined;
-			};
-			expect(tooltip()).not.toContain("/w/a");
-			listing.resolve([complete]);
-			await listing.promise;
-			expect(tooltip()).toContain("/w/a");
-		} finally {
-			dispose();
-		}
-	});
-
+describe("session picker metadata", () => {
 	test("the placeholder names the project folder, under an import picker's heading too", () => {
 		const named = mount({ projectName: "work" });
 		const titled = mount({ projectName: "work", title: "Import Codex Session" });
 		const bare = mount({});
 		try {
-			expect(named.picker().p?.placeholder).toBe("Search sessions in work…");
-			expect(titled.picker().p?.placeholder).toBe("Search sessions in work…");
-			expect(bare.picker().p?.placeholder).toBe("Search sessions…");
+			expect(named.picker().placeholder).toBe("Search sessions in work…");
+			expect(titled.picker().placeholder).toBe("Search sessions in work…");
+			expect(bare.picker().placeholder).toBe("Search sessions…");
 		} finally {
 			named.dispose();
 			titled.dispose();

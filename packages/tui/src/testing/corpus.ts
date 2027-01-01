@@ -1,11 +1,4 @@
-/**
- * Corpus checks: compare a pi-tui tree against a captured stage of today's UI.
- *
- * A corpus case (`packages/tui/test/corpus/<screen>/<case>.<theme>.json`)
- * records, per stage, the terminal rows at several widths and the native
- * (TSP) tree. A reimplemented screen passes a stage when its tree describes
- * to the same native tree and the terminal backend paints the same rows.
- */
+/** Corpus checks: compare terminal rows at several captured widths. */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { UiNode } from "../node";
@@ -19,8 +12,6 @@ import "../term/painters";
 export interface CorpusStage {
 	readonly label: string;
 	readonly rows: Readonly<Record<string, readonly string[]>>;
-	/** Expanded native tree; `"same"` repeats the previous stage's. */
-	readonly native: unknown;
 	readonly cursor?: Readonly<Record<string, { row: number; col: number } | null>>;
 	readonly note?: unknown;
 }
@@ -75,23 +66,13 @@ export const CORPUS_NOW = 1_700_000_000_000;
  * (`dark`/`light`) and the pinned clock. Move the clock with `setNow` to
  * reproduce spinner frames and elapsed times a stage recorded.
  *
- * The theme also becomes the active theme (`currentTheme`), as it was in the
- * captured app: screens that build styled native spans read it, so a case
- * never depends on whichever theme an earlier test file left active.
+ * The theme also becomes the active theme (`currentTheme`), so a case never
+ * depends on whichever theme an earlier test file left active.
  */
 export function corpusEnvironment(themeName: string): StaticEnvironment {
 	const theme = loadThemeSync(themeName);
 	setCurrentTheme(theme);
 	return staticEnvironment(theme, { now: CORPUS_NOW });
-}
-
-/** The native tree of stage `index`, resolving `"same"`. */
-export function stageNative(corpusCase: CorpusCase, index: number): unknown {
-	for (let i = index; i >= 0; i--) {
-		const native = corpusCase.stages[i]!.native;
-		if (native !== "same") return native;
-	}
-	return null;
 }
 
 function clean(value: unknown): unknown {
@@ -109,10 +90,9 @@ function clean(value: unknown): unknown {
 }
 
 /**
- * The native (TSP) tree a node describes to, in the corpus's expanded form:
- * `{ k, key?, p?, c? }` with props sorted and undefined/function values
- * dropped, without the terminal-only `term` prop; `canvas` becomes a `rows`
- * node painted at `cols`.
+ * A node's semantic component tree in expanded form: `{ k, key?, p?, c? }`
+ * with props sorted and undefined/function values dropped; `canvas` becomes
+ * a `rows` node painted at `cols`.
  */
 export function describeTree(node: UiNode, env: PaintEnvironment, cols = 80): unknown {
 	return untrack(() => {
@@ -122,9 +102,9 @@ export function describeTree(node: UiNode, env: PaintEnvironment, cols = 80): un
 		const out: Record<string, unknown> = { k: node.kind };
 		const key = node.key();
 		if (key !== undefined) out.key = key;
-		// `term` carries terminal-only look facts and `prepared` a note to the backend; neither is sent.
-		const { term: _term, prepared: _prepared, ...wire } = node.props() as Record<string, unknown>;
-		const props = clean(wire) as Record<string, unknown>;
+		// `term` carries terminal-only look facts and `prepared` a note to the backend; neither is part of the component snapshot.
+		const { term: _term, prepared: _prepared, ...componentProps } = node.props() as Record<string, unknown>;
+		const props = clean(componentProps) as Record<string, unknown>;
 		if (Object.keys(props).length > 0) out.p = props;
 		const reveal = node.reveal();
 		if (reveal !== undefined) out.reveal = clean(reveal);
@@ -160,13 +140,11 @@ export interface StageCheck {
 	readonly label: string;
 	/** Per width: null when equal, else a description of the first differing row. */
 	readonly rows: Readonly<Record<string, string | null>>;
-	/** Null when the native trees are equal. */
-	readonly native: string | null;
 }
 
 /**
  * Compare `tree` against stage `index` of `corpusCase`: rows at every
- * recorded width (painted in `env`) and the described native tree.
+ * recorded width, painted in `env`.
  */
 export function checkStage(corpusCase: CorpusCase, index: number, tree: UiNode, env: PaintEnvironment): StageCheck {
 	const stage = corpusCase.stages[index]!;
@@ -183,11 +161,10 @@ export function checkStage(corpusCase: CorpusCase, index: number, tree: UiNode, 
 		}
 		rows[String(width)] = diff;
 	}
-	const native = firstDiff(stageNative(corpusCase, index), describeTree(tree, env));
-	return { label: stage.label, rows, native };
+	return { label: stage.label, rows };
 }
 
 /** Whether a stage check found no difference. */
 export function stagePassed(check: StageCheck): boolean {
-	return check.native === null && Object.values(check.rows).every(diff => diff === null);
+	return Object.values(check.rows).every(diff => diff === null);
 }

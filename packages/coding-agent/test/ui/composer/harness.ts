@@ -11,7 +11,7 @@ import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { type PaintEnvironment, paintNode, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { widgetFor, widgetState } from "@oh-my-pi/pi-tui/term/widgets";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import { type CorpusCase, describeTree, stageNative } from "@oh-my-pi/pi-tui/testing/corpus";
+import type { CorpusCase } from "@oh-my-pi/pi-tui/testing/corpus";
 import { type Signal, signal } from "@oh-my-pi/pi-tui";
 import {
 	type AutocompleteItem,
@@ -244,12 +244,10 @@ export async function settle(): Promise<void> {
 	for (let i = 0; i < 16; i++) await Promise.resolve();
 }
 
-/** Differences between a stage and the tree: native (props may add, never change), rows and cursor per width. */
+/** Differences between a stage and the terminal rows and cursor per width. */
 export function compareStage(corpusCase: CorpusCase, index: number, tree: UiNode, env: PaintEnvironment): string[] {
 	const stage = corpusCase.stages[index]!;
 	const problems: string[] = [];
-	const native = subsetDiff(stageNative(corpusCase, index), describeTree(tree, env), "$");
-	if (native) problems.push(`native ${native}`);
 	for (const width of corpusCase.widths) {
 		const block = paintNode(env, tree, width);
 		const rows = firstCellDiff(stage.rows[String(width)] ?? [], block.rows);
@@ -260,22 +258,4 @@ export function compareStage(corpusCase: CorpusCase, index: number, tree: UiNode
 			problems.push(`w${width} cursor expected ${JSON.stringify(expected)} got ${JSON.stringify(actual)}`);
 	}
 	return problems;
-}
-
-/** First difference, where `actual` props (`p`) may carry extra entries. */
-export function subsetDiff(expected: unknown, actual: unknown, at: string): string | null {
-	if (Object.is(expected, actual)) return null;
-	if (typeof expected !== "object" || expected === null || typeof actual !== "object" || actual === null)
-		return `${at}: expected ${JSON.stringify(expected)?.slice(0, 200)} got ${JSON.stringify(actual)?.slice(0, 200)}`;
-	if (Array.isArray(expected) !== Array.isArray(actual)) return `${at}: array vs object`;
-	const e = expected as Record<string, unknown>;
-	const a = actual as Record<string, unknown>;
-	const additive = at.endsWith(".p");
-	for (const k in e) {
-		const diff = subsetDiff(e[k], a[k], `${at}.${k}`);
-		if (diff) return diff;
-	}
-	if (!additive)
-		for (const k in a) if (!(k in e)) return `${at}.${k}: unexpected ${JSON.stringify(a[k])?.slice(0, 200)}`;
-	return null;
 }

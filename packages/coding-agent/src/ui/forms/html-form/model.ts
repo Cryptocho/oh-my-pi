@@ -192,8 +192,6 @@ export class HtmlFormModel {
 	readonly layout: FormLayout;
 	/** The keys reach one field only: Enter on it submits, there being no next field to move to. */
 	readonly sole: boolean;
-	/** Whether Tern draws the form: it sits in the transcript there, hiding nothing, so it never hides. */
-	readonly #native: () => boolean;
 	readonly answers = signal<readonly FieldAnswer[]>([]);
 	readonly active = signal<Active>(0);
 	/** Highlighted row of the active choice field: an option index or {@link OTHER_ROW}. */
@@ -207,7 +205,7 @@ export class HtmlFormModel {
 	/**
 	 * The card as the terminal last drew it, for the field and row it drew: rows of the open group
 	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
-	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
+	 * Undefined before the first paint.
 	 */
 	painted: Painted | undefined;
 	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
@@ -240,8 +238,6 @@ export class HtmlFormModel {
 			focused?: boolean;
 			/** Vim mode: the text boxes take Vim keys (a password stays plain) and `j`/`k` step between option rows. */
 			vim?: DialogVim;
-			/** Whether Tern draws the form (reactive); a plain terminal when omitted. */
-			native?: () => boolean;
 			/**
 			 * Buttons beside Cancel and Submit that end the form without submitting it. With any, ←/→ on
 			 * the Submit row picks among Submit, them and Cancel, and Enter presses the one picked.
@@ -253,7 +249,6 @@ export class HtmlFormModel {
 		this.form = form;
 		this.questions = fieldQuestions(form);
 		this.layout = formLayout(form);
-		this.#native = options.native ?? (() => false);
 		this.#callbacks = callbacks;
 		this.focused = signal(options.focused ?? true);
 		this.answers.set(form.fields.map(emptyAnswer));
@@ -362,7 +357,7 @@ export class HtmlFormModel {
 		}
 	}
 
-	/** An edit from the mounted native field, against the text the terminal actually drew. */
+	/** An edit from the mounted field, against the text the terminal actually drew. */
 	edit(box: TextBox, edit: TextEdit): void {
 		const active = this.#activeBox();
 		if (!active || boxKey(box) !== boxKey(active)) return;
@@ -949,13 +944,11 @@ export class HtmlFormModel {
 		const id = listKeyId(key);
 		const hidden = untrack(this.hidden);
 		if (getKeybindings().matches(key, "app.ask.hide")) {
-			if (!this.#native()) {
-				// A hidden form shows no dropdown.
-				batch(() => {
-					this.hidden.set(!hidden);
-					this.dropdown.set(undefined);
-				});
-			}
+			// A hidden form shows no dropdown.
+			batch(() => {
+				this.hidden.set(!hidden);
+				this.dropdown.set(undefined);
+			});
 			return true;
 		}
 		if (!hidden) {
@@ -1329,7 +1322,7 @@ export class HtmlFormModel {
 		}
 	}
 
-	// ─── Pointer / native events ────────────────────────────────────────────
+	// ─── UI actions and selection events ────────────────────────────────────
 
 	/** A UI action (`open:<field>`, `pick:<field>:<option>`, `note`, `save-note`, `submit`, `cancel`). */
 	action(act: string, key: string): void {

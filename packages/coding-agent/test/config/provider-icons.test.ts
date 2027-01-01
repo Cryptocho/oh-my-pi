@@ -5,12 +5,10 @@ import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
-	configuredProviderIconValue,
+	configuredProviderIcon,
 	providerIconPng,
-	saveProviderIcon,
 	setConfiguredProviderIcons,
 	showProviderIconsFrom,
-	writeProviderIconValue,
 } from "@oh-my-pi/pi-coding-agent/config/provider-icons";
 import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
@@ -70,39 +68,11 @@ describe("providerIconPng", () => {
 	});
 });
 
-describe("writeProviderIconValue", () => {
+describe("configuredProviderIcon", () => {
 	let dir: string | undefined;
 	afterEach(() => {
 		if (dir) removeSyncWithRetries(dir);
 		dir = undefined;
-	});
-
-	test("sets and clears `providerIcons`, leaving `providers` and comments untouched", async () => {
-		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
-		const file = path.join(dir, "models.yml");
-		fs.writeFileSync(file, "# my providers\nproviders:\n  local:\n    baseUrl: http://localhost:1234 # lan box\n");
-
-		await writeProviderIconValue(file, "local", "cpu");
-		await writeProviderIconValue(file, "openai", "provider-icons/openai.png");
-		expect(Bun.YAML.parse(fs.readFileSync(file, "utf8"))).toEqual({
-			providers: { local: { baseUrl: "http://localhost:1234" } },
-			providerIcons: { local: "cpu", openai: "provider-icons/openai.png" },
-		});
-
-		await writeProviderIconValue(file, "local", undefined);
-		await writeProviderIconValue(file, "openai", undefined);
-		const text = fs.readFileSync(file, "utf8");
-		expect(text).toContain("# my providers");
-		expect(text).toContain("# lan box");
-		expect(Bun.YAML.parse(text)).toEqual({ providers: { local: { baseUrl: "http://localhost:1234" } } });
-	});
-
-	test("fills a bare `providerIcons:` key", async () => {
-		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
-		const file = path.join(dir, "models.yml");
-		fs.writeFileSync(file, "providerIcons:\n");
-		await writeProviderIconValue(file, "local", "cpu");
-		expect(Bun.YAML.parse(fs.readFileSync(file, "utf8"))).toEqual({ providerIcons: { local: "cpu" } });
 	});
 
 	test("a provider's icon alone loads, shows, and leaves implicit discovery of that provider on", async () => {
@@ -115,7 +85,7 @@ describe("writeProviderIconValue", () => {
 			showProviderIconsFrom(file);
 			expect(registry.getError()).toBeUndefined();
 			expect(registry.getDiscoverableProviders()).toContain("ollama");
-			expect(configuredProviderIconValue("ollama")).toBe("cpu");
+			expect(configuredProviderIcon("ollama")).toEqual({ icon: "cpu" });
 		} finally {
 			setConfiguredProviderIcons(file, {});
 			authStorage.close();
@@ -131,30 +101,10 @@ describe("writeProviderIconValue", () => {
 			showProviderIconsFrom(shown);
 			setConfiguredProviderIcons(other, { local: "bug" });
 			setConfiguredProviderIcons(path.join(dir, "missing", "models.yml"), {});
-			expect(configuredProviderIconValue("local")).toBe("cpu");
+			expect(configuredProviderIcon("local")).toEqual({ icon: "cpu" });
 		} finally {
 			setConfiguredProviderIcons(shown, {});
 			setConfiguredProviderIcons(other, {});
-		}
-	});
-
-	test("a new picture gets a new file, so the saved value changes", async () => {
-		dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-provider-icons-"));
-		const file = path.join(dir, "models.yml");
-		const picture = path.join(dir, "pic.png");
-		const iconOf = (): string => /local: (\S+)/.exec(fs.readFileSync(file, "utf8"))?.[1] ?? "";
-		try {
-			fs.writeFileSync(picture, encodeRawPng(new Uint8Array([255, 0, 0]), 1, 1, 3));
-			await saveProviderIcon(file, "local", { kind: "image", path: picture });
-			const first = iconOf();
-			fs.writeFileSync(picture, encodeRawPng(new Uint8Array([0, 0, 255]), 1, 1, 3));
-			await saveProviderIcon(file, "local", { kind: "image", path: picture });
-			const second = iconOf();
-			expect(second).not.toBe(first);
-			expect(fs.existsSync(path.join(dir, first))).toBe(true);
-			expect(fs.existsSync(path.join(dir, second))).toBe(true);
-		} finally {
-			setConfiguredProviderIcons(file, {});
 		}
 	});
 });

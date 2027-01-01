@@ -4,16 +4,16 @@ This document maps terminal input and rendering ownership in interactive mode. S
 
 ## Ownership
 
-- **`packages/tui`** (`@oh-my-pi/pi-tui`) owns terminal lifecycle (`host.ts`), the driver (`driver/`: input decoding, probes, the frame writer `driver/output/writer.ts`, images), the terminal backend (`term/backend.ts`: history batches, commit frontier, natural streaming, viewport allocation, replay, shutdown flush), painters (`term/painters/`) and the native Tern backend (`native/`).
+- **`packages/tui`** (`@oh-my-pi/pi-tui`) owns terminal lifecycle (`host.ts`), the driver (`driver/`: input decoding, probes, the frame writer `driver/output/writer.ts`, images), the terminal backend (`term/backend.ts`: history batches, commit frontier, natural streaming, viewport allocation, replay, shutdown flush), and painters (`term/painters/`).
 - **`packages/coding-agent`** owns session semantics: it builds the surface (`src/modes/interactive/`: the transcript as `main`, composer/status/HUD as `dock`) and settles blocks when messages and tools finalize. Tool looks render viewport allocations (`src/ui/styles/tools/block.ts`).
 
 The terminal backend never interprets messages, tools or transcript blocks: it sees `main` nodes, their settle marks and the rows (and stable heads) their painters return.
 
 ## Boot and root composition
 
-`startHost()` starts the driver, negotiates TSP, and renders the program's `Surface` natively (Tern) or with the `TermBackend`. The coding agent's frame puts the transcript blocks in `main` and live chrome in `dock`.
+`startHost()` starts the driver and renders the program's `Surface` with the `TermBackend`. The coding agent's frame puts the transcript blocks in `main` and live chrome in `dock`.
 
-`HostOptions.screen` (the coding agent's `tui.screen`, also cached for the prepaint frame) picks the terminal backend's screen mode: `inline` (below) or `fullscreen`, where every frame is an alternate-screen frame with the dock pinned to the bottom and `main` scrolled in an app-owned window (see [fullscreen screen mode](./tui-core-renderer.md#22-fullscreen-screen-mode)). It may change at runtime; Tern ignores it. In fullscreen the shell requests drag and focus reports (or hover reports with `tui.mouse`) so selection and wheel input reach the window, unless `tui.fullscreenMouse` is disabled. The composer routes `app.transcript.*` actions ahead of the editor (the completion popup keeps its own paging); submitting a prompt follows the tail again.
+`HostOptions.screen` (the coding agent's `tui.screen`, also cached for the prepaint frame) picks the terminal backend's screen mode: `inline` (below) or `fullscreen`, where every frame is an alternate-screen frame with the dock pinned to the bottom and `main` scrolled in an app-owned window (see [fullscreen screen mode](./tui-core-renderer.md#22-fullscreen-screen-mode)). It may change at runtime. In fullscreen the shell requests drag and focus reports (or hover reports with `tui.mouse`) so selection and wheel input reach the window, unless `tui.fullscreenMouse` is disabled. The composer routes `app.transcript.*` actions ahead of the editor (the completion popup keeps its own paging); submitting a prompt follows the tail again.
 
 Each terminal frame (`TermBackend.#compose`):
 
@@ -36,7 +36,7 @@ The host's `intercept` sees every decoded event first and may consume it (coding
 
 Widgets read their keys from the widget keymap (`packages/tui/src/term/keymap.ts`: `select.*`, `editor.*`); coding-agent fills it from the user's keybindings via `setWidgetKeymap` (`packages/coding-agent/src/config/keybindings/keybindings.ts`). Matchers ignore key releases.
 
-`Surface.focus(node)` moves focus; both backends draw the caret/focus ring on the focused node, and an `editor`/`input` painter places the terminal cursor. Under Tern the terminal handles input itself and sends the resulting events, which the native backend routes to the same node handlers.
+`Surface.focus(node)` moves focus; the focused node's painter draws its caret/focus ring, and an `editor`/`input` painter places the terminal cursor.
 
 ## Explicit transcript lifecycle
 
@@ -111,15 +111,6 @@ Theme or visibility changes that affect only current/future output repaint the m
 Fullscreen overlays use the alternate buffer and never append history. Normal overlays composite over the mutable viewport only (over the whole frame in fullscreen screen mode, where pages and pickers switch frames without toggling the buffer).
 
 Inline image data and purge commands are emitted before row placements. Active images may remain graphical in the viewport; finalized history uses textual fallback unless the protocol can account for stable physical rows.
-
-## Native surfaces
-
-A supported Tern Surface Protocol handshake bypasses the row/history renderer.
-`Composer.describeSurface()` supplies the flowing transcript as `main` and live
-chrome as `dock`; the terminal owns layout and scrolling. Components with no
-semantic `describe()` implementation fall back to `rows` nodes. Resizes update
-the fallback width without replaying history, and terminal acknowledgements pace
-native frames. See [native rendering](./tui-core-renderer.md#native-rendering-tern-surface-protocol).
 
 ## Shutdown
 

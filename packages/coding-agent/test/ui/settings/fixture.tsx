@@ -9,7 +9,7 @@ import type { Driven } from "./harness";
 
 interface Fixture {
 	readonly entries: SettingsDisplayEntry[];
-	readonly options: { initial?: Record<string, unknown>; describePreview?: boolean };
+	readonly options: { initial?: Record<string, unknown> };
 	readonly host: {
 		availableThemes: string[];
 		runtimeOptions: Record<string, { value: string; label: string; description?: string }[]>;
@@ -71,7 +71,6 @@ export function buildSettings(corpus: CorpusCase): Driven {
 							{ s: "accent", t: `◆ ${preview}` },
 							{ s: "dim", t: " · main" },
 						],
-						describeStatusLinePreview: o.describePreview ? () => <text text={`bar ${preview}`} /> : undefined,
 						onCancel: () => {},
 					}}
 				/>

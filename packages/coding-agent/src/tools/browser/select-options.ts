@@ -16,14 +16,14 @@ export interface SelectedOption {
  */
 export type SelectResult = SelectedOption | SelectedOption[] | null;
 
-/** A validated choice, the shape the page-side matchers (Chromium, Tern's page kit, cmux) consume. */
+/** A validated choice, the shape the page-side matchers (Chromium, WebKit's page kit, cmux) consume. */
 export type SelectOptionChoice =
 	| { kind: "string" | "label" | "value"; value: string }
 	| { kind: "index"; value: number };
 
 /**
  * Validate `select()` choices before any element is looked up; throws `ToolError` on an object that is not exactly
- * `{label: string}`, `{value: string}` or `{index: non-negative integer}`. `coercePrimitives` keeps Tern's and cmux's
+ * `{label: string}`, `{value: string}` or `{index: non-negative integer}`. `coercePrimitives` keeps WebKit's and cmux's
  * `String()` of other non-object choices.
  */
 export function normalizeSelectOptions(
@@ -32,7 +32,7 @@ export function normalizeSelectOptions(
 ): SelectOptionChoice[] {
 	return values.map(value => {
 		if (typeof value === "string") return { kind: "string", value };
-		// Tern and cmux have always stringified non-object choices.
+		// WebKit and cmux have always stringified non-object choices.
 		if (options?.coercePrimitives && (value === null || typeof value !== "object")) {
 			return { kind: "string", value: String(value) };
 		}

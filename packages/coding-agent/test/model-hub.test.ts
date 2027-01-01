@@ -9,10 +9,6 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { cfgCycleOrder, cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelHubCallbacks } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-hub";
-import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
-import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -239,104 +235,6 @@ describe("ModelHub", () => {
 		} finally {
 			state.dispose();
 		}
-	});
-
-	test("a native /model role action changes the quick-switch cycle in isolated settings", async () => {
-		await using ui = await nativeShell();
-		const settings = Settings.isolated();
-		const model = makeModel("ollama", "local");
-		const ctx = {
-			shell: ui.shell,
-			session: {
-				model,
-				modelRegistry: makeRegistry(() => [model]),
-				scopedModels: [{ model }],
-				effectiveServiceTier: () => undefined,
-				refreshScopedModels: async () => {},
-			},
-			settings,
-			showStatus: () => {},
-			showError: (message: string) => {
-				throw new Error(message);
-			},
-		} as unknown as InteractiveModeContext;
-		new SelectorController(ctx).showModelSelector();
-		const picker = ui.node("picker");
-		const shown = (): TspPickerProps => ui.node("picker").p;
-		const roles = shown().scopes!.find(scope => scope.id === "roles")!;
-		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: roles.id });
-		const slow = shown().items!.find(item => item.id === "role:slow")!;
-		ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: slow.id });
-		expect(shown().selected).toBe(slow.id);
-		const leave = shown().actions!.find(action => action.label === "Leave cycle")!;
-		const before = [...cfgCycleOrder.get(settings)];
-		expect(before).toContain("slow");
-		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: leave.id });
-		expect(cfgCycleOrder.get(settings)).toEqual(before.filter(role => role !== "slow"));
-		expect(shown().actions!.some(action => action.label === "Add to cycle")).toBe(true);
-	});
-
-	describe("frontier chart in the native preview", () => {
-		const scored = (provider: string, id: string, int: number, price: number): Model => ({
-			...makeModel(provider, id),
-			int,
-			cost: { input: price, output: price, cacheRead: 0, cacheWrite: 0 },
-		});
-		/** The hub over `models` in a native shell `cols` wide, `prov/smart-one` holding the default role. */
-		const open = async (models: Model[], cols: number) => {
-			const ui = await nativeShell(undefined, { cols });
-			const ctx = {
-				shell: ui.shell,
-				session: {
-					model: models[0],
-					modelRegistry: makeRegistry(() => models),
-					scopedModels: [],
-					effectiveServiceTier: () => undefined,
-					refreshScopedModels: async () => {},
-				},
-				settings: Settings.isolated({ modelRoles: { default: "prov/smart-one" } }),
-				showStatus: () => {},
-				showError: (message: string) => {
-					throw new Error(message);
-				},
-			} as unknown as InteractiveModeContext;
-			new SelectorController(ctx).showModelSelector();
-			return ui;
-		};
-		const pair = (provider: string) => [scored(provider, "smart-one", 60, 3), scored(provider, "cheap-one", 30, 0.2)];
-
-		test("a wide terminal leads All models' preview with the chart, the role holder in the Assigned group", async () => {
-			await using ui = await open(pair("prov"), 160);
-			const points = ui.node("chart").p.points as { id: string; group?: string }[];
-			expect(points.find(point => point.id === "prov/smart-one")?.group).toBe("Assigned");
-			// Another scope (a provider) shows the model facts alone.
-			const picker = ui.node("picker");
-			const provider = (picker.p as TspPickerProps).scopes!.find(scope => scope.id === "provider:prov")!;
-			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: provider.id });
-			expect((ui.node("picker").p as TspPickerProps).scope).toBe("provider:prov");
-			expect(() => ui.node("chart")).toThrow("No chart");
-		});
-
-		test("a narrow terminal leaves the chart out", async () => {
-			await using ui = await open(pair("prov"), 100);
-			ui.node("picker"); // The hub is up, so the missing chart is the width gate, not a closed hub.
-			expect(() => ui.node("chart")).toThrow("No chart");
-		});
-
-		test("clicking a point whose preferred route the query hides selects the model's listed route", async () => {
-			await using ui = await open([...pair("prov"), ...pair("prov-b")], 160);
-			ui.type("prov-b");
-			const chart = ui.node("chart");
-			const picker = ui.node("picker");
-			const order = (picker.p as TspPickerProps).order!;
-			const other = order.find(id => typeof id === "string" && id !== "prov-b/smart-one") as string;
-			ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: other });
-			expect(ui.node("picker").p.selected).toBe(other);
-			const point = (chart.p.points as { id: string }[]).find(p => p.id.endsWith("/smart-one"))!;
-			expect(point.id).toBe("prov/smart-one");
-			ui.send({ ev: "select", sf: ui.sf, id: chart.id, item: point.id });
-			expect(ui.node("picker").p.selected).toBe("prov-b/smart-one");
-		});
 	});
 
 	test("phone-sized widths keep scopes visible and shrink a wide provider sidebar so model rows stay readable", () => {

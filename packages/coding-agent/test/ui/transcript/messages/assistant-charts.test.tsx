@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Charts follow chartable tables in Tern and graphics-capable terminals.
- * A table still being written is not charted.
+ * Charts follow chartable tables in graphics-capable terminals. A table
+ * still being written is not charted.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -22,7 +22,6 @@ import { Transcript } from "../../../../src/ui/shell/transcript";
 import * as figure from "../../../../src/ui/transcript/figures/svg";
 import { AssistantMessageBlock } from "../../../../src/ui/transcript/messages/assistant-message";
 import { createAssistantMessage } from "../../../helpers/agent-session-setup";
-import { nativeShell } from "../../../helpers/native-shell";
 import { KITTY } from "../figures/harness";
 import "../../../../src/ui/styles/messages";
 
@@ -54,65 +53,6 @@ describe("table charts", () => {
 		).toEqual(["markdown"]);
 		setTableCharts("off");
 		expect(splitTableCharts(REPLY, false)).toEqual([{ kind: "markdown", text: REPLY }]);
-	});
-});
-
-describe("a reply's table charts in Tern", () => {
-	async function show(text: string, options: { tableCharts: boolean; transient?: boolean }) {
-		const ui = await nativeShell();
-		const message = signal<AssistantMessage | undefined>(createAssistantMessage(text));
-		ui.shell.transcript.append(() => (
-			<AssistantMessageBlock
-				model={{
-					message,
-					transient: options.transient === true,
-					finalized: options.transient !== true,
-					tableCharts: options.tableCharts,
-					now: () => 0,
-				}}
-			/>
-		));
-		const prose = (slot: string): string => String(ui.node("md", slot).p.text);
-		return { ui, message, prose };
-	}
-
-	test("sends the prose up to the table, the chart as an svg figure, then the rest", async () => {
-		setTableCharts("always");
-		const { ui, prose } = await show(REPLY, { tableCharts: true });
-		await using _ = ui;
-		expect(prose("t0")).toBe(`Latencies:\n\n${TABLE.trimEnd()}`);
-		expect(prose("t0.1")).toStartWith("```svg\n<svg ");
-		expect(prose("t0.1")).toEndWith("</svg>\n```");
-		// The lexed prose after the chart has its tabs expanded.
-		expect(prose("t0.2")).toBe("Delta is the slowest.\n\n```ts\nif (x) {\n    return 1;\n}\n```");
-	});
-
-	test("sends the reply as written when charts are off or the view shows none", async () => {
-		setTableCharts("off");
-		const off = await show(REPLY, { tableCharts: true });
-		{
-			await using _ = off.ui;
-			expect(off.prose("t0")).toBe(REPLY);
-		}
-		setTableCharts("always");
-		const hidden = await show(REPLY, { tableCharts: false });
-		await using _ = hidden.ui;
-		expect(hidden.prose("t0")).toBe(REPLY);
-	});
-
-	test("while a table streams, its finished rows are sent and the row being written is held", async () => {
-		setTableCharts("always");
-		const partial = "Latencies:\n\n| Model | Latency (ms) |\n| --- | --- |\n| alpha | 120 |\n| beta |";
-		const { ui, prose } = await show(partial, { tableCharts: true, transient: true });
-		await using _ = ui;
-		expect(prose("t0")).toBe("Latencies:\n\n| Model | Latency (ms) |\n| --- | --- |\n| alpha | 120 |");
-	});
-
-	test("prose before a chart carries the reference definitions written after it", async () => {
-		setTableCharts("always");
-		const { ui, prose } = await show(REFERENCED, { tableCharts: true });
-		await using _ = ui;
-		expect(prose("t0")).toStartWith("[d]: https://example.com/x\n\nSee [details][d].");
 	});
 });
 

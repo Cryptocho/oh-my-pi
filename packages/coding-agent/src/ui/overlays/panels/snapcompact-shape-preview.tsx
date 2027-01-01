@@ -4,7 +4,7 @@
  * full-frame geometry and cost, and a zoomed sample page rendered once per variant (the terminal draws a notice).
  */
 import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import "../../styles/panels/snapcompact-shape-preview";
 import sampleDoc from "./snapcompact-sample.md" with { type: "text" };

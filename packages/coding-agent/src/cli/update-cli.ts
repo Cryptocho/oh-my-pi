@@ -343,7 +343,7 @@ function tryRealpath(p: string): string | undefined {
 
 /**
  * Whether the running omp may install its own updates: not a source checkout
- * (git updates it), not kept by a managing app (Tern updates its omp itself),
+ * (git updates it), not kept by a managing app (that app updates its own install),
  * and not in the Nix store. Judged from the running build alone, without the
  * package-manager probes `omp update` runs.
  */

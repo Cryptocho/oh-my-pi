@@ -4,9 +4,8 @@ import { scheduler } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { type CompactionPreparation, resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -16,6 +15,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { INCOMPLETE_RECOVERY_MAX_RETRIES } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { anthropicSonnet } from "../../ai/test/helpers/tai10-anthropic";
 import * as telemetryExport from "../src/telemetry-export";
 
 import {
@@ -119,20 +119,27 @@ describe("AgentSession auto-compaction progress guard", () => {
 	});
 
 	function createTestSession(manager: SessionManager): AgentSession {
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
 		// Pin window/output: every usage figure below is tuned to a 200k/64k threshold.
-		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
-		const mock = createMockModel({ responses: [{ content: ["compacted"] }] });
+		const model: Model<"anthropic-messages"> = {
+			...anthropicSonnet,
+			input: ["text", "image"],
+			contextWindow: 200_000,
+			maxTokens: 64_000,
+		};
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
+		const mock = createMockModel({ handler: { content: ["compacted"] } });
 		const agent = new Agent({
 			streamFn: mock.stream,
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 		});
+		const settings = Settings.isolated({ "compaction.autoContinue": true, "compaction.asyncEnabled": false });
+		cfgCompactionMethodOrder.override(settings, ["soft"]);
 		return new AgentSession({
 			agent,
 			sessionManager: manager,
-			settings: Settings.isolated({ "compaction.autoContinue": true }),
+			settings,
 			modelRegistry,
+			sideStreamFn: mock.stream,
 		});
 	}
 
@@ -286,7 +293,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 			{ name: "nothing to summarize", noPreparation: true },
 			{ name: "nothing to summarize, queued messages drain", noPreparation: true, queued: true },
 		])("$name", async ({ noPreparation = false, autoContinue = true, queued = false }) => {
-			cfgCompactionAutoContinue.set(session.settings, autoContinue);
+			cfgCompactionAutoContinue.override(session.settings, autoContinue);
 			const todoReminders: unknown[] = [];
 			session.subscribe(event => {
 				if (event.type === "todo_reminder") todoReminders.push(event);
@@ -546,7 +553,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 	});
 
 	it("drops a length stop and retries after handoff recovery commits", async () => {
-		cfgCompactionMethodOrder.set(session.settings, ["handoff", "soft"]);
+		cfgCompactionMethodOrder.override(session.settings, ["handoff", "soft"]);
 		// Prompt over threshold: the window, not the output cap, ran out, so recovery compacts.
 		cfgCompactionThresholdTokens.set(session.settings, 5_000);
 		cfgCompactionKeepRecentTokens.set(session.settings, 1);
@@ -569,7 +576,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 
 	describe("length stop below the compaction threshold", () => {
 		beforeEach(() => {
-			cfgCompactionMethodOrder.set(session.settings, ["handoff", "soft"]);
+			cfgCompactionMethodOrder.override(session.settings, ["handoff", "soft"]);
 			cfgContextPromotionEnabled.set(session.settings, false);
 		});
 
@@ -666,7 +673,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 		if (!sessionFile) throw new Error("Expected a persisted session file path");
 		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
 		session = createTestSession(sessionManager);
-		cfgCompactionMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionMethodOrder.override(session.settings, ["shake"]);
 		cfgCompactionKeepRecentTokens.set(session.settings, 1);
 		cfgContextPromotionEnabled.set(session.settings, false);
 		const { resume } = spyLoop();
@@ -712,8 +719,8 @@ describe("AgentSession auto-compaction progress guard", () => {
 	describe("length stop overlapping a speculative handoff", () => {
 		/** Start an async speculative handoff from a sub-threshold turn and leave it running. */
 		async function startSpeculativeHandoff(generate: () => Promise<string>) {
-			cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
-			cfgCompactionAsyncEnabled.set(session.settings, true);
+			cfgCompactionMethodOrder.override(session.settings, ["handoff"]);
+			cfgCompactionAsyncEnabled.override(session.settings, true);
 			cfgCompactionThresholdTokens.set(session.settings, 150_000);
 			cfgCompactionKeepRecentTokens.set(session.settings, 1);
 			cfgContextPromotionEnabled.set(session.settings, false);
@@ -854,16 +861,29 @@ describe("AgentSession auto-compaction progress guard", () => {
 		// Exact band: floor(76384 * 0.8) = 61107.
 		cfgCompactionThresholdTokens.set(session.settings, 76384);
 		cfgCompactionThresholdPercent.set(session.settings, -1);
-		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		cfgCompactionMethodOrder.override(session.settings, ["soft"]);
 		cfgCompactionDropUseless.set(session.settings, true);
 		cfgCompactionSupersedeReads.set(session.settings, true);
 		cfgCompactionKeepRecentTokens.set(session.settings, 10000);
 		cfgCompactionReserveTokens.set(session.settings, 16384);
 		// A large `useless` tool result plus tiny cache-warm follow-ups: maintenance
 		// frees ~40k before compaction runs (the #3174 pruning shape).
-		const now = Date.now();
+		const now = Date.now() + 1_000;
 		const toolCall = (id: string, name: string, args: Record<string, unknown>, timestamp: number) =>
 			assistant({ content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse", timestamp });
+		// Leave a completed older turn so the compaction can reduce stored history after the prune.
+		sessionManager.appendMessage({
+			role: "user",
+			content: "Review the earlier implementation.",
+			timestamp: now - 400,
+		});
+		sessionManager.appendMessage(
+			assistant({
+				content: [{ type: "text", text: "Prior analysis and findings. ".repeat(10_000) }],
+				usage: usage(1_000, 100),
+				timestamp: now - 300,
+			}),
+		);
 		sessionManager.appendMessage({ role: "user", content: "Investigate everything.", timestamp: now - 200 });
 		sessionManager.appendMessage(toolCall("call-big", "grep", { pattern: "TODO" }, now - 180));
 		sessionManager.appendMessage({
@@ -901,6 +921,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 			}),
 		);
 
+		expect(lastCompaction()?.method).toBe("soft");
 		expect(prompt).toHaveBeenCalledTimes(1);
 		expect(notices()).toHaveLength(0);
 	});
@@ -938,6 +959,53 @@ describe("AgentSession auto-compaction progress guard", () => {
 			expect(notices("dead-end recovery")).toHaveLength(0);
 			// The divider badges the pause and carries the warning across rebuilds/resume.
 			expect(lastCompaction()?.warning).toBe(notices()[0].message);
+		});
+
+		it("tries the dead-end shake rescue before dropping images after a shake-method fallback", async () => {
+			cfgCompactionMethodOrder.override(session.settings, ["shake", "soft"]);
+			activateOngoingGoal("rescue-after-shake");
+			const firstKeptEntryId = sessionManager.getBranch().at(-1)?.id;
+			if (!firstKeptEntryId) throw new Error("seeded entry has no id");
+			const preparation: CompactionPreparation = {
+				firstKeptEntryId,
+				messagesToSummarize: [{ role: "user", content: "old", timestamp: Date.now() }],
+				turnPrefixMessages: [],
+				recentMessages: [],
+				isSplitTurn: false,
+				tokensBefore: 190_000,
+				fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+				settings: cfgCompaction.get(session.settings),
+			};
+			let rescued = false;
+			let shakeCalls = 0;
+			vi.spyOn(compactionModule, "prepareCompaction").mockImplementation(() => (rescued ? preparation : undefined));
+			const { prompt } = spyLoop();
+			const free = residualUntilFreed();
+			const shake = vi.spyOn(session, "shake").mockImplementation(async () => {
+				shakeCalls++;
+				if (shakeCalls === 2) {
+					rescued = true;
+					free();
+				}
+				return { ...ELIDE_TAIL, tokensFreed: shakeCalls === 1 ? 5_000 : 160_000 };
+			});
+			const dropImages = vi.spyOn(session, "dropImages").mockImplementation(async () => {
+				rescued = true;
+				free();
+				return { removed: 1, tokensFreed: 0 };
+			});
+			vi.spyOn(compactionModule, "compact").mockImplementation(async prep => ({
+				summary: "Recovered context.",
+				firstKeptEntryId: prep.firstKeptEntryId,
+				tokensBefore: prep.tokensBefore,
+				details: {},
+			}));
+
+			await endTurn(highUsage(), { requireResult: true });
+
+			expect(shake).toHaveBeenCalledTimes(2);
+			expect(dropImages).not.toHaveBeenCalled();
+			expect(prompt).toHaveBeenCalledTimes(1);
 		});
 
 		it("auto-continues (no warning) when the image-drop tier frees an image-only tail", async () => {

@@ -4,7 +4,7 @@
  * composer placements, extension statuses and live modes.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createRoot, jsx, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, jsx, signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -216,7 +216,7 @@ test("a queued compaction marks its target on the context gauge, dotting the sha
 	});
 });
 
-test("the draft's mode takes the brand's place, or leads a bar without one; natively the brand stays", () => {
+test("the draft's mode takes the brand's place, or leads a bar without one", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
 	const { symbols } = env.theme();
 	const brand = symbols.icon("omp");
@@ -257,19 +257,6 @@ test("the draft's mode takes the brand's place, or leads a bar without one; nati
 			shown.set({ ...facts, draft: { kind: "bash", excluded: true } });
 			expect(row().trimStart().startsWith(symbols.langIcon("bash"))).toBe(true);
 			expect(dimmed(symbols.langIcon("bash"))).toBe(true);
-
-			// Tern buds the composer's mode chip instead: its brand stays.
-			setNativeRenderingForTest(true);
-			try {
-				expect(
-					Bun.stripANSI(line(["pi", "model"])())
-						.trimStart()
-						.startsWith(brand),
-				).toBe(true);
-				expect(keys(["model", "path"])).toEqual(["model", "path"]);
-			} finally {
-				setNativeRenderingForTest(false);
-			}
 		} finally {
 			dispose();
 		}

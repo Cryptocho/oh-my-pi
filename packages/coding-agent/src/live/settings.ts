@@ -56,7 +56,7 @@ export const cfgLiveModel = register({
 			{
 				value: STENCIL_VOICE_MODEL,
 				label: "Grok Voice 3.0",
-				description: "Takes turns; uses this machine's microphone and speaker, never a remote viewer's",
+				description: "Takes turns; uses this machine's microphone and speaker",
 			},
 		],
 	},

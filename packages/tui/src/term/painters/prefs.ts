@@ -53,8 +53,8 @@ export const PREFS_EDITOR_ROLE = "omp.prefs.editor";
 /** A child drawn under an open choice menu (a preview of the highlighted option). */
 export const PREFS_MENU_FOOTER_ROLE = "omp.prefs.menu.footer";
 /**
- * The search field: an `input` child holding the query as typed and its caret. Tern draws it in
- * the nav's search pill and edits it natively; the terminal draws its caret in the search banner.
+ * The search field: an `input` child holding the query as typed and its caret.
+ * The terminal draws its caret in the search banner.
  */
 export const PREFS_SEARCH_ROLE = "omp.prefs.search";
 

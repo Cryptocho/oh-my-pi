@@ -52,7 +52,6 @@ describe("terminal identity", () => {
 		[{ ALACRITTY_WINDOW_ID: "1" }, "alacritty"],
 		[{ TERM_PROGRAM: "WarpTerminal", COLORTERM: "truecolor" }, "warp"],
 		[{ TERM_PROGRAM: "rio", COLORTERM: "truecolor" }, "rio"],
-		[{ TERM_PROGRAM: "tern", TERM: "xterm-256color" }, "tern"],
 		[{ TERM_PROGRAM: "otty" }, "otty"],
 		[{ TERM_PROGRAM: "zed", TERM: "xterm-256color" }, "alacritty"],
 		[{ TERM_PROGRAM: "zed", GHOSTTY_RESOURCES_DIR: "/x" }, "alacritty"],

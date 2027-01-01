@@ -50,7 +50,6 @@ import {
 	type PuppeteerBrowserKind,
 	releaseBrowser,
 	sharedTargetScopeOf,
-	type TernBrowserHandle,
 	type WebKitBrowserHandle,
 } from "./registry";
 import { isLoopbackRelayUrl } from "./relay/kind";
@@ -74,11 +73,16 @@ import {
 
 import { cfgBrowserScreenshotDir } from "./settings";
 import { renderTabCall, type TabCallStep } from "./tab-call";
-import { listTernBlocks, noTernBlockError, pickTernBlock } from "./tern/blocks";
-import type * as Tern from "./tern/tern-tab";
-import { TernError } from "./tern/wire";
+import { WebKitError, type WebKitProtocolClient } from "./webkit/wire";
+import type { WebKitTab as WebKitDriverTab, WebKitTabOpenOptions } from "./webkit/tab";
 import { newUploadStagingDir, removeUploadStaging, sweepUploadStaging } from "./upload-files";
 import { WebKitUnavailableError } from "./webkit/host";
+
+interface WebKitTabModule {
+	WebKitTab: {
+		open(client: WebKitProtocolClient, opts: WebKitTabOpenOptions): Promise<WebKitDriverTab>;
+	};
+}
 
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
@@ -209,21 +213,13 @@ export interface CmuxTabSession extends TabSessionBase<CmuxBrowserHandle> {
 	cmuxAttachedSurface?: string;
 }
 
-/** A tab shown as a Tern browser picture-in-picture over omp's pane, or the user's browser block it adopted. */
-export interface TernTabSession extends TabSessionBase<TernBrowserHandle> {
-	backend: "tern";
-	/** The PiP's driver. */
-	ternTab: Tern.TernTab;
-}
-
 /** A tab that is one block (a headless web view) of omp's own WebKit host process. */
 export interface WebKitTabSession extends TabSessionBase<WebKitBrowserHandle> {
 	backend: "webkit";
-	/** The block's driver: the host speaks Tern's browser protocol, so it is the Tern tab driver. */
-	ternTab: Tern.TernTab;
+	webkitTab: WebKitDriverTab;
 }
 
-export type TabSession = WorkerTabSession | CmuxTabSession | TernTabSession | WebKitTabSession;
+export type TabSession = WorkerTabSession | CmuxTabSession | WebKitTabSession;
 
 export interface AcquireTabOptions {
 	url?: string;
@@ -721,8 +717,8 @@ async function acquireTabImpl(
 	const existing = tabs.get(name);
 	if (existing) {
 		claimTabName(existing, opts, "reuse");
-		if (existing.backend === "webkit" && existing.ternTab.rendererFailure) {
-			throw existing.ternTab.rendererFailure;
+		if (existing.backend === "webkit" && existing.webkitTab.rendererFailure) {
+			throw existing.webkitTab.rendererFailure;
 		}
 		if (existing.browser === browser && existing.state === "alive") {
 			const requestedCmuxSurface = "client" in browser ? (opts.cmuxSurface ?? browser.surface) : undefined;
@@ -737,8 +733,8 @@ async function acquireTabImpl(
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else if (
-				(opts.allowedDomains !== undefined && !sameAllowedDomains(opts.allowedDomains, existing.allowedDomains)) ||
-				(existing.backend === "tern" && opts.target !== undefined && !(await adoptsSameBlock(existing, opts)))
+				opts.allowedDomains !== undefined &&
+				!sameAllowedDomains(opts.allowedDomains, existing.allowedDomains)
 			) {
 				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
@@ -793,7 +789,7 @@ async function acquireTabImpl(
 				}
 				const reuseViewportCall: RunTabOptions | undefined = !opts.viewport
 					? undefined
-					: existing.backend === "tern" || existing.backend === "webkit"
+					: existing.backend === "webkit"
 						? {
 								callChain: [
 									{
@@ -847,8 +843,8 @@ async function acquireTabImpl(
 					if (navigationNote) note += `\n${navigationNote}`;
 				}
 				// The user may have navigated or switched tabs since: the result reports where the page is now.
-				if (existing.backend === "tern" || existing.backend === "webkit") {
-					existing.info = await existing.ternTab.readyInfo();
+				if (existing.backend === "webkit") {
+					existing.info = await existing.webkitTab.readyInfo();
 				} else if (existing.backend === "worker") {
 					await refreshWorkerInfo(existing);
 				}
@@ -867,14 +863,12 @@ async function acquireTabImpl(
 		}
 	}
 
-	if ("client" in browser || "tern" in browser || "webkit" in browser) {
+	if ("client" in browser || "webkit" in browser) {
 		try {
 			const result =
 				"client" in browser
 					? await acquireCmuxTab(name, browser, opts)
-					: "tern" in browser
-						? await acquireTernTab(name, browser, opts)
-						: await acquireWebKitTab(name, browser, opts);
+					: await acquireWebKitTab(name, browser, opts);
 			if (tempHold) await releaseBrowser(browser, { kill: false });
 			return result;
 		} catch (error) {
@@ -1179,44 +1173,19 @@ async function acquireCmuxTab(
 	}
 }
 
-/**
- * Browser blocks the live Tern tabs of this process (other than `except`)
- * drive, by block id to tab name: never adopted twice.
- */
-export function ternBlocksTaken(except?: string): Map<number, string> {
-	const taken = new Map<number, string>();
-	for (const [name, tab] of tabs) {
-		if (name !== except && tab.backend === "tern" && tab.state === "alive") taken.set(tab.ternTab.block, name);
-	}
-	return taken;
-}
-
-/** Whether reopening Tern tab `existing` with `opts.target` names the block it already adopted. */
-async function adoptsSameBlock(existing: TernTabSession, opts: AcquireTabOptions): Promise<boolean> {
-	if (!existing.ternTab.adopted || opts.target === undefined) return false;
-	const blocks = await listTernBlocks(existing.browser.tern, { timeoutMs: opts.timeoutMs, signal: opts.signal });
-	return pickTernBlock(blocks, opts.target, ternBlocksTaken(existing.name))?.block === existing.ternTab.block;
-}
-
-/**
- * Open a Tern browser PiP over omp's pane and configure it before its first
- * real navigation (the PiP closes again when anything after `open` fails), or
- * with `opts.target` adopt the user's browser block it names (released again,
- * never closed, on failure and on close).
- */
-/** Session fields of a freshly opened Tern-driver block (a Tern PiP or an omp WebKit block). */
-function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserHandle>(
+/** Session fields of a freshly opened block in omp's WebKit host. */
+function webkitTabFields(
 	name: string,
-	browser: TBrowser,
-	ternTab: Tern.TernTab,
+	browser: WebKitBrowserHandle,
+	webkitTab: WebKitDriverTab,
 	info: ReadyInfo,
 	opts: AcquireTabOptions,
-): TabSessionBase<TBrowser> & { ternTab: Tern.TernTab } {
+): TabSessionBase<WebKitBrowserHandle> & { webkitTab: WebKitDriverTab } {
 	return {
 		name,
 		browser,
-		targetId: String(ternTab.block),
-		ternTab,
+		targetId: String(webkitTab.block),
+		webkitTab,
 		state: "alive",
 		info,
 		pending: new Map(),
@@ -1232,59 +1201,10 @@ function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserH
 	};
 }
 
-async function acquireTernTab(
-	name: string,
-	browser: TernBrowserHandle,
-	opts: AcquireTabOptions,
-): Promise<AcquireTabResult> {
-	assertNoMobileViewport(opts.viewport);
-	// Tern's driver stays out of sessions that never open a Tern tab.
-	const { TernTab } = await import("./tern/tern-tab");
-	const settings = {
-		name,
-		url: opts.url,
-		waitUntil: opts.waitUntil,
-		timeoutMs: opts.timeoutMs,
-		signal: opts.signal,
-		dialogs: opts.dialogs,
-		allowedDomains: opts.allowedDomains,
-		initScripts: opts.initScripts,
-		downloadsPath: opts.downloadsPath,
-		userAgent: opts.userAgent,
-		insecure: opts.insecure,
-	};
-	let ternTab: Tern.TernTab;
-	if (opts.target === undefined) {
-		ternTab = await TernTab.open(browser.tern, {
-			...settings,
-			pane: browser.kind.pane,
-			viewport: opts.viewport ?? DEFAULT_VIEWPORT,
-		});
-	} else {
-		const blocks = await listTernBlocks(browser.tern, { timeoutMs: opts.timeoutMs, signal: opts.signal });
-		const taken = ternBlocksTaken(name);
-		const block = pickTernBlock(blocks, opts.target, taken);
-		if (!block) throw noTernBlockError(blocks, opts.target, taken);
-		ternTab = await TernTab.adopt(browser.tern, { ...settings, block, viewport: opts.viewport });
-	}
-	try {
-		const info = await ternTab.readyInfo();
-		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
-		holdBrowser(browser);
-		const tab: TernTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
-		tabs.set(name, tab);
-		killedTabs.delete(name);
-		return { tab, created: true };
-	} catch (error) {
-		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
-		throw error;
-	}
-}
-
 /**
- * Open a block of omp's WebKit host through the Tern tab driver: a blank
- * block configured like a Tern PiP (plus the host's `identity` noise seed,
- * one per session), then the first real navigation. The block closes again
+ * Open a block in omp's WebKit host, configure it before its first real
+ * navigation (plus the host's `identity` noise seed, one per session), and
+ * close it again
  * when anything after its open fails. A host that cannot open and configure
  * even its first blank block is unusable here ({@link WebKitUnavailableError},
  * so the open falls back to Chromium); a failed navigation is the page's
@@ -1297,19 +1217,16 @@ async function acquireWebKitTab(
 	opts: AcquireTabOptions,
 ): Promise<AcquireTabResult> {
 	assertNoMobileViewport(opts.viewport);
-	// Loaded on first use, like `acquireTernTab`: the driver stays out of sessions that never open such a tab.
-	const { TernTab } = await import("./tern/tern-tab");
+	const { WebKitTab } = require("./webkit/tab") as WebKitTabModule;
 	const startedAt = performance.now();
 	let firstTab = true;
 	for (const tab of tabs.values()) {
 		if (tab.browser === browser && tab.state === "alive") firstTab = false;
 	}
-	let ternTab: Tern.TernTab;
+	let webkitTab: WebKitDriverTab;
 	try {
-		ternTab = await TernTab.open(browser.webkit.client, {
+		const openOptions: WebKitTabOpenOptions = {
 			name,
-			// The host has no panes: it accepts and ignores the owner.
-			pane: 0,
 			viewport: opts.viewport ?? DEFAULT_VIEWPORT,
 			timeoutMs: opts.timeoutMs,
 			signal: opts.signal,
@@ -1320,20 +1237,21 @@ async function acquireWebKitTab(
 			userAgent: opts.userAgent,
 			insecure: opts.insecure,
 			identitySeed: browser.webkit.identitySeed(opts.ownerSessionId),
-		});
+		};
+		webkitTab = await WebKitTab.open(browser.webkit.client, openOptions);
 	} catch (error) {
 		// A timeout spent the open's budget: nothing is left for Chromium to open in.
-		if (firstTab && error instanceof TernError && error.kind !== "timeout" && !opts.signal?.aborted) {
+		if (firstTab && error instanceof WebKitError && error.kind !== "timeout" && !opts.signal?.aborted) {
 			throw new WebKitUnavailableError(error.message);
 		}
 		throw error;
 	}
 	try {
 		// Before the navigation below: documents loaded afterwards see it.
-		await ternTab.setFileAccess(true);
+		await webkitTab.setFileAccess(true);
 		if (opts.url && opts.url !== "about:blank") {
 			try {
-				await ternTab.goto(opts.url, {
+				await webkitTab.goto(opts.url, {
 					waitUntil: opts.waitUntil ?? "load",
 					timeoutMs: Math.max(1, opts.timeoutMs - (performance.now() - startedAt)),
 				});
@@ -1345,23 +1263,23 @@ async function acquireWebKitTab(
 				throw error;
 			}
 		}
-		const info = await ternTab.readyInfo();
+		const info = await webkitTab.readyInfo();
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		if (opts.visible) {
-			await browser.webkit.show(ternTab.block, webKitWindowTitle(name));
+			await browser.webkit.show(webkitTab.block, webKitWindowTitle(name));
 		}
 		holdBrowser(browser);
-		const tab: WebKitTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
+		const tab: WebKitTabSession = { ...webkitTabFields(name, browser, webkitTab, info, opts), backend: "webkit" };
 		tabs.set(name, tab);
 		killedTabs.delete(name);
 		return { tab, created: true };
 	} catch (error) {
-		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
+		await webkitTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
 		throw error;
 	}
 }
 
-/** Tern, WebKit and cmux pages take a size only: a mobile or touch viewport needs Chromium. */
+/** WebKit and cmux pages take a size only: a mobile or touch viewport needs Chromium. */
 function assertNoMobileViewport(viewport: Viewport | undefined): void {
 	if (viewport?.isMobile || viewport?.hasTouch) {
 		throw new ToolError('This browser cannot emulate a mobile or touch viewport; open the tab with app: "chromium".');
@@ -1379,7 +1297,7 @@ function webKitWindowTitle(name: string): string {
 /** Give a live WebKit tab its window, or take it away; the page goes on either way. */
 async function setWebKitTabShown(tab: WebKitTabSession, shown: boolean): Promise<void> {
 	const host = tab.browser.webkit;
-	const block = tab.ternTab.block;
+	const block = tab.webkitTab.block;
 	if (shown === host.isShown(block)) return;
 	if (shown) await host.show(block, webKitWindowTitle(tab.name));
 	else await host.hide(block);
@@ -1444,7 +1362,7 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 		computerWindows: opts.session.getEvalPreludes?.().some(prelude => prelude.name === "computer") === true,
 		cursor,
 	}).catch(error => {
-		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
+		// A worker's run reports this through its payload; an in-process (cmux, WebKit) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);
 		throw error;
 	});
@@ -1562,7 +1480,7 @@ async function runInTabWithSnapshot(
 	//      rejection would fire `unhandledRejection` and the CLI's
 	//      top-level handler would tear the whole session down, killing
 	//      every other tab and subagent sharing the process (issue #4499).
-	// The in-process (cmux, Tern, WebKit) branch also composes `closeAc.signal` into
+	// The in-process (cmux, WebKit) branch also composes `closeAc.signal` into
 	// the run's abort signal so `wait(...)`, backend socket calls, and the
 	// facade proxies unwind promptly when the tab is closed — otherwise a
 	// `wait(60_000)` with no in-flight socket request would keep
@@ -1635,13 +1553,13 @@ async function dispatchRun(
 		);
 		return await Promise.race([promise, Promise.reject(replaced)]);
 	}
-	if (tab.backend === "cmux" || tab.backend === "tern" || tab.backend === "webkit") {
+	if (tab.backend === "cmux" || tab.backend === "webkit") {
 		const runSignal = opts.signal ? AbortSignal.any([opts.signal, closeAc.signal]) : closeAc.signal;
 		try {
 			// In-process runners stay out of worker-backed tabs. A close during
 			// this import aborts `runSignal` and rejects `promise` first.
 			const { callInProcessTab, runInProcessTab } = await import("./in-process-run");
-			const targetTab = tab.backend === "cmux" ? tab.cmuxTab : tab.ternTab;
+			const targetTab = tab.backend === "cmux" ? tab.cmuxTab : tab.webkitTab;
 			// `.then(resolve, reject)` publishes the call's real outcome to
 			// `promise`, but `releaseTab` may have already rejected it —
 			// `Promise.withResolvers` settles on the first call and later
@@ -1674,12 +1592,12 @@ async function dispatchRun(
 			// Completion is use too: a run outlasting the idle timeout must
 			// not look stale to the sweep right after it finishes.
 			tab.lastActivityAt = Date.now();
-			// Tern and WebKit pages report url/title through the tab itself (no worker `ready`).
-			if (tab.backend === "tern" || tab.backend === "webkit") {
-				tab.info = { ...tab.info, url: tab.ternTab.url(), title: tab.ternTab.lastTitle };
+			// WebKit pages report url/title through the tab itself (no worker `ready`).
+			if (tab.backend === "webkit") {
+				tab.info = { ...tab.info, url: tab.webkitTab.url(), title: tab.webkitTab.lastTitle };
 				// The backend no longer has the tab's block: drop the stale handle, so later calls say why
 				// and a reopen under this name opens afresh instead of reusing it.
-				const gone = tab.ternTab.gone;
+				const gone = tab.webkitTab.gone;
 				if (gone !== undefined && tabs.get(name) === tab && tab.state === "alive") {
 					await forceKillTab(name, gone);
 				}
@@ -2098,17 +2016,17 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	}
 	tab.pending.clear();
 	const timeoutMs = opts.timeoutMs ?? DEFAULT_TAB_CLOSE_TIMEOUT_MS;
-	if (tab.backend === "tern" || tab.backend === "webkit") {
+	if (tab.backend === "webkit") {
 		// Its runtime would otherwise keep any run ownership of this process's realm a hung run left behind.
-		tab.ternTab.discardRuntime();
+		tab.webkitTab.discardRuntime();
 		let closeError: unknown;
 		if (wasAlive) {
 			try {
 				await waitForTabCleanup(
 					tab,
 					timeoutMs,
-					`${tab.ternTab.product} browser block ${tab.targetId} (close)`,
-					tab.ternTab.close({ timeoutMs }),
+					`${tab.webkitTab.product} browser block ${tab.targetId} (close)`,
+					tab.webkitTab.close({ timeoutMs }),
 				);
 			} catch (err) {
 				closeError = err;
@@ -2277,9 +2195,7 @@ export function demotePersistTabsForOwner(ownerId: string): number {
 	let demoted = 0;
 	for (const tab of tabs.values()) {
 		if (tab.ownerSessionId !== ownerId || tab.persist !== true) continue;
-		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern") continue;
-		// An adopted Tern block is the user's own PiP: releasing it hands the block back, it is not ours to reap.
-		if (tab.backend === "tern" && tab.ternTab.adopted !== undefined) continue;
+		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit") continue;
 		tab.persist = false;
 		demoted++;
 	}
@@ -2300,19 +2216,14 @@ function isSettleManaged(tab: TabSession): boolean {
 }
 
 /**
- * Tabs idle-close may reap: every settle-managed tab plus Tern tabs (live,
- * visible pages never frozen, but closed when abandoned like headless tabs;
- * an adopted user block is released, not closed) and WebKit tabs (never
+ * Tabs idle-close may reap: every settle-managed tab plus WebKit tabs (never
  * frozen either: the host protocol has no lifecycle op and the page always
  * sees a visible window, so rAF keeps running while idle — idle-close is
  * their only bound; the host process exits with its last tab), minus
  * `persist` opt-outs.
  */
 function isIdleManaged(tab: TabSession): boolean {
-	return (
-		isSettleManaged(tab) ||
-		((tab.backend === "tern" || tab.backend === "webkit") && tab.state === "alive" && !tab.persist)
-	);
+	return isSettleManaged(tab) || (tab.backend === "webkit" && tab.state === "alive" && !tab.persist);
 }
 
 /**
@@ -3174,13 +3085,11 @@ async function forceKillTab(name: string, reason: string): Promise<void> {
 	}
 }
 
-/** Teardown half of {@link forceKillTab} for a cmux or Tern surface or a WebKit block, published through the release single-flight. */
-async function forceKillSurfaceTab(
-	tab: CmuxTabSession | TernTabSession | WebKitTabSession,
-	name: string,
-): Promise<void> {
-	if (tab.backend === "tern" || tab.backend === "webkit")
-		await tab.ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
+/** Teardown half of {@link forceKillTab} for a cmux surface or WebKit block, published through the release single-flight. */
+async function forceKillSurfaceTab(tab: CmuxTabSession | WebKitTabSession, name: string): Promise<void> {
+	if (tab.backend === "webkit") {
+		await tab.webkitTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
+	}
 	await releaseBrowser(tab.browser, { kill: false });
 	tabs.delete(name);
 }

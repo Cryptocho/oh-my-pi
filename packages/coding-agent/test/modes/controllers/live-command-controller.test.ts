@@ -30,6 +30,7 @@ function createContext(settings: Record<string, unknown> = {}) {
 			return handle;
 		},
 		showError: vi.fn(),
+		showStatus: vi.fn(),
 		present: vi.fn(),
 		presentAssistant: vi.fn(),
 	} as unknown as InteractiveModeContext;
@@ -67,6 +68,29 @@ afterEach(() => {
 });
 
 describe("LiveCommandController", () => {
+	it("answers the model shortcut without opening an unavailable picker for caller-owned audio", async () => {
+		const { ctx, shell, dialogs } = createContext();
+		const controller = new LiveCommandController(ctx, options => {
+			const session = new LiveSessionController(options);
+			vi.spyOn(session, "start").mockResolvedValue();
+			vi.spyOn(session, "stop").mockResolvedValue();
+			Object.defineProperties(session, {
+				sdpAnswer: { value: "v=0 answer" },
+				voiceModel: { value: "gpt-live-1.1-codex" },
+			});
+			return session;
+		});
+		await controller.startRemote({ sdpOffer: "v=0 offer" });
+		const visualizer = dialogs[0]!.node;
+		const layers = shell.overlays.nodes();
+		expect(shell.focused()).toBe(visualizer);
+		expect(visualizer.handlers.onKey?.(keyEvent("m"))).toBe(true);
+		expect(ctx.showStatus).toHaveBeenCalledWith("This call's audio runs on the app that started it");
+		expect(shell.overlays.nodes()).toEqual(layers);
+		expect(shell.focused()).toBe(visualizer);
+		await controller.stop();
+	});
+
 	it("forwards the selected voice and stops the session from the focused visualizer's live-toggle chord", async () => {
 		const { ctx, shell, dialogs } = createContext();
 		const stop = vi.fn(async () => {});

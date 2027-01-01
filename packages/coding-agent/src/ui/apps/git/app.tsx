@@ -8,17 +8,16 @@
  * `omp.app.git` look. Mount it full size (`<overlay size="full">`), with
  * {@link GitHelpOverlay} above it for the `?` sheet.
  */
-import { type JSXNode, nativeRendering, type PasteEvent, type UiNode } from "@oh-my-pi/pi-tui";
-import type { AssetFileContents, FileAssetSide, MediaRef } from "../../../cli/git-tui/model/state";
+import { type JSXNode, type PasteEvent, type UiNode } from "@oh-my-pi/pi-tui";
+import type { AssetFileContents } from "../../../cli/git-tui/model/state";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatTooltipKey } from "../../keys/hints";
 import "../../styles/apps/git/app";
-import { assetTitle } from "../../styles/apps/git/diff-pane";
 import { type GitAppModel, NARROW_COLS } from "./app-model";
 import { GitDiffPane } from "./diff-pane";
 import { GitHelp, gitHelpSheet } from "./help";
 import { GitSidebar } from "./sidebar";
-import { ActionButton, IconButton, segmentedVariant } from "../../overlays/panels/common";
+import { ActionButton, IconButton } from "../../overlays/panels/common";
 
 const VIEW_TABS = [
 	{ id: "file", label: "File" },
@@ -84,7 +83,6 @@ function Bar(props: { readonly app: GitAppModel; readonly narrow: () => boolean 
 				items={VIEW_TABS}
 				active={() => app.pane.mode}
 				role="omp.app.seg"
-				variant={segmentedVariant}
 				onSelect={item => void app.runAction(`view:${item}`)}
 				onActivate={item => void app.runAction(`view:${item}`)}
 			/>,
@@ -160,48 +158,8 @@ function assetText(asset: AssetFileContents["old"]): TspSpan[] {
 	}
 }
 
-/** `media` nodes of the before/after compare share this link, so they pan and zoom together. */
-const MEDIA_COMPARE_LINK = "git-compare";
-
-function MediaColumn(props: {
-	side: "before" | "after";
-	asset: FileAssetSide;
-	mediaRef: MediaRef | undefined;
-}): JSXNode {
-	const { side, asset, mediaRef } = props;
-	return (
-		<col key={side} gap="xs" grow={1} basis={0} role="omp.app.git.media-side">
-			<text
-				key="head"
-				spans={[{ s: "strong", t: assetTitle(side === "before" ? "Before" : "After", asset) }]}
-				truncate="end"
-				role="omp.app.git.media-head"
-			/>
-			{mediaRef ? (
-				<media
-					key={`media-${Bun.hash(mediaRef.path).toString(36)}`}
-					{...mediaRef}
-					link={MEDIA_COMPARE_LINK}
-					grow={1}
-					role="omp.app.git.media"
-				/>
-			) : (
-				<text
-					key="none"
-					spans={
-						asset.kind === "empty"
-							? [{ s: "muted", t: side === "before" ? "Did not exist" : "Deleted" }]
-							: assetText(asset).map(fact => ({ s: "muted", t: fact.t }))
-					}
-					role="omp.app.git.media-none"
-				/>
-			)}
-		</col>
-	);
-}
-
-/** The diff for the view mode, or the loading, empty and media states. */
-function Body(props: { readonly app: GitAppModel; readonly media: () => boolean }): JSXNode {
+/** The diff for the view mode, or the loading, empty and binary states. */
+function Body(props: { readonly app: GitAppModel }): JSXNode {
 	const app = props.app;
 	return () => {
 		const pane = app.pane;
@@ -210,14 +168,6 @@ function Body(props: { readonly app: GitAppModel; readonly media: () => boolean 
 		if (pane.doc && state === "ready") return <GitDiffPane model={pane} />;
 		const contents = app.contents();
 		if (state === "asset" && file && contents?.kind === "asset") {
-			if (props.media()) {
-				return (
-					<row key="compare" gap="sm" align="stretch" grow={1} role="omp.app.git.compare">
-						<MediaColumn side="before" asset={contents.old} mediaRef={contents.oldRef} />
-						<MediaColumn side="after" asset={contents.new} mediaRef={contents.newRef} />
-					</row>
-				);
-			}
 			return (
 				<col key="asset" gap="sm" role="omp.app.git.state">
 					<text spans={[{ s: "strong", t: "Binary or media file" }]} />
@@ -258,15 +208,12 @@ function Body(props: { readonly app: GitAppModel; readonly media: () => boolean 
 /** Props of {@link GitApp}. */
 export interface GitAppProps {
 	readonly app: GitAppModel;
-	/** Whether the terminal shows `media` nodes natively (the media compare). */
-	readonly media?: () => boolean;
 }
 
 /** The app (see the module docs). */
 export function GitApp(props: GitAppProps): JSXNode {
 	const app = props.app;
 	const narrow = (): boolean => app.columns() < NARROW_COLS;
-	const media = props.media ?? (() => false);
 	// Keep the panes (including the keyboard focus target) when the responsive wrapper switches kind.
 	const children = [
 		<col key="main" role="omp.app.git.main">
@@ -282,7 +229,7 @@ export function GitApp(props: GitAppProps): JSXNode {
 					/>
 				) : null;
 			}}
-			<Body app={app} media={media} />
+			<Body app={app} />
 		</col>,
 		<GitSidebar model={app.sidebar} nodeKey="side" onInteract={() => app.setFocus("sidebar")} />,
 	];
@@ -319,7 +266,7 @@ export function GitHelpOverlay(props: {
 	const app = props.app;
 	return () =>
 		app.helpOpen() ? (
-			<overlay key="git-help" {...gitHelpSheet(nativeRendering(), app.columns)} ref={props.onOpen}>
+			<overlay key="git-help" {...gitHelpSheet(app.columns)} ref={props.onOpen}>
 				<GitHelp onClose={() => app.toggleHelp()} />
 			</overlay>
 		) : null;

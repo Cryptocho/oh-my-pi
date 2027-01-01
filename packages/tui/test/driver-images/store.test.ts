@@ -22,7 +22,7 @@ import {
 	type TerminalImagesOptions,
 } from "@oh-my-pi/pi-tui/driver/images/store";
 
-import { type BlobFiles, blobId, registerBlob, setBlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
+import { type BlobFiles, blobId, registerBlob, setBlobFiles } from "@oh-my-pi/pi-tui/images/blobs";
 import { PNG_1PX, terminalCapabilities } from "../helpers/Utui1";
 
 const capabilities = (overrides: Partial<TerminalCapabilities> = {}) =>

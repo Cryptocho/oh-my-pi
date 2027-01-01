@@ -3,14 +3,9 @@
  *
  * Like the message harness, but stages may wait (rasters, loads), cases may
  * paint in a kitty terminal (the `kitty` captures: 8×16 px cells) or with
- * hyperlinks, and:
- * - a recorded native of `null` means the screen had no native description
- *   (terminal-only, or a figure the old renderer never described): only rows
- *   are compared;
- * - the old renderer's legacy `rows` fallback (`{ k: "rows", p: { rows } }`)
- *   is the same thing as a `canvas` (described `{ k: "rows", p: { lines } }`).
+ * hyperlinks.
  *
- * Rows and natives a screen does not match on purpose are listed deviations
+ * Rows a screen does not match on purpose are listed deviations
  * (`../../deviations.ts`). A listed deviation naming its stages that starts
  * matching fails the test.
  */
@@ -23,11 +18,10 @@ import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, type StaticEnvironment, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import { CORPUS_DIR, CORPUS_NOW, type CorpusCase, describeTree, stageNative } from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, CORPUS_NOW, type CorpusCase } from "@oh-my-pi/pi-tui/testing/corpus";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { captureStage, skipsAt } from "../../deviations";
-import { canonicalNative, nativeDiff } from "../messages/harness";
 import "../../../../src/ui/styles/figures";
 
 /** Kitty capabilities of the `kitty` captures (8×16 px cells). */
@@ -45,7 +39,6 @@ export const KITTY: TerminalCapabilities = {
 	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
-	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
 	italics: true,
@@ -88,7 +81,6 @@ function withoutCursorSaves(rows: readonly string[]): string[] {
 export interface FigureResult {
 	readonly screen: string;
 	stages: number;
-	nativePassed: number;
 	rowsPassed: number;
 	readonly deviations: string[];
 }
@@ -106,7 +98,6 @@ export function figureSuite(screen: string, build: FigureBuilder, options: Figur
 	const result: FigureResult = {
 		screen,
 		stages: 0,
-		nativePassed: 0,
 		rowsPassed: 0,
 		deviations: [],
 	};
@@ -139,7 +130,8 @@ export function figureSuite(screen: string, build: FigureBuilder, options: Figur
 						if (index > 0) await driver.apply?.(stage.label, index);
 						if (driver.settle) {
 							// Lazy regions create their figures (and start their work) when first resolved.
-							describeTree(isUiNode(driver.node) ? driver.node : driver.node(), env);
+							const initial = isUiNode(driver.node) ? driver.node : driver.node();
+							paintNode(env, initial, corpusCase.widths[0] ?? 80, driver.height?.());
 							await driver.settle();
 						}
 						result.stages++;
@@ -150,17 +142,6 @@ export function figureSuite(screen: string, build: FigureBuilder, options: Figur
 							index,
 							label: stage.label,
 						};
-						const expected = stageNative(corpusCase, index);
-						const described = expected === null ? undefined : describeTree(node, env);
-						const native = described === undefined ? null : nativeDiff(canonicalNative(expected), described);
-						const nativeWhy = skipsAt(ref, "native");
-						if (native && !nativeWhy) failures.push(`stage ${index} (${stage.label}) native: ${native}`);
-						else if (native && nativeWhy)
-							result.deviations.push(`${kase} stage ${index} (${stage.label}) native: ${nativeWhy.reason}`);
-						else {
-							result.nativePassed++;
-							if (nativeWhy?.stages) stale.push(`${kase}/${index} native`);
-						}
 						let rowsOk = true;
 						const painted: Record<string, readonly string[]> = {};
 						for (const width of corpusCase.widths) {
@@ -189,8 +170,6 @@ export function figureSuite(screen: string, build: FigureBuilder, options: Figur
 							...ref,
 							file: `${kase}.dark.json`,
 							rows: painted,
-							native: described,
-							expectedNative: expected === null ? undefined : canonicalNative(expected),
 						});
 						if (rowsOk) result.rowsPassed++;
 					}

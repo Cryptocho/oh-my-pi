@@ -2,9 +2,7 @@
  * Generate session titles using a smol, fast model.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import * as os from "node:os";
 import * as path from "node:path";
-import * as url from "node:url";
 import {
 	type Api,
 	type AssistantMessage,
@@ -28,10 +26,8 @@ import { cfgRetryModelFallback } from "../session/settings";
 import { isLowSignalTitleInput, isNoTitleSentinel, normalizeGeneratedTitle } from "../tiny/text";
 import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
-import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { activeTerminalDriver, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
-import { reportProgramResume } from "./program-resume";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatTitleUserMessage } from "../tiny/message-preproc";
 
@@ -61,8 +57,6 @@ function copiesPromptExample(title: string, customSystemPrompt: string | undefin
 // Plain π, not the nerd-font `icon.omp` glyph: window/tab titles render in the
 // OS UI font, which has no nerd-font PUA coverage.
 const DEFAULT_TERMINAL_TITLE = "π";
-/** The native tab title without a session name. */
-const NATIVE_TERMINAL_TITLE = "omp";
 const TERMINAL_TITLE_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 /**
@@ -683,7 +677,7 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
  * whose title teardown just restored.
  *
  * When `recomposeStaticOnFailure` is set (only the composed working title
- * passes it), a native-path failure on Windows re-composes the title with the
+ * passes it), a console-title API failure on Windows re-composes the title with the
  * failure latched — the static `:` separator — instead of emitting the
  * animated frame that just failed as OSC. The latch check runs on every
  * failure, not just the first: a non-animated write may latch
@@ -732,9 +726,7 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 }
 
 /**
- * Set the session's base terminal title: the session name, which a generated
- * title carries in the card form `<icon> <CODE>: <name>` that Tern indexes
- * parked panes by, else the cwd.
+ * Set the session's base terminal title to its name, else the cwd.
  */
 export function setSessionTerminalTitle(sessionName: string | undefined, cwd?: string): void {
 	// This does NOT release the teardown latch. Every caller here is a routine
@@ -743,10 +735,8 @@ export function setSessionTerminalTitle(sessionName: string | undefined, cwd?: s
 	// cancel. Releasing here would let the emit below, and a re-armed spinner,
 	// write into the parent shell's tab. Only `initTerminalTitleState()`, the
 	// explicit terminal-ownership path, releases the latch.
-	terminalTitleRuntime.sessionName = sanitizeTerminalTitlePart(sessionName);
-	terminalTitleRuntime.label = terminalTitleRuntime.sessionName ?? getFallbackTerminalTitle(cwd);
+	terminalTitleRuntime.label = sanitizeTerminalTitlePart(sessionName) ?? getFallbackTerminalTitle(cwd);
 	emitTerminalTitle();
-	reportTernSession();
 }
 
 /**
@@ -755,75 +745,6 @@ export function setSessionTerminalTitle(sessionName: string | undefined, cwd?: s
  */
 export function nerdGlyphsActive(): boolean {
 	return currentTheme().symbols.preset === "nerd";
-}
-
-/** The OSC 1337 user variable Tern reads the session file from (for `/fork`, cloud, and session links). */
-const TERN_SESSION_FILE_VAR = "omp_session_file";
-
-/** The live session as Tern hears about it (read from the interactive session manager). */
-export interface TerminalSessionSource {
-	/** The session file, if the session persists to one. */
-	file(): string | undefined;
-	/** The session's working directory. */
-	cwd(): string;
-}
-
-/** Where the current session's file and directory are read from. */
-let sessionSource: TerminalSessionSource | undefined;
-/** The session file Tern was last told about. */
-let reportedSessionFile: string | undefined;
-/** The working directory Tern was last told about. */
-let reportedCwd: string | undefined;
-
-/**
- * Name the live session's source. Every session title update (start, new
- * session, resume, cwd switch) and {@link reportTernSession} re-read it and, in
- * Tern, report what changed: the file, so Tern's daemon can relaunch
- * `omp --resume <file>` after it restarts, and the directory, which Tern names
- * in omp's composer bar.
- */
-export function setTerminalSessionSource(source: TerminalSessionSource | undefined): void {
-	sessionSource = source;
-	reportTernSession();
-}
-
-/**
- * Tell Tern (`TERM_PROGRAM=tern`, nowhere else) what changed about the session:
- * the file as an OSC 1337 user variable holding its absolute path in base64 (no
- * file removes the variable), preceded by {@link TERN_RESTORE_VAR}, and the working
- * directory as OSC 7 (`file://host/path`), as a shell reports it at each prompt.
- */
-export function reportTernSession(): void {
-	// OSC 7577 works in any supporting terminal (Tern, Rex, ...), gated by OSC7577_TOKEN.
-	reportProgramResume();
-	if (
-		terminalTitleRuntime.disposed ||
-		(activeTerminalDriver()?.identity.id !== "tern" && $env.TERM_PROGRAM?.toLowerCase() !== "tern")
-	)
-		return;
-	if (!hasTerminalOutput() || isTerminalHeadless()) return;
-	const file = sessionSource?.file();
-	const resolvedFile = file ? path.resolve(file) : undefined;
-	if (resolvedFile !== reportedSessionFile) {
-		reportedSessionFile = resolvedFile;
-		const value = resolvedFile ? `=${Buffer.from(resolvedFile).toString("base64")}` : "";
-		writeTerminalSequence(`\x1b]1337;SetUserVar=${TERN_SESSION_FILE_VAR}${value}\x07`);
-	}
-	// Without a session the shell takes the directory back at its next prompt.
-	const cwd = sessionSource ? path.resolve(sessionSource.cwd()) : undefined;
-	if (cwd && cwd !== reportedCwd) {
-		writeTerminalSequence(`\x1b]7;file://${os.hostname()}${url.pathToFileURL(cwd).pathname}\x07`);
-	}
-	reportedCwd = cwd;
-}
-
-/**
- * The branch's pull request number for the native tab title, which carries it
- * after the session name (a TSP terminal has no status strip to show it in).
- */
-export function setTerminalTitlePullRequest(pr: number | undefined): void {
-	terminalTitleRuntime.pullRequest = pr;
-	emitTerminalTitle();
 }
 
 export type TerminalTitleState = "idle" | "working" | "attention";
@@ -861,17 +782,11 @@ const TITLE_ATTENTION_SEPARATOR = "!";
 const terminalTitleRuntime: {
 	/** The classic title's label: the session name, else the cwd. */
 	label: string | undefined;
-	/** The session's own name, without the cwd fallback `label` uses. */
-	sessionName: string | undefined;
-	/** The branch's pull request, shown in the native title only. */
-	pullRequest: number | undefined;
-	/** Unsubscribes the native-rendering watch taken by `initTerminalTitleState()`. */
-	unwatchNative: (() => void) | undefined;
 	state: TerminalTitleState;
 	frame: number;
 	/** `tui.titleState`. */
 	enabled: boolean;
-	/** Set by {@link setTerminalTitleStateShownByTerminal}. */
+	/** A confirmed OSC 7501 receiver is showing the state. */
 	stateShownByTerminal: boolean;
 	style: TerminalTitleSpinnerStyle;
 	/** The `tui.titlePrefix` marker put before the composed title; empty for none. */
@@ -891,8 +806,6 @@ const terminalTitleRuntime: {
 	 *  While latched the working separator stays `:` and no interval is
 	 *  scheduled. */
 	nativeTitleFailed: boolean;
-	/** Another program holds the terminal (see {@link setTerminalTitleHandoff}). */
-	handoff: boolean;
 	/** The console title `initTerminalTitleState()` read on a Windows console.
 	 *  The console has no title stack, so teardown puts it back through
 	 *  `SetConsoleTitleW`. */
@@ -903,9 +816,6 @@ const terminalTitleRuntime: {
 	nativeTitleRestored: boolean;
 } = {
 	label: undefined,
-	sessionName: undefined,
-	pullRequest: undefined,
-	unwatchNative: undefined,
 	state: "idle",
 	frame: 0,
 	enabled: true,
@@ -916,12 +826,11 @@ const terminalTitleRuntime: {
 	timer: undefined,
 	disposed: false,
 	nativeTitleFailed: false,
-	handoff: false,
 	initialWindowsConsoleTitle: undefined,
 	nativeTitleRestored: false,
 };
 
-/** Whether the title's separator shows the run state: `tui.titleState` on, and the terminal not showing it instead. */
+/** Whether the title's separator shows the run state instead of the terminal. */
 function titleShowsState(): boolean {
 	return terminalTitleRuntime.enabled && !terminalTitleRuntime.stateShownByTerminal;
 }
@@ -964,16 +873,6 @@ export function buildTerminalTitleWithState(
 }
 
 /**
- * The tab title while a TSP terminal renders: the session name (`omp` before
- * there is one) and the branch's pull request. The terminal shows run state
- * itself, so there is no brand or state separator.
- */
-export function buildNativeTerminalTitle(sessionName: string | undefined, pullRequest: number | undefined): string {
-	const name = sessionName ?? NATIVE_TERMINAL_TITLE;
-	return pullRequest === undefined ? name : `${name} · #${pullRequest}`;
-}
-
-/**
  * Put the `tui.titlePrefix` marker (e.g. a per-profile emoji) before a composed
  * title, space-separated: `🔵 π > label`. An empty prefix leaves the title as is.
  */
@@ -984,27 +883,23 @@ export function prefixTerminalTitle(prefix: string, title: string): string {
 function emitTerminalTitle(): void {
 	// The teardown latch lives at the sink (`writeTerminalTitle`), so every path
 	// here is covered without a second check.
-	const native = untrack(nativeRendering) && !terminalTitleRuntime.handoff;
 	const next = prefixTerminalTitle(
 		terminalTitleRuntime.prefix,
-		native
-			? buildNativeTerminalTitle(terminalTitleRuntime.sessionName, terminalTitleRuntime.pullRequest)
-			: buildTerminalTitleWithState(
-					terminalTitleRuntime.label,
-					terminalTitleRuntime.state,
-					terminalTitleRuntime.frame,
-					titleShowsState(),
-					process.platform,
-					terminalTitleRuntime.style,
-					$env as NodeJS.ProcessEnv,
-					(process.platform === "win32" && terminalTitleRuntime.nativeTitleFailed) ||
-						terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC,
-				),
+		buildTerminalTitleWithState(
+			terminalTitleRuntime.label,
+			terminalTitleRuntime.state,
+			terminalTitleRuntime.frame,
+			titleShowsState(),
+			process.platform,
+			terminalTitleRuntime.style,
+			$env as NodeJS.ProcessEnv,
+			(process.platform === "win32" && terminalTitleRuntime.nativeTitleFailed) ||
+				terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC,
+		),
 	);
 	// The composed working title is the only write that can fail into an
 	// animated OSC frame: on native failure it re-pins static (`:`).
 	const recomposeStaticOnFailure =
-		!native &&
 		terminalTitleRuntime.state === "working" &&
 		titleShowsState() &&
 		terminalTitleRuntime.intervalMs !== SPINNER_INTERVAL_STATIC &&
@@ -1019,7 +914,6 @@ function stopTerminalTitleSpinner(): void {
 
 function startTerminalTitleSpinner(): void {
 	if (
-		untrack(nativeRendering) ||
 		isStaticTitleHost() ||
 		terminalTitleRuntime.disposed ||
 		terminalTitleRuntime.timer ||
@@ -1050,29 +944,13 @@ export function setTerminalTitleState(state: TerminalTitleState): void {
 	emitTerminalTitle();
 }
 
-/**
- * The terminal is handed to another program (an external editor, a suspend)
- * or taken back. A Tern pane shows no surface meanwhile, so its tab gets the
- * title terminal rows use until the surface is back; in rows nothing changes.
- */
-export function setTerminalTitleHandoff(on: boolean): void {
-	if (terminalTitleRuntime.handoff === on) return;
-	terminalTitleRuntime.handoff = on;
-	emitTerminalTitle();
-}
-
 /** Enable/disable the run-state separator (driven by the `tui.titleState` setting). */
 export function setTerminalTitleStateEnabled(enabled: boolean): void {
 	terminalTitleRuntime.enabled = enabled;
 	syncTitleSeparator();
 }
 
-/**
- * The terminal confirmed it shows the run state itself (an OSC 7501 receiver
- * holding omp's record), or stopped doing so. While it does, the title drops
- * the run-state separator and its spinner, as with `tui.titleState` off: the
- * state would show twice, and every spinner frame rewrites the tab's label.
- */
+/** Leave the title static if the terminal shows the run state through OSC 7501. */
 export function setTerminalTitleStateShownByTerminal(shown: boolean): void {
 	if (terminalTitleRuntime.stateShownByTerminal === shown) return;
 	terminalTitleRuntime.stateShownByTerminal = shown;
@@ -1165,24 +1043,8 @@ export function initTerminalTitleState(): void {
 	// A fresh claim starts from the shell's title, not whatever the previous
 	// session last emitted: the dedupe cache must not swallow the first write.
 	// Releasing the latch alone would leave a stopped timer behind a `working`
-	// state — a frozen spinner frame. Mirror the enable path and re-arm.
+	// state — a frozen spinner frame. Re-arm it for the new claim.
 	if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
-	// A TSP terminal takes the plain native title while it renders; the
-	// classic `π > label` (and its spinner) comes back when it stops.
-	terminalTitleRuntime.unwatchNative ??= createRoot(dispose => {
-		let previous = untrack(nativeRendering);
-		effect(() => {
-			const native = nativeRendering();
-			if (native === previous) return;
-			previous = native;
-			untrack(() => {
-				if (native) stopTerminalTitleSpinner();
-				else if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
-				emitTerminalTitle();
-			});
-		});
-		return dispose;
-	});
 }
 
 /**
@@ -1193,12 +1055,7 @@ export function initTerminalTitleState(): void {
  * shell's tab. Released only by {@link initTerminalTitleState}.
  */
 export function disposeTerminalTitleState(): void {
-	// The session ends with the UI: Tern must not resume it in this pane.
-	sessionSource = undefined;
-	reportTernSession();
 	terminalTitleRuntime.disposed = true;
-	terminalTitleRuntime.unwatchNative?.();
-	terminalTitleRuntime.unwatchNative = undefined;
 	// `popTerminalTitle()` hands the terminal back to the shell, so the runtime no
 	// longer knows what is on screen: the stale dedupe cache (`lastTerminalTitle`,
 	// cleared below) must not swallow the first write after the latch releases.

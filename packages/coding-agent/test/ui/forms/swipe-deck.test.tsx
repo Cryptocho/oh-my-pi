@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The swipe deck: a `<booldeck>` form answered card by card from keys, Tern's buttons and pointer throws, and
+ * The swipe deck: a `<booldeck>` form answered card by card from keys and
  * drawn in the terminal.
  */
 import { describe, expect, it, vi } from "bun:test";
@@ -13,7 +13,6 @@ import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { SwipeDeckDialog, SwipeDeckModel } from "../../../src/ui/forms/html-form";
 import "../../../src/ui/styles/panels/ask-dialog";
 import { keyEvent } from "../../helpers/input-harness";
-import { nativeShell } from "../../helpers/native-shell";
 
 const DECK = `<form>
   <p>Which findings should I fix?</p>
@@ -88,7 +87,7 @@ describe("swipe deck model", () => {
 	it("brings any card on top from its pip, keeping verdicts, and moves on to the next undecided card", () => {
 		const { model, press, onSubmit } = deck();
 		press("right");
-		model.action("go:2", "body/pips/p2");
+		model.action("go:2");
 		press("left");
 		// Past the last card the deck wraps around to the one the pip jumped over.
 		expect(model.current()).toBe(1);
@@ -100,86 +99,6 @@ describe("swipe deck model", () => {
 		expect(model.verdicts()).toEqual(["yes", "skip", "no"]);
 		press("enter");
 		expect(onSubmit).toHaveBeenCalledWith({ data: { run: "r7", n_plus_one: true, flaky: false } });
-	});
-
-	it("flies off a card a button decided, not one the pointer threw, and drops a throw keys overtook", () => {
-		const { model } = deck();
-		model.action("no", "body/buttons/no");
-		expect(model.leaving()).toEqual({ card: 0, verdict: "no" });
-		model.action("yes", "body/deck/k1");
-		expect(model.leaving()).toBeUndefined();
-		model.action("yes", "body/deck/k1");
-		expect(model.verdicts()).toEqual(["no", "yes", undefined]);
-	});
-});
-
-describe("swipe deck in Tern", () => {
-	it("lets the pointer throw the top card and flies a button's card off with its verdict's tone", async () => {
-		await using ui = await nativeShell();
-		const { model, onSubmit } = deck();
-		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
-		const top = ui.node("col", "k0");
-		expect(top.p).toMatchObject({
-			role: "omp.swipe.card",
-			actions: { swipe: { left: "no", right: "yes", up: "skip" } },
-		});
-		expect(ui.node("col", "k1").p.role).toBe("omp.swipe.next");
-
-		ui.send({ ev: "action", sf: ui.sf, id: top.id, act: "yes" });
-		expect(ui.node("col", "k1").p.role).toBe("omp.swipe.card");
-		expect(() => ui.node("col", "g0")).toThrow();
-
-		ui.click("button", "no");
-		expect(ui.node("col", "g1").p).toMatchObject({ role: "omp.swipe.gone", tone: "error" });
-
-		ui.click("button", "skip");
-		expect(ui.node("col", "done").p.role).toBe("omp.swipe.done");
-		ui.click("button", "submit");
-		expect(onSubmit).toHaveBeenCalledWith({ data: { run: "r7", n_plus_one: true, stale_badge: false } });
-	});
-
-	it("writes a note in the editor the note button opens, and a button deciding the card saves it", async () => {
-		await using ui = await nativeShell();
-		const { model, onSubmit } = deck();
-		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
-		ui.click("button", "note");
-		const editor = ui.node("editor", "input");
-		ui.send({ ev: "edit", sf: ui.sf, id: editor.id, from: 0, to: 0, len: 0, text: "ship it", cursor: 7 });
-		ui.click("button", "yes");
-		expect(() => ui.node("editor", "input")).toThrow();
-		ui.click("button", "undo");
-		expect(ui.node("text", "k0.note").p.spans).toEqual([{ s: "em", t: "✎ ship it" }]);
-		ui.click("button", "no");
-		ui.click("button", "submit");
-		expect(onSubmit.mock.calls[0]![0].notes).toEqual([
-			{ name: "n_plus_one", question: "N+1 queries in /orders", option: "Ignore", value: false, text: "ship it" },
-		]);
-	});
-
-	it("previews a card on its pip's hover and brings it on top on a click", async () => {
-		await using ui = await nativeShell();
-		const { model, press } = deck();
-		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
-		press("up");
-		model.paste("list only");
-		press("enter", "right");
-		const pip = ui.node("text", "p0");
-		const line = (...texts: string[]) => ({ k: "text", p: { spans: texts.map(t => ({ t })) } });
-		expect(pip.p.hovercard).toMatchObject({
-			c: [line("N+1 queries in /orders"), line("Answered ", "Fix"), line("✎ list only")],
-		});
-		expect(ui.node("text", "p2").p.hovercard).toMatchObject({
-			c: [line("Flaky upload test"), line("Not answered yet")],
-		});
-		// The top card's pip is where the deck is: nothing to click.
-		expect(ui.node("text", "p1").p.actions).toBeUndefined();
-
-		ui.send({ ev: "action", sf: ui.sf, id: pip.id, act: "go:0" });
-		expect(ui.node("col", "k0").p.role).toBe("omp.swipe.card");
-		expect(ui.node("text", "k0.verdict").p.spans).toEqual([
-			{ s: "muted", t: "Answered " },
-			{ s: "success", t: "Fix" },
-		]);
 	});
 });
 

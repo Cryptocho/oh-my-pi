@@ -70,10 +70,10 @@ function buildIntegrationItem(entry: IntegrationEntry, tier: MatchTier): Mention
 		appendSpace: true,
 		label: entry.label,
 		description: entry.detail,
-		nativeDetail: entry.detail,
+
 		...(entry.server ? { state: entry.server } : {}),
 		icon: symbols.symbol(entry.symbol),
-		iconName: entry.icon,
+
 		pickerItem: {
 			id: entry.id,
 			label: entry.label,

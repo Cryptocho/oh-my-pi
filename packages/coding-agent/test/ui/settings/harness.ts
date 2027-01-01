@@ -2,9 +2,8 @@
  * Replays overlay corpus cases (`overlays/<screen>/<case>.<theme>`) against a
  * pi-tui screen: keys go through the terminal backend's order (`onKey` up
  * the focus path, then the focused kind's widget), mouse reports resolve
- * through the painted block's hits, native events bubble from the root.
- * Each stage compares the native tree (additive props allowed) and the rows
- * at every recorded width (rendered-cell parity).
+ * through the painted block's hits, UI events bubble from the root.
+ * Each stage compares the rendered rows at every recorded width.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -15,13 +14,7 @@ import type { KeyEvent, UiEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { batch, signal, type Signal } from "@oh-my-pi/pi-tui";
 import { type PaintEnvironment, paintNode, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { widgetFor, widgetState, type WidgetContext } from "@oh-my-pi/pi-tui/term/widgets";
-import {
-	CORPUS_DIR,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
 
 /** Whether the overlay corpus is present (it is local-only). */
@@ -37,26 +30,6 @@ export function caseFiles(screen: string): string[] {
 		.filter(file => file.endsWith(".json"))
 		.sort()
 		.map(file => path.join(dir, file));
-}
-
-/** First difference of `actual` from `expected`, letting `actual` carry extra props. */
-export function nativeDiff(expected: unknown, actual: unknown, at = "$"): string | null {
-	if (Object.is(expected, actual)) return null;
-	if (typeof expected !== "object" || expected === null || typeof actual !== "object" || actual === null)
-		return `${at}: expected ${JSON.stringify(expected)?.slice(0, 300)} got ${JSON.stringify(actual)?.slice(0, 300)}`;
-	if (Array.isArray(expected) !== Array.isArray(actual)) return `${at}: array vs object`;
-	if (Array.isArray(expected) && expected.length !== (actual as unknown[]).length)
-		return `${at}: length ${expected.length} vs ${(actual as unknown[]).length}: ${JSON.stringify(actual).slice(0, 400)}`;
-	const e = expected as Record<string, unknown>;
-	const a = actual as Record<string, unknown>;
-	for (const key in e) {
-		const diff = nativeDiff(e[key], a[key], `${at}.${key}`);
-		if (diff) return diff;
-	}
-	// Extra props are allowed; extra children or kinds are not.
-	for (const key in a)
-		if (!(key in e) && key !== "p" && key !== "reveal" && key !== "scroll") return `${at}: unexpected ${key}`;
-	return null;
 }
 
 /** A screen under test: its root node. */
@@ -155,11 +128,6 @@ export async function applyStep(
 export function checkStage(corpus: CorpusCase, index: number, env: PaintEnvironment, driven: Driven): string[] {
 	const failures: string[] = [];
 	const stage = corpus.stages[index]!;
-	const expectedNative = stageNative(corpus, index);
-	if (expectedNative !== null) {
-		const diff = nativeDiff(expectedNative, describeTree(driven.root, env));
-		if (diff) failures.push(`native: ${diff}`);
-	}
 	for (const width of corpus.widths) {
 		const expected = stage.rows[String(width)] ?? [];
 		const actual = paintNode(env, driven.root, width, driven.height).rows;

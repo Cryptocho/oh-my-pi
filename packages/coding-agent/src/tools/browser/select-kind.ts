@@ -9,7 +9,6 @@ import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
 import { relayEndpointFor } from "./relay/discovery";
 import { ownsTerminal } from "./terminal-owner";
-import { resolveTernKind } from "./tern/kind";
 import { resolveWebKitKind } from "./webkit/kind";
 import {
 	cfgBrowserCdpUrl,
@@ -17,13 +16,12 @@ import {
 	cfgBrowserHeadless,
 	cfgBrowserRelay,
 	cfgBrowserRelayUrl,
-	cfgBrowserTern,
 	cfgBrowserWebKit,
 	cfgBrowserWebKitPath,
 } from "./settings";
 
 /** Browsers `app` names by keyword; any other `app` is a CDP endpoint URL or an executable path. */
-const APP_KEYWORDS: readonly string[] = ["relay", "tern", "webkit", "chromium", "own", "auto"];
+const APP_KEYWORDS: readonly string[] = ["relay", "webkit", "chromium", "own", "auto"];
 
 /** A `scheme://` string names a CDP endpoint to attach to; Windows drive paths (`C:\`) do not match. */
 export const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -35,9 +33,8 @@ export function configuredRelayUrl(session: ToolSession, env: Record<string, str
 
 /**
  * The browser an open drives, by precedence: an explicit `app` (executable path, CDP URL, or a
- * keyword; `tern`/`webkit` throw when unavailable), the relay, `browser.cdpUrl`, Tern (`target`
- * adopts a block over the `browser.tern` setting; `headed` does not opt out), a cmux surface, then
- * {@link ownBrowserKind}. `app: "auto"` skips the relay. Tern and cmux are automatic only while no
+ * keyword; `webkit` throws when unavailable), the relay, `browser.cdpUrl`, a cmux surface, then
+ * {@link ownBrowserKind}. `app: "auto"` skips the relay. cmux is automatic only while no
  * other omp owns the terminal, and no user surface is automatic for a subagent.
  * `PI_BROWSER_RELAY=only` (side-panel sessions) sends every open to the relay and rejects any other `app`.
  */
@@ -77,13 +74,6 @@ export function selectBrowserKind(
 			if (relayKind) return relayKind;
 			break;
 		}
-		case "tern": {
-			const ternKind = resolveTernKind({ settingEnabled: true }, env);
-			if (ternKind) return ternKind;
-			throw new ToolError(
-				'app: "tern" requires running inside a Tern pane (TERN_PANE_SOCKET and TERN_PANE are not set) with PI_BROWSER_TERN not set to 0.',
-			);
-		}
 		case "webkit": {
 			const settingPath = cfgBrowserWebKitPath.get(session.settings);
 			const webkitKind = resolveWebKitKind({ settingEnabled: true, settingPath }, env);
@@ -107,19 +97,10 @@ export function selectBrowserKind(
 	}
 	const configuredCdpUrl = cfgBrowserCdpUrl.get(session.settings)?.trim();
 	if (configuredCdpUrl) return { kind: "connected", cdpUrl: configuredCdpUrl.replace(/\/+$/, "") };
-	// Tern and cmux show the tab beside the omp drawn in that terminal. An omp started from that
-	// session's commands inherited the pane env, and its tabs would float over the other session's
-	// work. A subagent has no pane either (its tabs would pile over the parent's), so it skips both
-	// even when PI_BROWSER_TERN=1 or PI_BROWSER_CMUX=1 forces them for the parent.
+	// cmux shows the tab beside the omp drawn in that terminal. An omp started from that session's
+	// commands inherited the terminal-owner env, and its tabs would float over the other session's
+	// work. A subagent has no surface either, so it skips cmux even when PI_BROWSER_CMUX=1 forces it.
 	const ownsPane = ownsTerminal(env);
-	if (!subagent || params.target !== undefined) {
-		// `target` inside Tern names a browser block to adopt: an explicit request, like `app: "tern"`.
-		const ternKind = resolveTernKind(
-			{ settingEnabled: params.target !== undefined || (ownsPane && cfgBrowserTern.get(session.settings)) },
-			env,
-		);
-		if (ternKind) return ternKind;
-	}
 	if (!subagent) {
 		const cmuxKind = resolveCmuxKind({ settingEnabled: ownsPane && cfgBrowserCmux.get(session.settings) }, env);
 		if (cmuxKind) return cmuxKind;

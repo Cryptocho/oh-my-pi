@@ -14,12 +14,13 @@ import {
 	selectSetupScenes,
 } from "@oh-my-pi/pi-coding-agent/modes/setup";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { jsx, signal } from "@oh-my-pi/pi-tui";
+import { jsx, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import type { SceneResult, SetupHost } from "../src/ui/setup/types";
 import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
 import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { createModeHarness } from "./helpers/tcodingagen19";
 
 function fakeContextWithConfiguredModel(): InteractiveModeContext {
 	return {
@@ -99,7 +100,7 @@ describe("setup wizard scene selection", () => {
 		expect(await mounted(0, { ...gates, isTTY: false })).toEqual([]);
 	});
 
-	it("skips the auto-update question where omp cannot update itself (Tern, Nix, a source checkout)", async () => {
+	it("skips the auto-update question where omp cannot update itself (a source checkout)", async () => {
 		vi.spyOn(updateCli, "canSelfUpdate").mockResolvedValue(false);
 		const scenes = await mounted(0, { isTTY: true });
 		expect(scenes.map(scene => scene.id)).toEqual(
@@ -184,19 +185,32 @@ describe("setup wizard model selection", () => {
 
 describe("setup wizard persistence", () => {
 	it.each([false, true])("records completion and plays the intro only when requested: %s", async complete => {
-		const settings = Settings.isolated();
-		const playWelcomeIntro = mock(() => {});
-		const theme = ALL_SCENES.find(scene => scene.id === "theme")!;
-		const ctx = {
-			settings,
-			playWelcomeIntro,
-			shell: { native: () => true },
-			statusLine: { refresh: () => {} },
-			updateEditorBorderColor: () => {},
-		} as unknown as InteractiveModeContext;
-		await runSetupWizard(ctx, [theme], complete ? undefined : { markComplete: false, playWelcomeIntro: false });
-		expect(cfgSetupVersion.get(settings)).toBe(complete ? CURRENT_SETUP_VERSION : 0);
-		expect(playWelcomeIntro).toHaveBeenCalledTimes(complete ? 1 : 0);
+		const { mode, term, dispose } = await createModeHarness({ startTerminal: true });
+		try {
+			const intro = vi.spyOn(mode, "playWelcomeIntro").mockImplementation(() => {});
+			const scene = testScene("Complete setup", 1, ({ finish }) => ({
+				body: jsx("text", {
+					text: "Finish the setup test",
+					onKey: (key: KeyEvent) => {
+						if (key.id !== "enter") return false;
+						finish("done");
+						return true;
+					},
+				}),
+			}));
+			const done = runSetupWizard(
+				mode,
+				[scene],
+				complete ? undefined : { markComplete: false, playWelcomeIntro: false },
+			);
+			await term.waitFor(rows => rows.some(row => row.includes("Finish the setup test")));
+			term.press("enter");
+			await done;
+			expect(cfgSetupVersion.get(mode.settings)).toBe(complete ? CURRENT_SETUP_VERSION : 0);
+			expect(intro).toHaveBeenCalledTimes(complete ? 1 : 0);
+		} finally {
+			await dispose();
+		}
 	});
 });
 

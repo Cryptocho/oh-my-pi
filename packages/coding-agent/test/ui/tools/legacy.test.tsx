@@ -37,7 +37,7 @@ function blockScreen(renderer: LegacyToolRenderer): string[] {
 }
 
 describe("extension tool render hooks", () => {
-	it("draws a rows object in the terminal only, keeping the base view for Tern", () => {
+	it("draws legacy rows in the terminal while preserving the presenter's content", () => {
 		createRoot(() => {
 			const presenter = legacyPresenter({ renderCall: () => ({ render: () => ["call rows"] }) }, defaultPresenter);
 			const view = presenter.call?.({ q: "x" }, STATE);

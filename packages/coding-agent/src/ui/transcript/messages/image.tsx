@@ -8,7 +8,7 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { getBlob, registerManagedBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerManagedBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
@@ -155,16 +155,6 @@ const inlineImageMax = computed<TspImageProps["max"]>(() => {
 /** Terminal-only bounds, keeping native blob images at their natural size. */
 export function inlineImageTerm(facts?: Readonly<Record<string, unknown>>): () => Readonly<Record<string, unknown>> {
 	return () => ({ ...facts, max: inlineImageMax() });
-}
-
-function inlineMediaMax(): TspImageProps["max"] {
-	const { maxRows: rows } = inlineImageBounds();
-	return rows === undefined ? undefined : { h: `${rows}lines` };
-}
-
-/** A file preview, for callers whose native host supports `media`. */
-export function InlineMedia(props: { readonly path: Reactive<string>; readonly nodeKey: string }): JSXNode {
-	return <media key={props.nodeKey} path={props.path} max={inlineMediaMax} />;
 }
 
 /** An `image` node for a base64 payload. */

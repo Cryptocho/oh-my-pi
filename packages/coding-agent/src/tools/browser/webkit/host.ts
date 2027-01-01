@@ -1,7 +1,7 @@
 /**
  * omp's WebKit host process: the ABKit engine's `ABHost`, started with no arguments (every profile ephemeral) and
- * driven over its standard streams in the Tern daemon's framing and JSON protocol (`../tern/wire.ts`), so the same
- * client and tab driver work against it; stderr carries diagnostics only. It exits when its stdin closes.
+ * driven over its standard streams using the shared browser framing protocol (`../webkit/wire.ts`), so the same client
+ * and tab driver work against it; stderr carries diagnostics only. It exits when its stdin closes.
  *
  * The host has no window. Where the engine ships its viewer (`viewer.ts`), a tab is shown by presenting its block to
  * the viewer and hidden by stopping that; the page sees a visible, focused window either way.
@@ -11,8 +11,8 @@ import { ToolAbortError, ToolError } from "../../tool-errors";
 import { logger, readLines } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import { gracefulKillTreeOnce } from "../attach";
-import type { TernInputStep } from "../tern/keys";
-import { TernSocketClient, type TernTransport, type TernTransportEvents } from "../tern/wire";
+import type { WebKitInputStep } from "./keys";
+import { WebKitProtocolClient, type WebKitTransport, type WebKitTransportEvents } from "./wire";
 import { WebKitViewer } from "./viewer";
 
 /** How long a host may take to exit after its stdin closed before its process tree is killed. */
@@ -30,7 +30,7 @@ const GREETING_TIMEOUT_MS = 60_000;
 export class WebKitUnavailableError extends ToolError {}
 
 /** A host child process as the wire client's byte stream: frames to its stdin, frames from its stdout. */
-class HostProcessTransport implements TernTransport {
+class HostProcessTransport implements WebKitTransport {
 	readonly product = "WebKit";
 	readonly peer: string;
 	readonly waitsForEvents = true;
@@ -49,7 +49,7 @@ class HostProcessTransport implements TernTransport {
 		return this.#child;
 	}
 
-	start(events: TernTransportEvents): void {
+	start(events: WebKitTransportEvents): void {
 		const child = Bun.spawn([this.#executable], {
 			cwd: path.dirname(this.#executable),
 			stdin: "pipe",
@@ -119,7 +119,7 @@ class HostProcessTransport implements TernTransport {
 /** One running WebKit host process and the protocol connection over its standard streams. */
 export class WebKitHost {
 	/** The connection every tab of this host opens and drives its block through. */
-	readonly client: TernSocketClient;
+	readonly client: WebKitProtocolClient;
 	readonly #transport: HostProcessTransport;
 	/** Stands in for the session id of tabs no session owns. */
 	readonly #unownedSeed = crypto.randomUUID();
@@ -130,12 +130,12 @@ export class WebKitHost {
 	/** Blocks that have a window. */
 	readonly #shown = new Set<number>();
 	/** What the user did in the windows and the host has not been sent yet, by block. */
-	readonly #userInput = new Map<number, TernInputStep[]>();
+	readonly #userInput = new Map<number, WebKitInputStep[]>();
 	#forwarding = false;
 
 	constructor(executable: string, viewerPath?: string) {
 		this.#transport = new HostProcessTransport(executable);
-		this.client = new TernSocketClient({ transport: this.#transport });
+		this.client = new WebKitProtocolClient({ transport: this.#transport });
 		this.#viewerPath = viewerPath;
 	}
 
@@ -253,7 +253,7 @@ export class WebKitHost {
 	}
 
 	/** Queue what the user did in `block`'s window; a run of pointer moves keeps only where it ended. */
-	#userInputFrom(block: number, events: TernInputStep[]): void {
+	#userInputFrom(block: number, events: WebKitInputStep[]): void {
 		if (!this.#shown.has(block)) return;
 		const queued = this.#userInput.get(block) ?? [];
 		for (const event of events) {

@@ -3,22 +3,17 @@
  * The interactive console: a program on a pseudo-terminal the user drives
  * (`bash` with `pty`). The head names the command and its state, the body is
  * the PTY screen replayed on a headless terminal, and the footer says keys go
- * to the program; escape force-kills it while it runs. Tern floats it as a
- * terminal over the live transcript instead: one title line with the command,
- * minimize and force kill, then the screen. Minimized, the program runs on
- * behind a line among the turn's job lines (`src/ui/dock/jobs.tsx`) that shows
- * the console again or force-kills it.
+ * to the program; escape force-kills it while it runs.
  *
  * {@link PtyConsoleModel} owns the screen: the runner feeds it the program's
  * output and reads `cursorAfterText()` for its input-wait heuristic; keys and
  * pastes leave through `onInput` as the bytes a terminal would send.
  */
-import { type JSXNode, type KeyEvent, nativeRendering, type Signal, signal } from "@oh-my-pi/pi-tui";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { type JSXNode, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { ActionButton } from "./common";
 import { consoleStateLabel, type PtyConsoleTerm } from "../../styles/panels/pty-console";
-import { PtyReplay, styleReplayedRow } from "../../transcript/pty-replay";
+import { PtyReplay } from "../../transcript/pty-replay";
 import { rowsRole, type SheetAttributes } from "../sheet";
 
 /** The run's state: running, then how it ended. */
@@ -38,18 +33,9 @@ export interface PtyConsoleHandlers {
 const MAX_LIVE_WRITE_QUEUE_CHUNKS = 512;
 /** Cells the frame takes around the screen. */
 const FRAME_COLS = 2;
-/** Cells Tern's card and its margins take beside the screen. */
-const SHEET_COLS = 8;
-/** The widest screen Tern's card takes, in cells. */
-const SHEET_MAX_COLS = 100;
-/** The share of the pane's rows Tern's screen may fill. */
-const SHEET_ROWS = 0.6;
-/** Rows Tern's screen keeps before the program printed that many. */
-const SHEET_MIN_ROWS = 8;
 /** Rows the head, footer and frame take around the screen. */
 const FRAME_ROWS = 4;
 const KILL_ACTION = "kill";
-const MINIMIZE_ACTION = "minimize";
 
 const CURSOR_KEYS: Readonly<Record<string, string>> = {
 	up: "A",
@@ -122,12 +108,6 @@ export class PtyConsoleModel {
 
 	/** The PTY grid for a terminal of `columns`×`rows` cells. */
 	static gridFor(columns: number, rows: number): { cols: number; rows: number } {
-		if (nativeRendering()) {
-			return {
-				cols: Math.max(20, Math.min(SHEET_MAX_COLS, columns - SHEET_COLS)),
-				rows: Math.max(5, Math.floor(rows * SHEET_ROWS)),
-			};
-		}
 		return {
 			cols: Math.max(20, columns - FRAME_COLS),
 			rows: Math.max(1, Math.max(5, Math.floor(rows * 0.8)) - FRAME_ROWS),
@@ -227,10 +207,7 @@ function stateSpan(state: PtyConsoleState, exitCode: number | undefined): TspSpa
 	return { s: label.tone, t: label.text };
 }
 
-/**
- * Tern's sheet: a terminal floating at the pane's top. It stays `modal` so nothing under it can take
- * the keyboard from the program (a password prompt's keys must not reach the composer).
- */
+/** The console sheet configuration. */
 export const CONSOLE_SHEET: SheetAttributes = {
 	role: "omp.overlay.console",
 	anchor: "top",
@@ -239,14 +216,8 @@ export const CONSOLE_SHEET: SheetAttributes = {
 };
 
 /** The console view (its host keeps the model {@link PtyConsoleModel.fit fitted} to the terminal). */
-export function PtyConsole(props: {
-	readonly model: PtyConsoleModel;
-	/** Hide the sheet while the program runs on (offered while it runs, when set). */
-	readonly onMinimize?: () => void;
-}): JSXNode {
-	const { model, onMinimize } = props;
-	// Tern's card has one title line of its own and fixes the screen to the PTY grid.
-	const native = nativeRendering();
+export function PtyConsole(props: { readonly model: PtyConsoleModel }): JSXNode {
+	const { model } = props;
 	return (
 		<col
 			role={rowsRole("omp.overlay.console")}
@@ -261,78 +232,24 @@ export function PtyConsole(props: {
 			onPaste={paste => model.paste(paste.text)}
 			onAction={act => {
 				if (act === KILL_ACTION) model.kill();
-				else if (act === MINIMIZE_ACTION) onMinimize?.();
 			}}
 		>
-			{native ? (
-				<row key="head" role="omp.console.head" gap="sm" align="center">
-					<icon key="icon" name="terminal" tone="muted" />
-					<text
-						key="command"
-						role="omp.console.command"
-						grow={1}
-						wrap="none"
-						truncate="end"
-						text={replaceTabs(model.command)}
-					/>
-					{() =>
-						model.state() === "running" ? (
-							<row key="actions" gap="xs" align="center">
-								{onMinimize ? (
-									<ActionButton
-										nodeKey="minimize"
-										id={MINIMIZE_ACTION}
-										label=""
-										icon="minus"
-										title="Minimize; the program keeps running"
-									/>
-								) : null}
-								<ActionButton
-									nodeKey="kill"
-									id={KILL_ACTION}
-									label=""
-									icon="x"
-									title="Force kill  esc"
-									tone="error"
-								/>
-							</row>
-						) : (
-							<text key="state" wrap="none" spans={() => [stateSpan(model.state(), model.exitCode())]} />
-						)
-					}
-				</row>
-			) : (
-				<row key="head" gap="sm" align="baseline" justify="between">
-					<text
-						lines={1}
-						truncate="end"
-						spans={[
-							{ s: "accent", t: "Console " },
-							{ s: "muted", t: model.command.replace(/\t/g, " ") },
-						]}
-					/>
-					<text
-						spans={() => [{ s: "dim", t: "[" }, stateSpan(model.state(), model.exitCode()), { s: "dim", t: "]" }]}
-					/>
-				</row>
-			)}
-			{native ? (
-				<ansi
-					key="screen"
-					text={() =>
-						model
-							.screen()
-							.map(row => styleReplayedRow(row, ""))
-							.join("\n")
-					}
-					cols={model.cols}
-					min={() => ({ w: `${model.cols()}ch`, h: `${SHEET_MIN_ROWS}lines` })}
+			<row key="head" gap="sm" align="baseline" justify="between">
+				<text
+					lines={1}
+					truncate="end"
+					spans={[
+						{ s: "accent", t: "Console " },
+						{ s: "muted", t: model.command.replace(/\t/g, " ") },
+					]}
 				/>
-			) : (
-				<ansi key="screen" text={() => model.screen().join("\n")} />
-			)}
+				<text
+					spans={() => [{ s: "dim", t: "[" }, stateSpan(model.state(), model.exitCode()), { s: "dim", t: "]" }]}
+				/>
+			</row>
+			<ansi key="screen" text={() => model.screen().join("\n")} />
 			{() =>
-				native ? null : model.state() === "running" ? (
+				model.state() === "running" ? (
 					<row key="footer" role="omp.actions" align="center" gap="sm">
 						<text spans={[{ s: "dim", t: "Input forwarded to PTY" }]} />
 						<spacer grow={1} />

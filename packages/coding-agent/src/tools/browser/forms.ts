@@ -39,7 +39,7 @@ export interface FormSummary {
 /**
  * Page script `(target) => summary`: `target` a form (or an element inside one) gives that form's {@link FormSummary};
  * any other element, its controls; null, every form on the page plus the controls outside them. Plain page script with
- * no closure, so every backend can run it (Chromium by CDP, Tern and cmux through their evaluate).
+ * no closure, so every backend can run it (Chromium by CDP, WebKit and cmux through their evaluate).
  */
 export const FORM_SUMMARY_SOURCE = `function (target) {
 	const doc = document;

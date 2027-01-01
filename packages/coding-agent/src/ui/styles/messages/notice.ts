@@ -6,11 +6,10 @@
  *   own terminal rows (`term.alt`) draws those.
  * - `col` `omp.status-block`: each status row's parts joined by spaces,
  *   wrapped under the row's indent.
- * - `toast` / `col` `omp.toast.status`: a blank row, then the inset message (the `col` is a
- *   status kept out of native toasts).
+ * - `col` `omp.toast.status`: a blank row, then the inset message.
  * - `row` `omp.recap`: a blank row, then a dim italic `※ recap: …`.
  * - `text` `omp.tool.elided`: the dim italic note with the standard inset.
- * - `card` / `section` / `checklist` `omp.notice.*` boxed notices: a blank
+ * - `col` `omp.notice.*` boxed notices: a blank
  *   row (unless `leadingSpace` is off), then a box one row and one cell in on
  *   every side, filled inverse in the severity color (or on a background):
  *   the glyph and header, then a blank row and the body texts.
@@ -29,7 +28,6 @@ interface StatusTerm {
 }
 
 interface LineTerm {
-	status?: StatusTerm;
 	line?: { label?: string; message: string };
 	alt?: UiNode | readonly UiNode[];
 }
@@ -40,7 +38,6 @@ function altNodes(alt: UiNode | readonly UiNode[]): readonly UiNode[] {
 
 function paintNoticeRow(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<LineTerm>(node);
-	if (term.status) return paintStatus(term.status, cx);
 	if (term.alt)
 		return stack(
 			altNodes(term.alt).map(child => cx.paint(child, cx.width)),
@@ -130,11 +127,7 @@ function paintNoticeBox(node: UiNode, cx: PaintContext): Block {
 
 defineRolePainter("row", "omp.notice", paintNoticeRow, { prefix: true });
 defineRolePainter("col", "omp.status-block", paintStatusBlock);
-defineRolePainter("toast", "omp.toast.status", paintStatusToast);
-// A status kept out of native toasts (`col`, hidden natively) draws as the toast would.
 defineRolePainter("col", "omp.toast.status", paintStatusToast);
 defineRolePainter("row", "omp.recap", paintRecap);
 defineRolePainter("text", "omp.tool.elided", paintElided);
-defineRolePainter("card", "omp.notice", paintNoticeBox, { prefix: true });
-defineRolePainter("section", "omp.notice", paintNoticeBox, { prefix: true });
-defineRolePainter("checklist", "omp.notice", paintNoticeBox, { prefix: true });
+defineRolePainter("col", "omp.notice", paintNoticeBox, { prefix: true });

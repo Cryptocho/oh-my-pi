@@ -5,7 +5,6 @@
  */
 import { pathToFileURL } from "node:url";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-import { nativeRendering } from "@oh-my-pi/pi-tui";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
@@ -217,7 +216,7 @@ function piSeg(input: SegInput): SegView {
 			"warning",
 		);
 	}
-	if (facts.draft && !nativeRendering()) return draftModeView(facts.draft);
+	if (facts.draft) return draftModeView(facts.draft);
 	const profile = input.options.pi?.showProfile !== false && facts.profile ? sanitizeStatusText(facts.profile) : "";
 	const working = facts.turnStartedAt !== undefined;
 	const piece: LookPiece = {

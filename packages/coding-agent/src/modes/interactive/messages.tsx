@@ -14,7 +14,6 @@ import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
-	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	BTW_INJECT_MESSAGE_TYPE,
 	type SkillPromptDetails,
@@ -43,7 +42,7 @@ import {
 import { FileMentions } from "../../ui/transcript/messages/file-mention";
 import { CustomMessageBlock } from "../../ui/transcript/messages/frame";
 import { IdleCompactionMarker } from "../../ui/transcript/messages/markers";
-import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
+import { TangentResult } from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
 import {
 	BranchSummaryBlock,
@@ -52,7 +51,6 @@ import {
 } from "../../ui/transcript/messages/summaries";
 import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
 import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
-import type { TangentView } from "../../ui/fleet/tangent";
 import {
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	FLEET_SENT_MESSAGE_TYPE,
@@ -81,8 +79,6 @@ export interface MessageFaceEnv {
 	skillPath(name: string): string | undefined;
 	/** Whether a host handles transcript actions (the prompt's copy/edit controls). */
 	readonly actions: Accessor<boolean>;
-	/** The terminal's clock (`hour12`) prompt times follow; the locale default when undefined. */
-	readonly hour12: Accessor<boolean | undefined>;
 	/** Mark prompts as shell prompt zones (OSC 133). */
 	readonly promptZones: Accessor<boolean>;
 	/** The enabled magic keywords a sent prompt glows. */
@@ -91,8 +87,6 @@ export interface MessageFaceEnv {
 	onUserAction(act: string, prompt: SentPrompt): void;
 	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
 	readonly fleet?: FleetView;
-	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
-	readonly tangents?: TangentView;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -212,13 +206,9 @@ function customFace(
 		const { details } = message;
 		return isIdleCompactionMarkerInfo(details) ? { face: () => <IdleCompactionMarker info={details} /> } : undefined;
 	}
-	if (customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {
-		const details = (message as CustomMessage<Record<string, unknown>>).details;
-		return { face: () => <TangentDispatch details={details} /> };
-	}
 	if (customType === TAN_RESULT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
-		return { face: () => <TangentResult details={details} tangents={env.tangents} /> };
+		return { face: () => <TangentResult details={details} /> };
 	}
 	if (customType === "handoff") {
 		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
@@ -284,7 +274,6 @@ function promptFace(
 					liveSteered,
 					...(sender ? { sender } : {}),
 					timestamp: message.timestamp,
-					hour12: env.hour12,
 					reaction,
 					actions: env.actions,
 					promptZones: env.promptZones,

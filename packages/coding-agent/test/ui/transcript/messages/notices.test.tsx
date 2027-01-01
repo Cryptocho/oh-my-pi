@@ -111,18 +111,9 @@ screenSuite("status-notice", corpusCase => {
 	const inputs = corpusCase.inputs as {
 		message: string;
 		styleFn?: string;
-		toast?: boolean;
-		action?: { act: string; label: string };
 	};
 	return {
-		node: single(
-			<StatusNotice
-				message={inputs.message}
-				color={inputs.styleFn}
-				delivery={inputs.toast === false ? "terminal" : "success"}
-				action={inputs.action}
-			/>,
-		),
+		node: single(<StatusNotice message={inputs.message} color={inputs.styleFn} />),
 	};
 });
 
@@ -227,26 +218,6 @@ screenSuite("message-notice", corpusCase => {
 								? [ITALIC("line one\nline two\nline three"), "more"]
 								: [ITALIC("line one…")],
 				})}
-				native={{
-					head:
-						variant === "inline"
-							? [
-									{ t: "Rule applied: ", s: "warning" },
-									{ t: "alpha", s: "mono strong" },
-								]
-							: "Plain head",
-					body:
-						variant === "plain"
-							? undefined
-							: [
-									<text propKey="d" spans={[{ t: "desc", s: "em" }]} wrap="word" />,
-									<list>
-										<item key="i" label="x" />
-									</list>,
-								],
-					preview: variant === "card" ? { lines: 2 } : undefined,
-					inline: variant === "inline" ? { icon: "shield-alert" } : undefined,
-				}}
 			/>,
 		),
 		apply(label) {

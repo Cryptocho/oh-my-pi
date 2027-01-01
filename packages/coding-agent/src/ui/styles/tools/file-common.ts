@@ -39,8 +39,7 @@ export function fileLink(
 }
 
 /**
- * An image's placeholder `text` linked (OSC 8) to the file the image opens:
- * `source` when it was read from one, else a blob copy of the bytes
+ * An image's placeholder `text` linked (OSC 8) to a blob copy of its bytes
  * registered as `blob` (written only on a terminal that draws links).
  */
 export function imageLink(

@@ -7,7 +7,7 @@ import { untilAbortedOrReleased } from "./op-timeouts";
 /**
  * Hint appended to a selector op's fail-fast timeout, given the selector's current
  * match count: a missing element (consent wall, wrong page) reads differently from
- * a present-but-unactionable one. Shared by the Chromium and WebKit/Tern backends.
+ * a present-but-unactionable one. Shared by the Chromium and WebKit backends.
  */
 export function formatSelectorMatchHint(count: number): string {
 	return count === 0

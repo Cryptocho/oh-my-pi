@@ -27,6 +27,7 @@ import {
 	cfgCompactionDropUseless,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
+	cfgCompactionSpotlightTargetTokens,
 	cfgCompactionThresholdPercent,
 	cfgCompactionThresholdTokens,
 	cfgContextPromotionEnabled,
@@ -39,8 +40,10 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import { cfgSpotlightExperimentEnabled } from "@oh-my-pi/pi-coding-agent/spotlight/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
+import { anthropicSonnet } from "../../ai/test/helpers/tai10-anthropic";
 
 const usage: Usage = {
 	input: 16,
@@ -61,7 +64,7 @@ function bundled(provider: string, id: string): Model {
 	return model;
 }
 
-const SONNET = bundled("anthropic", "claude-sonnet-4-5");
+const SONNET: Model<"anthropic-messages"> = { ...anthropicSonnet, input: ["text", "image"], maxTokens: 64_000 };
 const GLM47 = bundled("openrouter", "z-ai/glm-4.7");
 
 function assistant(
@@ -1008,6 +1011,7 @@ describe("AgentSession shake", () => {
 			await session.waitForIdle();
 
 			expect(shakeSpy).toHaveBeenCalledWith("elide", expect.anything());
+			expect(shakeSpy.mock.calls[0]?.[1]?.config?.protectUnread).toBe(true);
 			expect(capturedIsCompacting).toBe(true);
 			const ofType = (type: string) => events.filter(event => event.type === type);
 			expect(ofType("auto_compaction_start")).toEqual([
@@ -1037,6 +1041,7 @@ describe("AgentSession shake", () => {
 					// A real shake over a useless result.
 					seedToolResult("X ".repeat(20000));
 					branchToolResults()[0]!.useless = true;
+					sessionManager.appendMessage(assistant([{ type: "text", text: "No useful output." }]));
 				} else {
 					shakeResult(20_000);
 				}
@@ -1086,7 +1091,7 @@ describe("AgentSession shake", () => {
 			endTurn();
 			await session.waitForIdle();
 
-			// Shake fires once; a one-shot fallback replaces the loop.
+			// This pair drives the method fallback, not the persisted dead-end rescue.
 			expect(shakeSpy).toHaveBeenCalledTimes(1);
 			const shakeEnd = findEvent("auto_compaction_end", "shake");
 			expect(shakeEnd?.type === "auto_compaction_end" && shakeEnd.errorMessage).toMatch(
@@ -1130,6 +1135,95 @@ describe("AgentSession shake", () => {
 			expect(findEvent("auto_compaction_start", "context-full")).toBeUndefined();
 		});
 
+		it("keeps unread parallel tool results through Spotlight fallback to soft compaction", async () => {
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "soft"]);
+			cfgCompactionThresholdTokens.set(session.settings, 10_000);
+			cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			cfgSpotlightExperimentEnabled.set(session.settings, true);
+			cfgContextPromotionEnabled.set(session.settings, false);
+			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+			let spotlightRanks = 0;
+			let spotlightProtectUnread = false;
+			const shake = session.shake.bind(session);
+			vi.spyOn(session, "shake").mockImplementation((mode, options) => {
+				if (options?.useSpotlight) spotlightProtectUnread = options.config?.protectUnread === true;
+				return shake(mode, {
+					...options,
+					spotlightRanker: {
+						rank: async ({ items }) => {
+							spotlightRanks++;
+							return {
+								scores: { followup: items.map(() => 0.1), state: items.map(() => 0.1) },
+								ms: 0,
+								requests: 1,
+								failedRequests: 0,
+								inputTokens: 0,
+								outputTokens: 0,
+								costUsd: 0,
+							};
+						},
+					},
+				});
+			});
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Earlier work summarized.",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			seedToolResult("earlier output\n".repeat(1_000));
+			sessionManager.appendMessage(assistant([{ type: "text", text: "Earlier output reviewed." }]));
+			syncAgent();
+
+			const outputs = { first: "first batch output\n".repeat(250), second: "second batch output\n".repeat(1_000) };
+			session.agent.setTools([
+				{
+					name: "inspect",
+					label: "Inspect",
+					description: "Inspect one source.",
+					parameters: type({ source: "'first' | 'second'" }),
+					async execute(_id, { source }) {
+						return { content: [{ type: "text", text: source === "first" ? outputs.first : outputs.second }] };
+					},
+				},
+			]);
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [
+							{ type: "toolCall", id: "batch-first", name: "inspect", arguments: { source: "first" } },
+							{ type: "toolCall", id: "batch-second", name: "inspect", arguments: { source: "second" } },
+						],
+						stopReason: "toolUse",
+						usage: { input: 12_000 },
+					},
+					{ content: ["Both sources reviewed."] },
+				],
+			});
+			const received: ToolResultMessage[][] = [];
+			session.agent.streamFn = (model, context, options) => {
+				received.push(
+					context.messages.filter((message): message is ToolResultMessage => message.role === "toolResult"),
+				);
+				return mock.stream(model, context, options);
+			};
+
+			await session.prompt("Inspect both sources.");
+			await session.waitForIdle();
+
+			const batch = received[1]?.filter(result => result.toolCallId.startsWith("batch-"));
+			expect(batch?.map(result => result.toolCallId)).toEqual(["batch-first", "batch-second"]);
+			expect(batch?.[0]?.content).toEqual([{ type: "text", text: outputs.first }]);
+			expect(batch?.[1]?.content).toEqual([{ type: "text", text: outputs.second }]);
+			expect(spotlightRanks).toBe(1);
+			expect(spotlightProtectUnread).toBe(true);
+			expect(findEvent("auto_compaction_start", "spotlight")).toMatchObject({ reason: "threshold" });
+			expect(findEvent("auto_compaction_start", "context-full")).toMatchObject({ reason: "threshold" });
+		});
+
 		it("falls back after pre-prompt shake when the floored stored conversation remains over threshold", async () => {
 			useShake({ tokens: 8_000 });
 			cfgCompactionKeepRecentTokens.set(session.settings, 1);
@@ -1138,9 +1232,12 @@ describe("AgentSession shake", () => {
 				usage: { ...usage, input: 1_000, output: 10, totalTokens: 1_010 },
 				timestamp: Date.now() - 1,
 			});
-			sessionManager.appendMessage(seedUser);
-			sessionManager.appendMessage(seedAssistant);
-			session.agent.replaceMessages([seedUser, seedAssistant]);
+			const recentUser = userText("keep this turn");
+			const recentAssistant = assistant([{ type: "text", text: "Kept." }], { usage: seedAssistant.usage });
+			const history = [seedUser, seedAssistant, recentUser, recentAssistant];
+			for (const message of history) sessionManager.appendMessage(message);
+			session.agent.replaceMessages(history);
+			vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([SONNET]);
 			const shakeSpy = shakeResult(10);
 			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
 				summary: "pre-prompt shake fallback compacted",

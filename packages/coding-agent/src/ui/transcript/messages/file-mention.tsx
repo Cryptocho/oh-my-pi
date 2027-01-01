@@ -12,7 +12,6 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatBytes, formatCount } from "@oh-my-pi/pi-utils";
 import type { FileMentionMessage } from "../../../session/transcript/messages";
 import { styledPath } from "../../styles/tools/file-common";
-import { statusFacts } from "./async-cards";
 import { StatusBlock, type StatusRow } from "./notices";
 
 /** A mentioned file. */
@@ -41,11 +40,6 @@ export function fileMentionRows(files: readonly MentionedFile[], indent: number)
 				{ text: `(${detail})`, color: "dim" },
 			],
 			indent,
-			native: {
-				tone: "info",
-				icon: "read",
-				message: [{ t: "Read" }, { t: " " }, { t: file.path, s: "path" }, ...statusFacts([detail])],
-			},
 		};
 	});
 }

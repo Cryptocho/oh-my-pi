@@ -20,7 +20,6 @@ import {
 	effect,
 	getOwner,
 	isUiNode,
-	nativeRendering,
 	type JSXNode,
 	Owner,
 	onCleanup,
@@ -48,18 +47,19 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
 import { readImageHeaderDimensions } from "../../utils/image-resize";
-import { readMediaPath } from "../../session/transcript/tool-execution";
+import type { ReadToolDetails } from "../../tools/details/read";
 import { type ShellInspectorSource, shellVizEventAction } from "../apps/shell-visualizer/model";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
 import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import type { ToolTerm } from "../styles/tools/look";
 import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState } from "../tools/contract";
+import { readLinkPath } from "../tools/read";
 import { defaultPresenter } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
-import { holdSettle, settledRevision } from "../shell/transcript";
+import { holdSettle } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
 import { imageBlob, imageDimensions, ImageNode } from "./messages/image";
 import { RESULT_IMAGE_ROLE } from "./image-links";
@@ -234,8 +234,6 @@ export class ToolCall {
 	readonly #shellPresentation: Accessor<ShellVizPresentation | undefined>;
 	readonly #inspectShell: ToolCallOptions["inspectShell"];
 	#shellInspector: { close(): void } | undefined;
-	/** Counts the user's changes to the card's shell view made by hand: a view action on the card, its inspector closing. */
-	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
 	readonly #shellTrace = signal<ShellTrace | undefined>(undefined);
 	/** The run {@link #shellTrace} is bound to, kept for the card's life: the trace's own binding is weak. */
@@ -564,7 +562,6 @@ export class ToolCall {
 		const action = shell && shellVizEventAction(event, shell.preferences.peek());
 		if (!action || action.startsWith("select:")) return;
 		this.shellVizAction(action);
-		if (action !== "inspect") this.#shellTouched.update(n => n + 1);
 	};
 
 	#openShellInspector(): void {
@@ -587,7 +584,6 @@ export class ToolCall {
 		if (!inspector) return;
 		this.#shellInspector = undefined;
 		inspector.close();
-		this.#shellTouched.update(n => n + 1);
 	}
 
 	/**
@@ -720,7 +716,6 @@ export class ToolCall {
 			expanded: this.#expanded,
 			fold: this.#fold,
 			sealed: this.#sealed,
-			shellTouched: this.#shellTouched,
 			shellPending: this.#shell ? this.#shellPending : undefined,
 			activityVisible: this.#activityVisible,
 			showImages: this.#showImages,
@@ -746,7 +741,6 @@ interface ToolCallFacts {
 	readonly expanded: Accessor<boolean>;
 	readonly fold: Accessor<boolean | undefined>;
 	readonly sealed: Accessor<boolean>;
-	readonly shellTouched: Accessor<number>;
 	readonly shellPending: Accessor<boolean> | undefined;
 	readonly activityVisible: Accessor<boolean>;
 	readonly showImages: Accessor<boolean>;
@@ -898,7 +892,7 @@ export interface ImagePlaceholderLink {
 	readonly text: string;
 	/** The image's blob. */
 	readonly blob: string;
-	/** The file the image was read from. */
+	/** Resolved source file for an ANSI OSC-8 link, when the result is a file read. */
 	readonly source?: string;
 }
 
@@ -906,6 +900,7 @@ export interface ImagePlaceholderLink {
 interface ResultImage {
 	readonly data: string;
 	readonly mimeType?: string;
+	readonly source?: string;
 }
 
 /**
@@ -915,8 +910,10 @@ interface ResultImage {
 function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 	if (!result) return [];
 	const images: ResultImage[] = [];
+	const source = isRecord(result.details) ? readLinkPath(result.details as ReadToolDetails) : undefined;
 	for (const block of result.content) {
-		if (block.type === "image" && block.data) images.push({ data: block.data, mimeType: block.mimeType });
+		if (block.type === "image" && block.data)
+			images.push({ data: block.data, mimeType: block.mimeType, ...(source ? { source } : {}) });
 	}
 	const details = result.details;
 	if (typeof details !== "object" || details === null || !("images" in details) || !Array.isArray(details.images))
@@ -925,7 +922,7 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 		if (typeof image !== "object" || image === null || !("data" in image)) continue;
 		if (typeof image.data !== "string" || !image.data) continue;
 		const mimeType = "mimeType" in image && typeof image.mimeType === "string" ? image.mimeType : undefined;
-		images.push({ data: image.data, mimeType });
+		images.push({ data: image.data, mimeType, ...(source ? { source } : {}) });
 	}
 	return images;
 }
@@ -933,11 +930,10 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 /** The placeholders of a result's images, in order, with the images they link to. */
 function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly ImagePlaceholderLink[] | undefined {
 	if (!result) return undefined;
-	const source = readMediaPath(result.details);
 	const links = resultImages(result).map(image => {
 		const part = { data: image.data, mimeType: image.mimeType ?? "image/png" };
 		const blob = imageBlob(part);
-		return { text: imagePlaceholder(part), blob, ...(source ? { source } : {}) };
+		return { text: imagePlaceholder(part), blob, ...(image.source ? { source: image.source } : {}) };
 	});
 	return links.length > 0 ? links : undefined;
 }
@@ -1062,16 +1058,13 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 		// Result images show under the body unless the view draws them itself.
 		const drawsImages = flattenNodes(view?.body).some(node => {
 			if (!isUiNode(node)) return false;
-			if (node.kind === "image") return true;
-			if (node.kind !== "media") return false;
-			const props = untrack(node.props);
-			return "path" in props && props.path === readMediaPath(facts.result()?.details);
+			return node.kind === "image";
 		});
 		const images = facts.showImages() && !drawsImages ? imageNodes(facts.result()) : undefined;
 		return [view?.body, images];
 	});
 	const bodyNodes = structural(() => flattenNodes(body()));
-	const imageLinks = computed(() => (nativeRendering() ? undefined : imagePlaceholderLinks(facts.result())));
+	const imageLinks = computed(() => imagePlaceholderLinks(facts.result()));
 	const activityLine = computed(() => (facts.presentation() === "concise" ? conciseLine(call) : undefined));
 	const nodeProps = computed(() => {
 		const state = call.state();
@@ -1109,11 +1102,6 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	if (shellPending) {
 		// Paint the plain command immediately, but settle with the semantic frame.
 		holdSettle(shellPending);
-		// Tern dropped a settled card's description: a shell view changed by hand describes it again.
-		const revise = settledRevision();
-		effect(() => {
-			if (facts.shellTouched() > 0 && !shellPending()) untrack(revise);
-		});
 	}
 	const prop =
 		<K extends keyof ToolNodeProps>(name: K): Accessor<ToolNodeProps[K]> =>

@@ -3,14 +3,12 @@
  * figure tokens — `var(--fg)`, `var(--muted)`, `var(--border)`,
  * `var(--accent)`, `var(--surface)`, `var(--c1)`…`var(--c6)` — on a
  * transparent background — the token vocabulary of assistant ```svg figures:
- * the host resolves them against the live theme (`prepareSvg`) for the
- * rasterized terminal image, and a TSP terminal draws the chart as an ```svg
- * figure in the palette it shows. The root carries {@link chartAlt} as its
+ * the host resolves them against the live theme (`prepareSvg`) before
+ * rasterizing the terminal image. The root carries {@link chartAlt} as its
  * `aria-label`.
  *
- * Styled after Apple's charts and Tern's UI: a UI sans (Geist where Tern
- * provides it), muted labels, hairline gridlines that recede behind the
- * marks, bars and cells with rounded corners, smooth lines (over a soft area
+ * Styled after Apple's charts: a UI sans, muted labels, hairline gridlines behind
+ * the marks, bars and cells with rounded corners, smooth lines (over a soft area
  * fill where the axis starts at zero), dot legends, one hue across small
  * multiples' columns with gray for context. 13-unit labels land near the terminal's own glyph size
  * at 16 user units per row; bolded table cells draw at full strength while

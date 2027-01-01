@@ -17,7 +17,7 @@
  * Terminal look: `omp.user` (`src/ui/styles/messages/user.ts`).
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { For, type JSXNode, nativeSupports, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
+import { For, type JSXNode, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { RichTextAtom, RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import {
@@ -246,21 +246,11 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 			keywords(),
 		);
 	const actions = (): boolean => !synthetic && read(model.actions) === true;
-	const media = !synthetic && nativeSupports("media");
-	// A video the host can play takes its contact sheet's place: the file its chip was attached from.
-	const videoFiles = new Map<number, string>();
-	if (media) {
-		for (const part of model.richText) {
-			if (typeof part !== "string" && part.type === "video" && part.link) videoFiles.set(part.n, part.link);
-		}
-	}
 	const pictures = synthetic
 		? []
 		: (model.images ?? []).flatMap((image, i) => {
-				const video = videoFiles.get(i + 1);
-				return video || image.mimeType.startsWith("image/") ? [{ image, i, video }] : [];
+				return image.mimeType.startsWith("image/") ? [{ image, i }] : [];
 			});
-	const players = media ? (model.audioFiles ?? []).flatMap((path, i) => (path ? [{ path, i }] : [])) : [];
 	const badges = (): { text: string; steered: boolean }[] => {
 		const out: { text: string; steered: boolean }[] = [];
 		if (model.liveSteered) out.push({ text: "steered", steered: true });
@@ -303,28 +293,17 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 			{pictures.length > 0 && (
 				<Show when={() => read(model.showImages) !== false}>
 					<row gap="sm" wrap align="start" role="omp.user.images">
-						{pictures.map(({ image, i, video }) =>
-							video ? (
-								<media key={`vid#${i + 1}`} role="omp.user.video" path={video} />
-							) : (
-								<ImageNode
-									image={image}
-									nodeKey={`#${i + 1}`}
-									alt={`#${i + 1}`}
-									title={`#${i + 1}`}
-									path={() => (read(model.linkImages) === true ? model.imageLinks?.[i] : undefined)}
-								/>
-							),
-						)}
+						{pictures.map(({ image, i }) => (
+							<ImageNode
+								image={image}
+								nodeKey={`#${i + 1}`}
+								alt={`#${i + 1}`}
+								title={`#${i + 1}`}
+								path={() => (read(model.linkImages) === true ? model.imageLinks?.[i] : undefined)}
+							/>
+						))}
 					</row>
 				</Show>
-			)}
-			{players.length > 0 && (
-				<row gap="sm" wrap align="start" role="omp.user.audios">
-					{players.map(({ path, i }) => (
-						<media key={`aud#${i + 1}`} role="omp.user.audio" path={path} />
-					))}
-				</row>
 			)}
 			<md
 				text={display.text}

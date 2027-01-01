@@ -1,12 +1,13 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type StreamFn, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { logger } from "@oh-my-pi/pi-utils";
-import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { assistantMessage, sonnet, stubTool, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 /** A completed Responses stream that answers `text`. */
@@ -255,7 +256,7 @@ it("keeps the Anthropic main prefix and thinking parameters on composer predicti
 	await using kit = new LeanSessionKit("pi-anthropic-side-", { keys: ["anthropic"] });
 	const session = await kit.start({
 		// A budget-thinking model: a changed budget or a dropped `thinking` block invalidates the cached messages.
-		model: { ...getBundledModel("anthropic", "claude-sonnet-4-5"), baseUrl: server.url.href },
+		model: { ...sonnet(), baseUrl: server.url.href },
 		thinkingLevel: ThinkingLevel.High,
 		cacheWarming: "off",
 	});
@@ -351,6 +352,195 @@ describe("one-shot side request state", () => {
 		expect(bodies[2].prompt_cache_key).toBe("main-cache");
 		expect(bodies[3].previous_response_id).toBe("resp_2");
 		expect(bodies[4].previous_response_id).toBe("resp_1");
+	});
+
+	it("keeps each /btw conversation chainable without retaining its transcript", async () => {
+		const { session, bodies, chains } = rig();
+		const ask = (topic: string) =>
+			session.runEphemeralTurn({ promptText: `Question ${topic}`, conversationKey: topic, purpose: "btw" });
+		const oldest = await ask("a");
+		for (const topic of ["b", "c", "d"]) await ask(topic);
+		expect(chains()).toBe(4);
+		const retained = Bun.inspect(session.providerSessionState, { depth: 20 });
+		expect(retained).toContain("resp_1");
+		expect(retained).not.toContain("Main question");
+		expect(retained).not.toContain("Question a");
+
+		await session.runEphemeralTurn({
+			promptText: "Follow-up",
+			conversationKey: "a",
+			purpose: "btw",
+			history: [{ ...userMessage("Question a"), attribution: "agent" }, oldest.assistantMessage],
+		});
+		expect(bodies[4]!.previous_response_id).toBe("resp_1");
+		expect(JSON.stringify(bodies[4]!.input)).not.toContain("Main question");
+	});
+
+	it.each(["transport error", "abort while streaming", "abort before sending"] as const)(
+		"releases a /btw conversation that ended in: %s",
+		async failure => {
+			const abort = new AbortController();
+			const { session, chains } = rig((n, init) => {
+				if (n !== 2 || failure === "abort before sending") return undefined;
+				if (failure === "transport error") {
+					return Response.json({ error: { message: "Invalid side request" } }, { status: 400 });
+				}
+				const pending = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => pending.reject(init.signal?.reason), { once: true });
+				abort.abort();
+				return pending.promise;
+			});
+			await session.runEphemeralTurn({ promptText: "Question", conversationKey: "topic", purpose: "btw" });
+			expect(chains()).toBe(1);
+			const failed = session.runEphemeralTurn({
+				promptText: "Follow-up",
+				conversationKey: "topic",
+				purpose: "btw",
+				signal: abort.signal,
+			});
+			if (failure === "abort before sending") abort.abort();
+			await expect(failed).rejects.toThrow(failure === "transport error" ? "Invalid side request" : /abort/i);
+			expect(chains()).toBe(0);
+		},
+	);
+
+	it("releases /btw state when cancellation interrupts a read-only tool after its call response", async () => {
+		const readStarted = Promise.withResolvers<void>();
+		const released: string[] = [];
+		const sideStreamFn: StreamFn = (_model, _context, options) => {
+			const sideSessionId = options?.sessionId;
+			if (!sideSessionId) throw new Error("expected a side-session id");
+			options.providerSessionState?.set("btw-test", {
+				close() {},
+				releaseSession(sessionId) {
+					released.push(sessionId);
+				},
+			});
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				stream.push({
+					type: "done",
+					reason: "toolUse",
+					message: assistantMessage(
+						[{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "file.txt" } }],
+						{ stopReason: "toolUse" },
+					),
+				});
+			});
+			return stream;
+		};
+		const readTool = {
+			...stubTool("read", async (_id, _args, signal) => {
+				readStarted.resolve();
+				const pending = Promise.withResolvers<never>();
+				signal?.addEventListener("abort", () => pending.reject(signal.reason), { once: true });
+				return pending.promise;
+			}),
+			parameters: type({ path: "string" }),
+		};
+		const { session } = harness.create({
+			config: {
+				sideStreamFn,
+				sideTools: {
+					names: () => ["read"],
+					create: () => ({ tools: [readTool], release: () => undefined }),
+				},
+			},
+		});
+		const sessionId = `${session.sessionId}:side:conversation:btw:topic`;
+		const abort = new AbortController();
+		const turn = session.runEphemeralTurn({
+			promptText: "Read file",
+			conversationKey: "btw:topic",
+			purpose: "btw",
+			readTools: { names: ["read"] },
+			signal: abort.signal,
+		});
+		await readStarted.promise;
+		expect(released).toEqual([]);
+		abort.abort();
+		await expect(turn).rejects.toThrow(/abort/i);
+		expect(released).toEqual([sessionId]);
+	});
+
+	it("releases a /btw conversation whose session id was replaced while it ran", async () => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { session, chains } = rig(async n => {
+			if (n > 1) return undefined;
+			entered.resolve();
+			await finish.promise;
+			return undefined;
+		});
+		const pending = session.runEphemeralTurn({
+			promptText: "Slow question",
+			conversationKey: "slow",
+			purpose: "btw",
+		});
+		await entered.promise;
+		// Branching gives the session a new id but keeps its providers open.
+		await session.sessionManager.newSession();
+		await session.runEphemeralTurn({ promptText: "Question b", conversationKey: "b", purpose: "btw" });
+		finish.resolve();
+		await pending;
+		expect(chains()).toBe(1);
+	});
+
+	it("releases a /btw conversation cancelled after its reply arrived", async () => {
+		const { session, chains } = rig();
+		const abort = new AbortController();
+		const turn = await session.runEphemeralTurn({
+			promptText: "Question",
+			conversationKey: "topic",
+			purpose: "btw",
+			signal: abort.signal,
+			onUsage: () => abort.abort(),
+		});
+		expect(turn.replyText).toBe("Answer");
+		expect(chains()).toBe(0);
+	});
+
+	it("releases a failed /btw conversation from a provider parked by a model switch", async () => {
+		const { session } = rig();
+		await session.runEphemeralTurn({ promptText: "Question", conversationKey: "topic", purpose: "btw" });
+		const key = "openai-responses:openai";
+		const parked = session.providerSessionState.get(key) as ResponsesState;
+		expect(parked.chains.size).toBe(1);
+		await session.setModel(sonnet());
+		expect(session.providerSessionState.has(key)).toBe(false);
+		await expect(
+			session.runEphemeralTurn({
+				promptText: "Follow-up",
+				conversationKey: "topic",
+				purpose: "btw",
+				signal: AbortSignal.abort(),
+			}),
+		).rejects.toThrow(/abort/i);
+		expect(parked.chains.size).toBe(0);
+	});
+
+	it("releases a failed /btw conversation only after its other turn finishes", async () => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { session, chains } = rig(async n => {
+			if (n > 1) return Response.json({ error: { message: "Invalid side request" } }, { status: 400 });
+			entered.resolve();
+			await finish.promise;
+			return undefined;
+		});
+		const pending = session.runEphemeralTurn({
+			promptText: "Slow question",
+			conversationKey: "topic",
+			purpose: "btw",
+		});
+		await entered.promise;
+		await expect(
+			session.runEphemeralTurn({ promptText: "Question", conversationKey: "topic", purpose: "btw" }),
+		).rejects.toThrow("Invalid side request");
+		expect(chains()).toBe(1);
+		finish.resolve();
+		expect((await pending).replyText).toBe("Answer");
+		expect(chains()).toBe(0);
 	});
 
 	it("keeps an overlapping one-shot request alive when another finishes", async () => {

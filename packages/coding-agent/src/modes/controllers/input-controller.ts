@@ -51,7 +51,6 @@ import {
 } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
-import { parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { isTinyLocalModelKey } from "../../tiny/models";
 import { tinyTitleClient } from "../../tiny/title-client";
 import { resolveReadPath } from "../../tools/path-utils";
@@ -60,7 +59,6 @@ import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachmen
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { draftAddress } from "../../ui/composer/address";
-import { BACK_ACTION, CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -739,7 +737,6 @@ export class InputController {
 			this.ctx.interceptInput(event => this.#stagePendingPaste(event)),
 			// Input arriving while an image paste lands waits for it, ahead of every other hook.
 			this.ctx.interceptInput(this.#holdInput),
-			composer.addActionHandler(act => this.#onComposerAction(act)),
 			createRoot(dispose => {
 				effect(() => {
 					const text = composer.text();
@@ -748,6 +745,11 @@ export class InputController {
 				return dispose;
 			}),
 		);
+		composer.onCancelPendingCompaction = () => {
+			if (!this.ctx.viewSession.cancelPendingColdCompaction?.()) return false;
+			this.ctx.syncComposerState();
+			return true;
+		};
 		const settingsOf = () => this.ctx.settings;
 		this.#keyHooks.push(
 			composer.addDecorator(
@@ -915,8 +917,7 @@ export class InputController {
 			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
 			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
-			["app.btw.fold", () => this.ctx.handleBtwFoldKey()],
-			["app.agents.hub", () => this.ctx.showAgentHub({ trayFirst: true })],
+			["app.agents.hub", () => this.ctx.showAgentHub()],
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
 		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
@@ -933,39 +934,6 @@ export class InputController {
 		if (this.ctx.focusAsk()) return;
 		hintUsage.record("effort");
 		this.cycleThinkingLevel();
-	}
-
-	/** Apply a level picked in Tern's effort menu to the session being viewed. */
-	setThinkingFromComposer(value: string | undefined): void {
-		const level = value === undefined ? undefined : parseConfiguredThinkingLevel(value);
-		const viewed = this.ctx.viewSession;
-		if (level === undefined || !viewed.getAvailableEffortSelectors().includes(level)) return;
-		viewed.setThinkingLevel(level);
-		this.ctx.statusLine.refresh();
-		this.ctx.updateEditorBorderColor();
-	}
-
-	/** Editor actions outside the status bar. */
-	#onComposerAction(act: string): boolean {
-		if (act === "interrupt") {
-			this.handleStop();
-			return true;
-		}
-		if (act === BACK_ACTION) {
-			this.handleInterrupt({ confirmed: true });
-			return true;
-		}
-		if (act === CANCEL_COMPACTION_ACTION) {
-			if (!this.ctx.viewSession.cancelPendingColdCompaction?.()) return false;
-			this.ctx.syncComposerState();
-			return true;
-		}
-		// The viewing header: an ancestor crumb, or back to main.
-		if (act.startsWith(FOCUS_ACTION)) {
-			this.#focusResolvedAgent(act.slice(FOCUS_ACTION.length));
-			return true;
-		}
-		return false;
 	}
 
 	/**
@@ -1288,9 +1256,6 @@ export class InputController {
 		// was #2819. The auto-maintenance loaders relabel their hint to match
 		// (see EventController). Main-session maintenance still owns Esc and
 		// stays cancellable from the main view (manual compaction is main-only).
-		if (this.ctx.handleTangentEscape()) {
-			return;
-		}
 		if (this.ctx.hasActiveOmfg() && this.ctx.handleOmfgEscape()) {
 			return;
 		}
@@ -1455,7 +1420,7 @@ export class InputController {
 		// to the hub so the same ←← that opened it also arms its close (#4780).
 		if (this.#detectLeftDoubleTap()) {
 			hintUsage.record("agents");
-			this.ctx.showAgentHub({ requireContent: true, armCloseTap: true, trayFirst: true });
+			this.ctx.showAgentHub({ requireContent: true, armCloseTap: true });
 		}
 	}
 
@@ -1492,19 +1457,6 @@ export class InputController {
 		if (this.#detectLeftDoubleTap()) {
 			void this.ctx.unfocusSession();
 		}
-	}
-
-	/** Focus a resolved agent id, ignoring already-viewing and surfacing errors as status. */
-	#focusResolvedAgent(nextId: string): void {
-		if (nextId === this.ctx.focusedAgentId) {
-			// Reaffirming the current view is still the user's latest click: a
-			// parked agent reviving from an older click must not land over it.
-			this.ctx.invalidatePendingFocus();
-			return;
-		}
-		void this.ctx.focusAgentSession(nextId).catch((error: unknown) => {
-			this.ctx.showStatus(error instanceof Error ? error.message : String(error));
-		});
 	}
 
 	/**
@@ -1670,32 +1622,6 @@ export class InputController {
 			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
 			const btwQuestion = parseBtwShortcutInput(text);
 			if (btwQuestion) text = `/btw ${btwQuestion}`;
-
-			// A focused BTW note takes plain drafts as follow-ups; commands and shell drafts run as usual.
-			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
-				if (text || richText?.length)
-					await this.#submitBtwFollowUp(
-						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
-						richText,
-						inputImages,
-						inputImageLinks,
-					);
-				return;
-			}
-
-			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
-			// Enter does nothing); commands and shell drafts run as usual.
-			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
-				if (!text && !hasPendingImages && !richText?.length) return;
-				this.#clearDraft(text, richText);
-				try {
-					await this.ctx.submitTangentMessage(text, inputImages, richText);
-				} catch (error) {
-					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
-				return;
-			}
 
 			// A draft that starts with an agent's mention goes to that agent as the user's message,
 			// without moving the view (a parked agent revives).
@@ -2080,18 +2006,6 @@ export class InputController {
 		const args = invocation.args.trim();
 		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
 		return true;
-	}
-
-	/** Route a plain composer draft into the focused /btw note, returning it if no follow-up starts. */
-	async #submitBtwFollowUp(
-		text: string,
-		richText?: readonly RichTextPart[],
-		images?: ImageContent[],
-		imageLinks?: (string | undefined)[],
-	): Promise<void> {
-		this.#clearDraft();
-		if (await this.ctx.submitBtwFollowUp(text, images)) return;
-		restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 	}
 
 	/** Detach a side-command submission without clearing text typed after Enter. */
@@ -3325,7 +3239,7 @@ export class InputController {
 		const reserved = destination === "composer" ? this.ctx.composer.reserveAttachments() : undefined;
 		// Later input waits while the images are checked, as it does for their loading chips.
 		await this.#trackImagePaste(async hold => {
-			// Only a page's own HTML holds placeholders; an omp or Tern copy's images are attachments.
+			// Only browser HTML holds image placeholders; copied images are attachments.
 			const { parts, blank } =
 				parsed.richText === undefined ? await withoutBlankImages(parsed) : { parts: parsed, blank: 0 };
 			// Esc or Ctrl+C while the images were checked cancels the paste before any of it lands.

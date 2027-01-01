@@ -117,25 +117,3 @@ export function wrapPassthrough(sequence: string, multiplexer: MultiplexerId | n
 	if (multiplexer === "screen") return wrapScreenPassthrough(sequence);
 	return sequence;
 }
-
-/**
- * Whether the terminal hosting this tmux session draws TSP programs natively:
- * it sets the session user option `@tern-tsp` while it watches the session.
- */
-export function tmuxSessionSpeaksTsp(env: Env, run: TmuxRunner = spawnTmux): boolean {
-	if (!env.TMUX) return false;
-	return (run(["show-options", "-qv", "@tern-tsp"], env, OPTION_LOOKUP_TIMEOUT_MS)?.trim() ?? "") !== "";
-}
-
-/**
- * Stop (`on` false) or restore (`on` true) tmux turning this pane's APC
- * strings into its title, which would otherwise swallow every TSP message.
- */
-export function setTmuxPaneApcTitles(on: boolean, env: Env, run: TmuxRunner = spawnTmux): void {
-	const pane = env.TMUX_PANE;
-	if (!pane) return;
-	const args = on
-		? ["set-option", "-pu", "-t", pane, "allow-set-title"]
-		: ["set-option", "-p", "-t", pane, "allow-set-title", "off"];
-	run(args, env, OPTION_LOOKUP_TIMEOUT_MS);
-}

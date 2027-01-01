@@ -172,8 +172,7 @@ export interface CustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 	/** Called on session lifecycle events - use to reconstruct state or cleanup resources */
 	onSession?: (event: CustomToolSessionEvent, ctx: CustomToolContext) => void | Promise<void>;
 	/**
-	 * Custom rendering for tool call display: pi-tui nodes (drawn in the terminal and in Tern) or a
-	 * rows object `{ render(width): string[] }` (drawn in the terminal; Tern shows the generic card).
+	 * Custom rendering for tool call display: pi-tui nodes or a rows object `{ render(width): string[] }`.
 	 */
 	renderCall?: (
 		args: Static<TParams>,

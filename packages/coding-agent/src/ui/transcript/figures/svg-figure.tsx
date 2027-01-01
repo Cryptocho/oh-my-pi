@@ -22,7 +22,7 @@ import {
 	untrack,
 	onCleanup,
 } from "@oh-my-pi/pi-tui";
-import { registerManagedBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { registerManagedBlob, retainBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { holdSettle } from "../../shell/transcript";

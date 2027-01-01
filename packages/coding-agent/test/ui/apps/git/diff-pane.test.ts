@@ -92,7 +92,6 @@ appSuite({
 		return {
 			view: () => GitDiffPane({ model: pane }),
 			height: () => height(),
-			rowsOnly: true,
 			fresh: true,
 			steps: {
 				...assetSteps,

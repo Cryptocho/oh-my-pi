@@ -2,8 +2,8 @@
  * `/perf`: reads `perf.db` (`./aggregate`) into a {@link PerfReport} of the last days of
  * background CPU sampling: CPU time attributed to own-code callsites (folding runtime/builtin/dep
  * leaves back to their caller), per-file rollups, compressed hot call paths, and the worst
- * event-loop stalls. {@link renderPerfReportMarkdown} is the text form (print, ACP, a plain
- * terminal); `ui/overlays/panels/perf-report.tsx` draws it natively.
+ * event-loop stalls. {@link renderPerfReportMarkdown} is the text form (print, ACP, and interactive
+ * terminal views).
  */
 import { Database } from "bun:sqlite";
 import { formatDuration, formatPercent, getPerfDir, isRecord } from "@oh-my-pi/pi-utils";

@@ -1,12 +1,10 @@
 /**
  * A surface: the whole UI of a program, as the regions a backend draws.
  *
- * - `main`: the flowing document (the transcript). A terminal backend moves
- *   settled main nodes into terminal history; a Tern terminal scrolls it.
+ * - `main`: the flowing document (the transcript). The terminal backend moves
+ *   settled main nodes into terminal history.
  * - `dock`: live chrome under it (composer, status line, HUDs).
  * - `layer`: floating content (overlays, toasts, pickers, sheets).
- * - `coverInline`: draw the current regions on a temporary native screen. The
- *   terminal retains its inline document underneath, unchanged until uncovered.
  * - `holdDock`: whether an inline dock keeps its screen rows while the
  *   content above it shrinks (blank rows pad it down) or follows that content
  *   up. Default true.
@@ -25,7 +23,6 @@ export interface SurfaceTemplate {
 	readonly main?: JSXNode;
 	readonly dock?: JSXNode;
 	readonly layer?: JSXNode;
-	readonly coverInline?: Accessor<boolean>;
 	readonly holdDock?: Accessor<boolean>;
 }
 
@@ -41,9 +38,8 @@ function settledSignal(node: UiNode): Signal<boolean> {
 }
 
 /**
- * Mark a main-region node final: it will not change again. A terminal
- * backend may then write it into terminal history and stop painting it; a
- * native backend sends `settle` and drops its retained description.
+ * Mark a main-region node final: it will not change again. The terminal
+ * backend may then write it into terminal history and stop painting it.
  */
 export function settle(node: UiNode): void {
 	settledSignal(node).set(true);
@@ -59,8 +55,6 @@ export interface Surface {
 	readonly main: Accessor<readonly UiNode[]>;
 	readonly dock: Accessor<readonly UiNode[]>;
 	readonly layer: Accessor<readonly UiNode[]>;
-	/** Show the active regions on a screen while preserving the previous inline document. */
-	readonly coverInline?: Accessor<boolean>;
 	/**
 	 * Inline: whether a dock that reached the screen bottom keeps its rows while the content above it
 	 * shrinks, blank rows padding it down (reactive; default true). False lets the dock rise under
@@ -84,7 +78,6 @@ export function createSurface(template: () => SurfaceTemplate): Surface {
 			main: resolveChildren(regions.main),
 			dock: resolveChildren(regions.dock),
 			layer: resolveChildren(regions.layer),
-			coverInline: regions.coverInline,
 			holdDock: regions.holdDock,
 			focused,
 			focus: node => focused.set(node),

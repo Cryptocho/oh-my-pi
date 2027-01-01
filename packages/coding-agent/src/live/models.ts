@@ -5,7 +5,6 @@
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
 import { LIVE_MODEL } from "./protocol";
 import { STENCIL_LIVE_MODEL } from "./public-protocol";
-import type { LiveRoute } from "./routes";
 import type { LiveProvider } from "./transport";
 import { STENCIL_VOICE_MODEL } from "./voice-protocol";
 
@@ -59,21 +58,17 @@ export function isLiveVoiceModel(id: string): id is LiveVoiceModel {
  * The call panel's voice model rows. Codex's is listed only with a ChatGPT login; Stencil Cloud's
  * always are, disabled with the reason while the call cannot move to them.
  */
-export function liveModelPickerItems(
-	route: LiveRoute,
-	accounts: { readonly codex: boolean; readonly stencil: boolean },
-): TspPickerItem[] {
+export function liveModelPickerItems(accounts: {
+	readonly codex: boolean;
+	readonly stencil: boolean;
+}): TspPickerItem[] {
 	const items: TspPickerItem[] = [];
 	for (const id in LIVE_VOICE_MODELS) {
 		if (!isLiveVoiceModel(id)) continue;
 		const { provider, label, account, manner, brand } = LIVE_VOICE_MODELS[id];
 		if (provider === "codex" && !accounts.codex) continue;
 		const blocked =
-			provider === "stencil" && !accounts.stencil
-				? "Needs a Stencil account: /login stencil"
-				: id === STENCIL_VOICE_MODEL && route.kind === "remote"
-					? "Needs this machine's microphone and speaker"
-					: undefined;
+			provider === "stencil" && !accounts.stencil ? "Needs a Stencil account: /login stencil" : undefined;
 		items.push({
 			id,
 			label,

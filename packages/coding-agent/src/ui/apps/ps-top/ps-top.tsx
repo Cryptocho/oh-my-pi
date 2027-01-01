@@ -27,7 +27,7 @@ import { formatTooltipKey } from "../../keys/hints";
 import { stableKey } from "../../overlays/pickers/format";
 import "../../styles/apps/ps-top/look";
 import type { PsRow, PsTopModel } from "./model";
-import { ActionButton, IconButton, segmentedVariant } from "../../overlays/panels/common";
+import { ActionButton, IconButton } from "../../overlays/panels/common";
 
 /** Native key of a unit row. */
 export const unitKey = (row: PsRow): string => stableKey(row.unit.id);
@@ -160,7 +160,6 @@ function head(model: PsTopModel): JSXNode {
 						]}
 						active={model.all() ? "all" : "current"}
 						role="omp.app.seg"
-						variant={segmentedVariant}
 					/>
 				)}
 				{last ? (

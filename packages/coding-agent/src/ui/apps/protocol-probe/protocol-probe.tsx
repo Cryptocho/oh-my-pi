@@ -7,15 +7,13 @@
  * The terminal frames the panel between two rules and draws the underline
  * and 24-bit sweep of the styling sample (see the `omp.app.probe` look).
  */
-import { type JSXNode, nativeRendering } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { registerBlob } from "@oh-my-pi/pi-tui/images/blobs";
 import { textSized } from "@oh-my-pi/pi-tui/text/osc";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { SampleImage } from "../../../modes/view-model/apps/debug/protocol-probe";
 import "../../styles/apps/protocol-probe/look";
-import { imageLinkTarget } from "../../transcript/image-links";
-import { openableImage } from "../../transcript/messages/image";
 
 /** Cells of the truecolor sweep in the styling sample. */
 export const TRUECOLOR_CELLS = 32;
@@ -39,8 +37,6 @@ export interface ProtocolProbeProps {
 	readonly capabilities: ProbeCapabilities;
 	/** The notification was not sent (`PI_NOTIFICATIONS=off`). */
 	readonly notificationSuppressed: boolean;
-	/** Tern opens a blob copy of the sample image from its menu (the hyperlink policy is not `off`). */
-	readonly linkImage?: boolean;
 }
 
 const IMAGE_LABELS = { kitty: "Kitty graphics", iterm2: "iTerm2 inline images", sixel: "Sixel" } as const;
@@ -64,8 +60,6 @@ export function ProtocolProbe(props: ProtocolProbeProps): JSXNode {
 	const image = props.image;
 	const blob = registerBlob(Buffer.from(image.base64, "base64"), image.mimeType);
 	const alt = `[Image: [${image.mimeType}] ${image.dimensions.widthPx}x${image.dimensions.heightPx}]`;
-	const link = (): { href?: string; actions?: { menu: string[] } } =>
-		props.linkImage && nativeRendering() ? openableImage(imageLinkTarget(blob)) : {};
 	const styling: TspSpan[] = [
 		{ s: "muted", t: "Styling (SGR)" },
 		{ t: "\n  " },
@@ -134,8 +128,6 @@ export function ProtocolProbe(props: ProtocolProbeProps): JSXNode {
 				w={image.dimensions.widthPx}
 				h={image.dimensions.heightPx}
 				max={{ w: "20ch", h: "16lines" }}
-				href={() => link().href}
-				actions={() => link().actions}
 			/>
 			<spacer size="sm" />
 			<text

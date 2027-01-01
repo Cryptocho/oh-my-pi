@@ -4,7 +4,6 @@ import type { FileSlashCommand } from "@oh-my-pi/pi-coding-agent/extensibility/s
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgDoubleEscapeAction } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { BACK_ACTION } from "../src/ui/composer/composer";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { createInputContext, pngImage, type InputContextOptions, submitDraft } from "./helpers/tcodingagen16";
@@ -350,19 +349,6 @@ describe("InputController escape behavior", () => {
 
 		expect(t.editor.pendingImages).toEqual([image]);
 		expect(t.editor.pendingImageLinks).toEqual(["local://only-image.png"]);
-	});
-
-	it("keeps the tangent chip's back action separate from Stop", () => {
-		const agent = { abort: vi.fn(async () => {}), withdrawQueuedInput: vi.fn(async () => []) };
-		const t = setup({ ctx: { focusedAgentId: "Worker", viewSession: agent }, session: { isStreaming: true } });
-		t.fn.handleTangentEscape.mockReturnValue(true);
-		t.editor.setText("half a thought");
-		t.editor.node.handlers.onAction?.(BACK_ACTION, { type: "action", key: "", act: BACK_ACTION, mods: [] });
-
-		expect(t.fn.handleTangentEscape).toHaveBeenCalledTimes(1);
-		expect(agent.abort).not.toHaveBeenCalled();
-		expect(t.session.abort).not.toHaveBeenCalled();
-		expect(t.editor.expandedText()).toBe("half a thought");
 	});
 
 	it("aborts main-view maintenance on Esc, logging abort failures while treating it as handled", () => {

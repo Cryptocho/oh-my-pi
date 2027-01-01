@@ -1,11 +1,10 @@
 {
 	"name": "@oh-my-pi/pi-tui",
 	"version": "19.8.4",
-	"description": "TSP-first terminal UI: one component tree, rendered natively over the Tern Surface Protocol or as terminal rows",
+	"description": "Reactive terminal UI: component trees rendered into ANSI rows",
 	"keywords": [
 		"cli",
 		"terminal",
-		"tsp",
 		"tui",
 		"ui"
 	],

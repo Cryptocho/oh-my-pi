@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { CONPTY_CHUNK_BYTES, chunkForConPTY, streamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
-import { encodeTsp } from "@oh-my-pi/pi-tui/native/apc";
 import { KittyTerminal } from "kitty-vt-wasm";
 
 function fakeStream() {
@@ -183,7 +182,7 @@ describe("streamSink", () => {
 		}
 	});
 
-	it("ends asynchronous writes between escape sequences, never inside a TSP chunk another writer would corrupt", async () => {
+	it("ends asynchronous writes between rows, where another writer can safely take the terminal", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-cut-"));
 		const write = spyOn(fs, "write");
 		try {
@@ -191,7 +190,7 @@ describe("streamSink", () => {
 			const fd = fs.openSync(outPath, "w");
 			try {
 				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
-				const frame = encodeTsp("f", JSON.stringify({ text: "é".repeat(100 * 1024) }), undefined, 15 * 1024);
+				const frame = `row ${"é".repeat(100)}\r\n`.repeat(1000);
 				sink.write("prompt\r\n");
 				sink.write(frame);
 				await sink.flush();
@@ -203,7 +202,7 @@ describe("streamSink", () => {
 					return Buffer.from(buf).toString("latin1", offset, offset + length);
 				});
 				expect(writes.length).toBeGreaterThan(3);
-				for (const written of writes) expect(written.endsWith("\x1b\\") || written.endsWith("\r\n")).toBe(true);
+				for (const written of writes) expect(written.endsWith("\r\n")).toBe(true);
 			} finally {
 				fs.closeSync(fd);
 			}

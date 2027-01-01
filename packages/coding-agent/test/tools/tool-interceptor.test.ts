@@ -319,6 +319,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 			getJudge: () => judge,
 			sessionSettings: settings,
 			sessionId: "tool-interceptor-test",
+			continuesSession: () => true,
 			cwd: process.cwd(),
 			runScoped: <T>(fn: () => T): T => fn(),
 		} as unknown as ExtensionRunner;
@@ -379,6 +380,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 			getJudge: () => judge,
 			sessionSettings: settings,
 			sessionId: "tool-interceptor-mcp-test",
+			continuesSession: () => true,
 			cwd: process.cwd(),
 			runScoped: <T>(fn: () => T): T => fn(),
 		} as unknown as ExtensionRunner;
@@ -436,6 +438,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 			getJudge: () => judge,
 			sessionSettings: settings,
 			sessionId: "tool-interceptor-bash-policy-test",
+			continuesSession: () => true,
 			cwd: process.cwd(),
 			runScoped: <T>(fn: () => T): T => fn(),
 		} as unknown as ExtensionRunner;
@@ -655,6 +658,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 			getJudge: () => undefined,
 			sessionSettings: settings,
 			sessionId: "abort-preflight-test",
+			continuesSession: () => true,
 			cwd: process.cwd(),
 			runScoped: <T>(fn: () => T): T => fn(),
 		} as unknown as ExtensionRunner;

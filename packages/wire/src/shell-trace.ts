@@ -1,7 +1,7 @@
 /**
  * `ShellTrace`: the live model of one embedded-shell run, produced by omp-shell's
  * `RunTrace` (`crates/shell/src/bash/trace.rs`), polled over napi, carried in
- * the bash tool's `details.trace`, and forwarded verbatim to Tern as the `shell`
+ * the bash tool's `details.trace`, and forwarded verbatim to the shell visualizer
  * node's props. Every offset is a BYTE offset; UIs convert bytes to characters
  * when the script is not ASCII. Fields at their default are omitted.
  */

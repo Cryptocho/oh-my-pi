@@ -283,7 +283,7 @@ Watch flow:
 - In commit mode, success is intentionally double-checked: once all known runs are successful, the tool waits one more poll interval and succeeds only if the set of run IDs is unchanged. This avoids returning before late workflow runs appear for the same commit.
 - `details.watch` drives a specialized renderer in `packages/coding-agent/src/ui/tools/github.tsx`; unavailable-log reasons are sanitized and flattened to one display row. Non-watch results use the fallback summary renderer.
 - Job snapshots retain the ordered steps returned by the same jobs API call (number, name, status, conclusion, timestamps); no extra step requests are made. GitHub's zero-date timestamps on steps that have not run are dropped at ingestion. `details.watch` projects step durations for both live and completed run/commit watches. The text result names only each failed job's failed step.
-- Collapsed job views show current-step progress or the failed step. **Ctrl+O** expands the card to show every reported step with its state and duration. Tern Surface Protocol views use native keyed job disclosures and step lists; native disclosure clicks and the existing tool-card expansion state remain available. Results without step data retain the job-only view.
+- Collapsed job views show current-step progress or the failed step. **Ctrl+O** expands the card to show every reported step with its state and duration. Results without step data retain the job-only view.
 
 ## Side Effects
 

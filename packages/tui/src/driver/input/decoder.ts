@@ -8,7 +8,6 @@ import { decodeKey } from "./keys";
 import { decodeMouse } from "./mouse";
 import { parseReply, type TerminalReply } from "./replies";
 import { InputTokenizer, type TokenizerOptions, type TokenSink } from "./tokenizer";
-import { parseTspMessage } from "./tsp";
 import { isWin32Record, Win32RecordDecoder } from "./win32";
 
 export interface DecoderSink {
@@ -135,16 +134,6 @@ export class InputDecoder {
 			return;
 		}
 		if (direct) this.#flushRecords();
-		const tsp = parseTspMessage(seq);
-		if (tsp) {
-			this.#sink.input({
-				type: "tsp",
-				verb: tsp.verb,
-				params: tsp.params,
-				body: tsp.body,
-			});
-			return;
-		}
 		if (seq === "\x1b[I" || seq === "\x1b[O") {
 			this.#sink.input({ type: "focus", focused: seq === "\x1b[I" });
 			return;

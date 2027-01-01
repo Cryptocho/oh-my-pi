@@ -1881,6 +1881,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
 	/**
+	 * Keyed side conversations with turns in flight, by side session id. A failed/cancelled turn ends
+	 * its lineage; the last turn to finish releases it after no concurrent request can still use it.
+	 */
+	readonly #runningSideConversations = new Map<string, { turns: number; ended: boolean }>();
+	/**
 	 * Retired sessions of switches no model call has followed yet, with the model they served. A switch
 	 * is committed by the next model call: switching back before it puts them back untouched, the call
 	 * closes the rest once its run ends.
@@ -17051,11 +17056,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Drop the provider state a side request kept under its own session id. */
 	releaseSideSession(sessionId: string): void {
-		for (const [providerKey, state] of this.#providerSessionState) {
+		const release = (providerKey: string, state: ProviderSessionState): void => {
 			try {
 				state.releaseSession?.(sessionId);
 			} catch (error) {
 				logger.warn("Failed to release side request provider state", { providerKey, error: String(error) });
+			}
+		};
+		for (const [providerKey, state] of this.#providerSessionState) release(providerKey, state);
+		// A provider parked by a model switch may return with its old request chains.
+		for (const [state, providerKey] of this.#retiredProviderSessions) release(providerKey, state);
+	}
+
+	/** Runs a keyed side turn, releasing its provider lineage once no later turn can use it. */
+	async #runSideConversationTurn(args: EphemeralTurnOptions, conversationKey: string): Promise<EphemeralTurnResult> {
+		const { sessionId } = this;
+		const sideSessionId = `${sessionId}:side:conversation:${conversationKey}`;
+		const conversation = this.#runningSideConversations.get(sideSessionId) ?? { turns: 0, ended: false };
+		this.#runningSideConversations.set(sideSessionId, conversation);
+		conversation.turns++;
+		let reusable = false;
+		try {
+			const result = await this.#runEphemeralTurn(args, sideSessionId);
+			// Cancellation can land after the reply's last event; a new session id also means a new lineage.
+			reusable = !args.signal?.aborted && this.sessionId === sessionId;
+			return result;
+		} finally {
+			if (!reusable) conversation.ended = true;
+			if (--conversation.turns === 0) {
+				this.#runningSideConversations.delete(sideSessionId);
+				if (conversation.ended) this.releaseSideSession(sideSessionId);
 			}
 		}
 	}
@@ -17108,10 +17138,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rather than missing context.
 	 */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		return this.#inLogContext(() => this.#runEphemeralTurn(args));
+		return this.#inLogContext(() =>
+			args.conversationKey
+				? this.#runSideConversationTurn(args, args.conversationKey)
+				: this.#runEphemeralTurn(args),
+		);
 	}
 
-	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+	/** `conversationSessionId`: keyed side conversation lineage; absent for a one-shot turn. */
+	async #runEphemeralTurn(args: EphemeralTurnOptions, conversationSessionId?: string): Promise<EphemeralTurnResult> {
 		using _writer = this.#independentMoveWriter.enter();
 		const sessionModel = this.model;
 		if (!sessionModel) {
@@ -17198,9 +17233,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
+		const sideSessionId = conversationSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
 		// A keyed side-turn sequence reuses its provider lineage; standalone side
 		// requests retain a unique request lineage.
 		const preparedRequest = this.prepareConversationRequest(
@@ -17341,7 +17374,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
 			slate?.release?.();
-			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
+			if (!conversationSessionId) this.releaseSideSession(sideSessionId);
 		}
 
 		if (!assistantMessage) {

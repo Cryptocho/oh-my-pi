@@ -11,24 +11,18 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import type { UiNode } from "@oh-my-pi/pi-tui";
+
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { sonnet } from "../../helpers/agent-session-8";
 import { createModeTerminal, type ModeTerminal } from "../../helpers/mode-terminal";
 
-/** Whether `node` is `root` or inside it. */
-function within(root: UiNode, node: UiNode | null): boolean {
-	return node !== null && (root === node || root.children().some(child => within(child, node)));
-}
-
-describe("/jobs in the native terminal", () => {
+describe("/jobs in the terminal", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let manager: AsyncJobManager;
 	let session: AgentSession;
 	let mode: InteractiveMode;
 	let term: ModeTerminal;
-	/** Whether the shell reports a native (Tern) surface: `/jobs` opens the live sheet there. */
-	let native: boolean;
 	const gates: PromiseWithResolvers<string>[] = [];
 	/** Registers a job that runs until the test ends. */
 	function job(command: string, ownerId = "main", type: AsyncJobType = "bash", agentId?: string): string {
@@ -39,12 +33,11 @@ describe("/jobs in the native terminal", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("pi-jobs-native-");
+		tempDir = TempDir.createSync("pi-jobs-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
+		const model = sonnet();
 		manager = new AsyncJobManager({});
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -59,8 +52,6 @@ describe("/jobs in the native terminal", () => {
 		await term.start();
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, term.frame);
 		mode.isInitialized = true;
-		native = true;
-		vi.spyOn(mode.shell, "native").mockImplementation(() => native);
 	});
 
 	afterEach(async () => {
@@ -76,21 +67,6 @@ describe("/jobs in the native terminal", () => {
 		authStorage?.close();
 		tempDir?.removeSync();
 		resetSettingsForTest();
-	});
-
-	it("opens the live jobs sheet listing the running job, leaves the transcript alone, and Esc closes it", async () => {
-		job("cargo test --workspace");
-		const transcript = [...mode.shell.transcript.blocks()];
-
-		await mode.handleJobsCommand();
-
-		expect(within(mode.shell.overlays.top()!.node, mode.shell.focused())).toBe(true);
-		await term.waitFor(screen => screen.join("\n").includes("cargo test --workspace"));
-		expect(mode.shell.transcript.blocks()).toEqual(transcript);
-
-		term.press("escape");
-		await term.waitFor(() => !mode.shell.overlays.open());
-		expect(mode.shell.transcript.blocks()).toEqual(transcript);
 	});
 
 	it("`/jobs kill <id>` cancels the running job through the TUI dispatcher", async () => {
@@ -128,7 +104,7 @@ describe("/jobs in the native terminal", () => {
 	});
 
 	// #14814: a subagent's jobs are owned by it, so main's owner-scoped snapshot never lists them.
-	it("a focused subagent view lists that agent's jobs, not main's, and offers no way to cancel them", async () => {
+	it("a focused subagent view lists that agent's jobs, not main's, and never shows the main session’s jobs", async () => {
 		const worker = new AgentSession({
 			agent: new Agent({ initialState: { model: session.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
@@ -138,22 +114,10 @@ describe("/jobs in the native terminal", () => {
 			agentId: "Worker",
 		});
 		job("main-only build");
-		const workerJob = job("worker cargo test", "Worker");
+		job("worker cargo test", "Worker");
 		Object.defineProperty(mode, "viewSession", { get: () => worker, configurable: true });
 		Object.defineProperty(mode, "focusedAgentId", { get: () => "Worker", configurable: true });
 		try {
-			await mode.handleJobsCommand();
-			expect(mode.shell.overlays.open()).toBe(true);
-			await term.waitFor(screen => screen.join("\n").includes("worker cargo test"));
-			expect(term.screen().join("\n")).not.toContain("main-only build");
-			// The cancel key does nothing: a focused subagent's sheet has no cancel action.
-			term.press("x");
-			await term.settle();
-			expect(manager.getJob(workerJob)?.status).toBe("running");
-			term.press("escape");
-			await term.waitFor(() => !mode.shell.overlays.open());
-
-			native = false;
 			await mode.handleJobsCommand({ full: true });
 			await term.waitFor(screen => screen.join("\n").includes("Background Jobs"));
 			const report = term.screen().join("\n");
@@ -173,9 +137,8 @@ describe("/jobs in the native terminal", () => {
 		job("main lint");
 		job("audit the worker", "main", "task", "Worker");
 		job("worker build", "Worker");
-		const deepId = job("deep probe", "Deep");
+		job("deep probe", "Deep");
 		try {
-			native = false;
 			await mode.handleJobsCommand({ full: true });
 			await term.waitFor(screen => screen.join("\n").includes("Background Jobs"));
 			const report = term
@@ -191,17 +154,6 @@ describe("/jobs in the native terminal", () => {
 			expect(at("audit the worker")).toBeLessThan(at("Deep"));
 			expect(at("deep probe")).toBeLessThan(at("worker build"));
 			expect(at("worker build")).toBeLessThan(at("main lint"));
-
-			// The sheet steps past Deep's header to its job, which main can inspect.
-			expect(mode.dismissCommandReport()).toBe(true);
-			native = true;
-			await mode.handleJobsCommand();
-			await term.waitFor(screen => screen.join("\n").includes("deep probe"));
-			term.press("down");
-			await term.settle();
-			expect(term.screen().join("\n")).toMatch(/> .*running {2}bash .* deep probe/);
-			expect(session.inspectAsyncJob(deepId)).toMatchObject({ pids: [] });
-			term.press("escape");
 		} finally {
 			for (const ref of refs) registry.unregister(ref.id, ref);
 		}

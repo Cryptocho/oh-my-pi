@@ -1,12 +1,6 @@
 /**
  * Host: runs one {@link Surface} on the process terminal.
  *
- * Starts the terminal driver with the TSP `hello` among its startup probes.
- * A terminal that answers (Tern) renders the surface natively through the
- * {@link NativeSurfaces}; any other terminal gets the in-process
- * {@link TermBackend}. Both route input to the same node handlers, so the
- * program never branches on the renderer.
- *
  * Each host runs a {@link LoopWatchdog} from start to stop: it logs
  * `ui.loop-blocked` when the event loop stalls, and the input decoder asks it
  * whether a multi-line burst was typed during a stall.
@@ -22,8 +16,7 @@
 import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOptions } from "./driver";
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
-import { DEFAULT_HELLO_FEATURES, encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
-import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
+import { replaysPromptMarks } from "./driver/caps/identity";
 import type { UiNode } from "./node";
 import type { Surface } from "./surface";
 import {
@@ -38,10 +31,8 @@ import type { Theme } from "./theme/contract";
 import { prepareHighlighting } from "./text/highlight";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
-import { CURSOR_HIDE } from "./driver/output/ansi";
-import { logger } from "@oh-my-pi/pi-utils";
 import { markExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
-import { type Accessor, type Reactive, signal } from "./reactive";
+import { type Accessor, type Reactive } from "./reactive";
 
 /** Configuration of {@link startHost}. */
 export interface HostOptions extends Pick<
@@ -59,20 +50,10 @@ export interface HostOptions extends Pick<
 	readonly surface: Surface;
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
-	/** The title native surfaces open with (Tern names the surface by it). Default: {@link title}. */
-	readonly surfaceTitle?: string;
-	/** The native surface's role (Tern treats `omp.session` as omp's chat session). */
-	readonly role?: string;
-	/** Program version sent in the TSP hello. */
-	readonly version?: string;
-	/** Features the TSP hello advertises besides {@link DEFAULT_HELLO_FEATURES} (e.g. `live-audio`). */
-	readonly features?: readonly string[];
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
 	readonly onKey?: (key: KeyEvent) => boolean;
 	/** Sees every decoded input event (keys, pastes, mouse, OSC replies) before routing; true consumes it. */
 	readonly intercept?: (event: InputEvent) => boolean;
-	/** Render natively when the terminal speaks TSP. Default true. */
-	readonly native?: boolean;
 	/** Blank rows between two non-empty main blocks in the terminal renderer. Default 1. */
 	readonly separator?: (above: UiNode, below: UiNode) => number;
 	/** Frame-rate cap of the terminal renderer: shortest gap between frames in ms (may change). Default 16. */
@@ -91,17 +72,9 @@ export interface HostOptions extends Pick<
 	readonly clock?: Accessor<number>;
 	/** Driver configuration (resize policy, image budget, test streams). */
 	readonly driver?: TerminalDriverOptions;
-	/**
-	 * Start the terminal renderer on an erased display: its first frame clears the screen and
-	 * scrollback in the same write, so it never shows below what the terminal held. Not applied
-	 * when the surface opens natively.
-	 */
+	/** Start the terminal renderer on an erased display: its first frame clears the screen and scrollback in the same write. */
 	readonly clear?: boolean;
-	/**
-	 * Called synchronously right before the in-process terminal renderer starts
-	 * (initial rows launch or optimistic-Tern fallback). Lets callers register
-	 * terminal-only painters lazily so native Tern sessions never load them.
-	 */
+	/** Called synchronously right before the in-process terminal renderer starts. */
 	readonly beforeTerminalRenderer?: () => void;
 }
 
@@ -122,70 +95,24 @@ export interface PresentedFrame {
 }
 
 export interface Host {
-	/**
-	 * Whether the terminal renders the surface itself (Tern), reactive: an
-	 * optimistic Tern start the terminal does not confirm falls back to the
-	 * terminal renderer (see {@link startHost}, {@link Host.onChange}).
-	 */
-	readonly native: boolean;
-	/**
-	 * The terminal's clock from the TSP hello (`false`: 24-hour), reactive;
-	 * undefined in the terminal renderer, before an optimistic start's reply, or when Tern doesn't say.
-	 */
-	readonly hour12: boolean | undefined;
-	/** `listener` runs after {@link Host.native} or {@link Host.hour12} changed. Returns the removal. */
-	onChange(listener: () => void): () => void;
 	readonly driver: ProcessTerminalDriver;
-	/**
-	 * Whether `node` has rows in terminal history a plain terminal cannot
-	 * repaint (always false natively, where nothing retires).
-	 */
+	/** Whether `node` has rows in terminal history that the terminal cannot repaint. */
 	retired(node: UiNode): boolean;
-	/**
-	 * Whether the terminal acknowledged rows of `node`'s own content in history, not only the
-	 * separator above it (always false natively).
-	 */
+	/** Whether the terminal acknowledged rows of `node`'s own content in history, not only the separator above it. */
 	contentInHistory(node: UiNode): boolean;
 	/** Redraw terminal history from the current main region (its retired rows changed or went away). */
 	replayHistory(options?: ReplayOptions): void;
-	/**
-	 * The settled main block holding `node` changed after it was final: a Tern terminal, which
-	 * dropped its description, gets it again (a plain terminal replays history instead).
-	 */
-	redescribe(node: UiNode): void;
-	/**
-	 * The main region shows another document from the next frame on (another session's
-	 * transcript): Tern gets its nodes under fresh wire ids and starts the view at its end instead
-	 * of holding the old reading position on whatever took the old nodes' places. Nothing in a
-	 * plain terminal, where a history replay already starts at the end.
-	 */
-	renew(): void;
 	/** Route `event` to the focused node as if the terminal sent it (a paste the app recovered itself). */
 	dispatch(event: InputEvent): void;
-	/** Whether the terminal advertises TSP feature `name` (reactive; always false in the terminal renderer). */
-	feature(name: string): boolean;
-	/**
-	 * Whether the terminal reads and shows this session's checkout itself
-	 * (Tern's `checkout` event, reactive; always false in the terminal
-	 * renderer): the app shows the branch, its changes and its pull request
-	 * from it and runs no `git status` or `gh` itself.
-	 */
-	checkoutShown(): boolean;
 	/**
 	 * Hand the terminal to `run` (an external editor, a job-control stop): rendering and input pause
 	 * and the terminal is restored; once `run` settles the driver starts again and the display is
 	 * redrawn whole.
 	 */
 	suspend<R>(run: () => Promise<R>): Promise<R>;
-	/**
-	 * Observe every frame the terminal renderer presents (never called natively: Tern draws the
-	 * surface itself). Returns the removal.
-	 */
+	/** Observe every frame the terminal renderer presents. Returns the removal. */
 	onFrame(listener: (frame: PresentedFrame) => void): () => void;
-	/**
-	 * Schedule a terminal frame even when nothing it shows changed, so {@link Host.onFrame}
-	 * listeners hear one (a no-op natively).
-	 */
+	/** Schedule a terminal frame even when nothing it shows changed, so {@link Host.onFrame} listeners hear one. */
 	requestFrame(): void;
 	/**
 	 * Present the frame pending changes scheduled now instead of at its timer, so they show before
@@ -199,8 +126,8 @@ export interface Host {
 	setMouse(tracking: MouseTracking): void;
 	/**
 	 * Scroll the fullscreen transcript window (a page, a line, its start or end, or a row count);
-	 * the end follows the tail again. False when no such window is on screen (inline mode, a
-	 * fullscreen page up, native rendering), so the caller's key can go elsewhere.
+	 * the end follows the tail again. False when no such window is on screen (inline mode or a
+	 * fullscreen page up), so the caller's key can go elsewhere.
 	 */
 	scroll(by: TranscriptScroll): boolean;
 	/** Open find in the visible terminal transcript. False when unavailable. */
@@ -209,7 +136,7 @@ export interface Host {
 	copySelection(): boolean;
 	/** Move the active selection endpoint, declining when no transcript range owns the key. */
 	extendSelection(motion: SelectionMotion): boolean;
-	/** Stop rendering, close the native surface, restore the terminal. */
+	/** Stop rendering and restore the terminal. */
 	stop(): Promise<void>;
 }
 
@@ -234,73 +161,13 @@ function tapFrames(driver: TerminalDriver, notify: (frame: PresentedFrame) => vo
 	return Object.create(driver, { present: { value: present } }) as TerminalDriver;
 }
 
-const nativeSurface = signal(false);
-
-/**
- * Whether a host in this process renders its surface natively (Tern) right
- * now (reactive): true from a native start until that host stops.
- */
-export const nativeRendering: Accessor<boolean> = () => nativeSurface();
-
-/** Test seam: flip {@link nativeRendering} without starting a native host. */
-export function setNativeRenderingForTest(native: boolean): void {
-	nativeSurface.set(native);
-}
-
-/** The connection of the host rendering natively, when one is. */
-let nativeConnection: TspConnection | undefined;
-
-/**
- * Whether the terminal drawing this process's surface natively draws `kind`
- * (reactive). False while a host renders terminal rows, so components can
- * describe a newer kind (`button`, `buttons`) only where it is drawn.
- */
-export function nativeSupports(kind: string): boolean {
-	return nativeSurface() && (nativeConnection?.supports(kind) ?? true);
-}
-
-/**
- * The TSP connection of the host rendering this process's surface natively (reactive): undefined
- * while a host renders terminal rows. For program features beyond rendering (queries, events).
- */
-export function nativeTspConnection(): TspConnection | undefined {
-	return nativeSurface() ? nativeConnection : undefined;
-}
-
-/**
- * Whether the terminal drawing this process's surface natively lists feature
- * `name` (reactive), such as `styles` for program stylesheets. False while a
- * host renders terminal rows, and until the terminal's `hello` reply names it.
- */
-export function nativeFeature(name: string): boolean {
-	return nativeSurface() && (nativeConnection?.hasFeature(name) ?? false);
-}
-
-/**
- * How long an optimistic native start (a Tern pane) waits for the terminal's
- * `hello` reply before it falls back to the terminal renderer.
- */
-export const HELLO_CONFIRM_MS = 1000;
-/**
- * A confirm deadline that fired later than this ran after an event-loop stall,
- * possibly with the reply already queued on stdin: it re-arms this long so
- * input runs first.
- */
-const HELLO_CONFIRM_GRACE_MS = 100;
-
-/** The renderer a host runs: the {@link Host} members that differ between native and terminal rendering. */
+/** The terminal renderer methods managed by the host lifecycle. */
 type Renderer = Pick<
 	Host,
-	| "native"
-	| "hour12"
 	| "retired"
 	| "contentInHistory"
 	| "replayHistory"
-	| "redescribe"
-	| "renew"
 	| "dispatch"
-	| "feature"
-	| "checkoutShown"
 	| "setMouse"
 	| "scroll"
 	| "openSearch"
@@ -314,60 +181,27 @@ type Renderer = Pick<
 	stop(): void;
 };
 
-/**
- * Start the driver, negotiate TSP, and render `surface` with the backend the
- * terminal supports.
- *
- * In a Tern pane (`TERM_PROGRAM=tern`) the surface opens natively right after
- * the driver starts, on an assumed `hello` (`TspConnection.assume`), instead
- * of waiting for the reply: on a loaded machine the reply can come after a
- * fixed wait gave up. The reply then replaces what was assumed. A pane that
- * answered DA1 without it while the driver started never opens the surface
- * (its `TERM_PROGRAM=tern` was inherited: another emulator draws it, and
- * would print the TSP messages). When the terminal answers DA1 without it
- * later, answers a version this build does not speak, or stays silent for
- * {@link HELLO_CONFIRM_MS}, the surface closes and the host falls back to the
- * terminal renderer ({@link Host.onChange}).
- */
+/** Start the driver and render `surface` in the terminal. */
 export async function startHost(options: HostOptions): Promise<Host> {
 	// Grammar regexes compile lazily on first use: compile the common ones on the worker pool now,
 	// not on this thread when the first blocks of a resumed transcript paint.
 	void prepareHighlighting();
-	const native = options.native ?? true;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;
 	let haltRenderer: (() => void) | undefined;
-	let cancelConfirmation: (() => void) | undefined;
 	const driver = createTerminalDriver(
 		{
 			isLoopStalled: () => watchdog.isStalled(),
 			deferShellLine: () => options.screen?.() === "fullscreen",
 			...options.driver,
-			...(native
-				? {
-						hello: encodeHelloQuery({
-							...(options.version ? { ver: options.version } : {}),
-							...(options.features ? { features: [...DEFAULT_HELLO_FEATURES, ...options.features] } : {}),
-						}),
-					}
-				: {}),
 		},
 		() => {
 			if (stopped) return;
 			stopped = true;
 			watchdog.stop();
-			cancelConfirmation?.();
 			haltRenderer?.();
 		},
 	);
-	// Both read the reply to the driver's `hello` probe, so they exist before it starts.
-	const optimistic = native && isTernPane(options.driver?.env ?? Bun.env);
-	const assumed = optimistic ? TspConnection.assume(driver) : undefined;
-	// A terminal that answers the hello batch's DA1 first speaks no TSP: rows start without waiting out the deadline.
-	const connecting =
-		native && !optimistic
-			? TspConnection.connect(driver, { queried: true, settled: listener => driver.onHelloSettled(listener) })
-			: Promise.resolve(null);
 	// Keys typed while the driver probes and the renderer is chosen would reach no listener: hold them for it.
 	const early: InputEvent[] = [];
 	const offEarly = driver.onInput(event => {
@@ -379,106 +213,22 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	} catch (error) {
 		offEarly();
 		watchdog.stop();
-		assumed?.close();
 		throw error;
 	}
 	if (options.title) driver.setTitle(options.title);
-	let connection = await connecting;
-	if (assumed) {
-		// The `hello` never went out (a multiplexer swallows APC), or the terminal already declined it
-		// (DA1 came first, or the reply named a version this build does not speak).
-		if (driver.tspExpected && assumed.confirmation !== "unsupported") connection = assumed;
-		else assumed.close();
-	}
 	// The repository's `tui` debug tool names a socket here. Imported lazily: hosts without it load none of the server.
 	const debugPath = Bun.env.OMP_TUI_DEBUG;
 	const debug = debugPath ? new (await import("./debug/server")).DebugServer(debugPath) : undefined;
 
-	// A signal can release the driver while startup is awaiting the handshake.
+	// A signal can release the driver while startup is awaiting the probes.
 	// Do not reopen a surface after that release (or report a second fatal error).
 	if (stopped) {
 		offEarly();
-		connection?.close();
 		throw markExpectedCleanupError(new Error("terminal stopped during startup"));
 	}
 
 	const frameListeners = new Set<(frame: PresentedFrame) => void>();
-	const changeListeners = new Set<() => void>();
-	/** Bumped when the renderer or what it reports (`hour12`) changes: makes `native`/`hour12` reactive. */
-	const revision = signal(0);
-	const changed = (): void => {
-		revision.set(revision.peek() + 1);
-		for (const listener of changeListeners) listener();
-	};
-
-	const nativeRenderer = (connection: TspConnection): Renderer => {
-		const surfaceTitle = options.surfaceTitle ?? options.title;
-		const backend = new NativeSurfaces({
-			surface: options.surface,
-			...(surfaceTitle ? { title: surfaceTitle } : {}),
-			...(options.role ? { role: options.role } : {}),
-			...(options.onKey ? { onKey: options.onKey } : {}),
-			...(options.intercept ? { intercept: options.intercept } : {}),
-			...(debug ? { onFrame: frame => debug.sent(frame) } : {}),
-		});
-		debug?.start({ surface: options.surface, driver, native: true, theme: options.theme, stop: host.stop });
-		const halt = (): void => {
-			try {
-				backend.stop(false);
-			} finally {
-				connection.close();
-				nativeConnection = undefined;
-				nativeSurface.set(false);
-			}
-		};
-		haltRenderer = () => {
-			debug?.stop();
-			halt();
-		};
-		/** Open (or adopt) the surface. Tern draws the caret itself: the grid's hardware cursor stays hidden under it. */
-		const open = (): void => {
-			backend.start(connection);
-			driver.writeRaw(CURSOR_HIDE);
-		};
-		open();
-		nativeConnection = connection;
-		nativeSurface.set(true);
-		return {
-			native: true,
-			get hour12() {
-				return connection.hello.hour12;
-			},
-			retired: () => false,
-			contentInHistory: () => false,
-			replayHistory: () => {},
-			redescribe: node => backend.redescribe(node),
-			renew: () => backend.renew(),
-			dispatch: event => backend.dispatch(event),
-			feature: name => connection.hasFeature(name),
-			checkoutShown: () => connection.checkout(),
-			setMouse: tracking => driver.setMouse(tracking),
-			scroll: () => false,
-			openSearch: () => false,
-			copySelection: () => false,
-			extendSelection: () => false,
-			requestFrame: () => {},
-			presentNow: () => backend.flush(),
-			async suspend(run) {
-				backend.stop(false);
-				await driver.stop();
-				try {
-					return await run();
-				} finally {
-					if (!stopped) {
-						await driver.start();
-						open();
-					}
-				}
-			},
-			stop: halt,
-		};
-	};
-
+	if (options.clear) driver.resetDisplay();
 	const termRenderer = (): Renderer => {
 		let mouse: MouseTracking = "off";
 		options.beforeTerminalRenderer?.();
@@ -511,10 +261,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		debug?.start({
 			surface: options.surface,
 			driver,
-			native: false,
 			theme: options.theme,
 			environment: backend.environment,
-			stop: host.stop,
+			stop: () => host.stop(),
 		});
 		haltRenderer = () => {
 			debug?.stop();
@@ -522,16 +271,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		};
 		backend.start();
 		return {
-			native: false,
-			hour12: undefined,
 			retired: node => backend.retired(node),
 			contentInHistory: node => backend.contentInHistory(node),
 			replayHistory: options => backend.replayHistory(options),
-			redescribe: () => {},
-			renew: () => {},
 			dispatch: event => backend.dispatch(event),
-			feature: () => false,
-			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
 			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
@@ -570,35 +313,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		};
 	};
 
-	let renderer: Renderer;
+	const renderer = termRenderer();
 	const host: Host = {
-		get native() {
-			revision();
-			return renderer.native;
-		},
-		get hour12() {
-			revision();
-			return renderer.hour12;
-		},
 		driver,
 		retired: node => renderer.retired(node),
 		contentInHistory: node => renderer.contentInHistory(node),
 		replayHistory: options => renderer.replayHistory(options),
-		redescribe: node => renderer.redescribe(node),
-		renew: () => renderer.renew(),
 		dispatch: event => renderer.dispatch(event),
-		feature: name => renderer.feature(name),
-		checkoutShown: () => renderer.checkoutShown(),
 		suspend: run => renderer.suspend(run),
 		requestFrame: () => renderer.requestFrame(),
 		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);
-		},
-		onChange(listener) {
-			changeListeners.add(listener);
-			return () => changeListeners.delete(listener);
 		},
 		setMouse: tracking => renderer.setMouse(tracking),
 		scroll: by => renderer.scroll(by),
@@ -609,7 +336,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			if (stopped) return driver.stop();
 			stopped = true;
 			watchdog.stop();
-			cancelConfirmation?.();
 			debug?.stop();
 			try {
 				renderer.stop();
@@ -618,44 +344,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			}
 		},
 	};
-	if (!connection && options.clear) driver.resetDisplay();
-	renderer = connection ? nativeRenderer(connection) : termRenderer();
 	offEarly();
 	for (const event of early) if (!options.intercept?.(event)) renderer.dispatch(event);
-	if (connection?.confirmation === "assumed") {
-		const unconfirmed = connection;
-		const fallBack = (reason: string): void => {
-			settle();
-			if (stopped) return;
-			logger.warn("TSP: terminal did not confirm the surface; falling back to rows", { reason });
-			renderer.stop();
-			renderer = termRenderer();
-			changed();
-		};
-		const offHello = unconfirmed.onHello(confirmed => {
-			if (!confirmed) return fallBack("the terminal answered an unsupported TSP version");
-			settle();
-			if (unconfirmed.hello.hour12 !== undefined) changed();
-		});
-		const offSettled = driver.onHelloSettled(() => {
-			if (unconfirmed.confirmation === "assumed") fallBack("the DA1 sentinel came before a TSP hello reply");
-		});
-		let cancelDeadline = (): void => {};
-		const arm = (delay: number): void => {
-			const due = unconfirmed.clock.now() + delay;
-			cancelDeadline = unconfirmed.clock.setTimeout(() => {
-				if (unconfirmed.clock.now() - due > HELLO_CONFIRM_GRACE_MS) arm(HELLO_CONFIRM_GRACE_MS);
-				else fallBack(`no TSP hello reply within ${HELLO_CONFIRM_MS} ms`);
-			}, delay);
-		};
-		const settle = (): void => {
-			offHello();
-			offSettled();
-			cancelDeadline();
-			cancelConfirmation = undefined;
-		};
-		cancelConfirmation = settle;
-		arm(HELLO_CONFIRM_MS);
-	}
 	return host;
 }

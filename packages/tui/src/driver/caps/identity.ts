@@ -55,7 +55,6 @@ export type TerminalId =
 	| "otty"
 	| "rio"
 	| "rex"
-	| "tern"
 	| "monstar"
 	| "windowsTerminal";
 
@@ -130,7 +129,6 @@ export const TERMINAL_PROFILES: Readonly<Record<TerminalId, TerminalProfile>> = 
 	// rio parses OSC 9/777, but Windows silently drops its unpackaged toast; BEL keeps the D-Bus fallback on Linux.
 	rio: profile("rio", "kitty", true, true, false, "bell", { emojiVs16: "wide" }),
 	rex: profile("rex", "kitty", true, true, false, "osc9", { styledUnderlines: true }),
-	tern: profile("tern", "kitty", true, true, true, "osc99"),
 	// Built on libghostty: wide jamo; clears OSC 9;4 progress after 15 s without an update.
 	monstar: profile("monstar", "kitty", true, true, true, "osc9", {
 		jamoWidth: 2,
@@ -155,7 +153,6 @@ const PROGRAM_IDS: Readonly<Record<string, TerminalId>> = {
 	orca: "orca",
 	otty: "otty",
 	rio: "rio",
-	tern: "tern",
 	monstar: "monstar",
 	rex: "rex",
 	zed: "alacritty",
@@ -174,12 +171,6 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
 export interface DetectTerminalIdOptions {
 	/** Terminal names of the attached tmux clients (see `mux/tmux.ts`). */
 	readonly tmuxClientNames?: readonly string[];
-	/**
-	 * `TERM_PROGRAM` names the emulator whose shell launched this one, not the
-	 * one that owns the PTY (a Tern pane that left the TSP `hello` unanswered):
-	 * like an unrecognized name, it leaves the other emulator markers untrusted.
-	 */
-	readonly inheritedProgram?: boolean;
 }
 
 /**
@@ -198,7 +189,7 @@ export interface DetectTerminalIdOptions {
 export function detectTerminalId(env: Env, options: DetectTerminalIdOptions = {}): TerminalId {
 	if (env.KITTY_WINDOW_ID && env.TERM === "xterm-kitty") return "kitty";
 	if (env.ALACRITTY_WINDOW_ID && env.TERM === "alacritty") return "alacritty";
-	const program = options.inheritedProgram ? null : terminalIdFromProgram(env.TERM_PROGRAM);
+	const program = terminalIdFromProgram(env.TERM_PROGRAM);
 	if (program) return program;
 	if (!env.TERM_PROGRAM || classifyMultiplexer(env) !== null) {
 		if (env.KITTY_WINDOW_ID) return "kitty";
@@ -264,11 +255,6 @@ export function emojiSupportFor(id: TerminalId, env: Env): EmojiSupport {
 	const bareFits = profile.emojiBare === "fits";
 	if (insideMultiplexer(env)) return { vs16Wide: false, bareFits };
 	return { vs16Wide: profile.emojiVs16 === "wide", bareFits };
-}
-
-/** Tern names itself in `TERM_PROGRAM`; a multiplexer started in a Tern pane may leave it behind. */
-export function isTernPane(env: Env): boolean {
-	return env.TERM_PROGRAM?.toLowerCase() === "tern";
 }
 
 /**

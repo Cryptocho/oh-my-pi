@@ -1,50 +1,9 @@
-/**
- * Tern Surface Protocol (TSP) wire shapes.
- *
- * A TSP program describes its UI as a tree of semantic components and the
- * terminal lays it out, draws and animates it natively. Messages travel
- * in-band as APC strings on the pty:
- *
- *     ESC _ tsp ; <verb> [; <key>=<value>]* ; <body> ESC \
- *
- * `body` is UTF-8 JSON (base64 for blob chunks). Program → terminal verbs:
- * `q` query, `o` open, `f` frame, `b` blob, `t` palette, `x` close. Terminal →
- * program: `r` reply, `e` event (on the pty's input side).
- *
- * The normative spec is the Tern SDK's Surface Protocol and Elements reference
- * (`docs/sdk/src/protocol` and `docs/sdk/src/elements` in the Stencil
- * repository, https://docs.stencil.so/tern/protocol/); these types mirror it.
- * Unknown fields and verbs are ignored in both directions, so every addition
- * here is optional.
- */
+/** Semantic component and event payload shapes shared by terminal renderers. */
 
 import type { RichTextAtom } from "./rich-text";
 import type { ShellVizPresentation } from "./shell-viz";
 
 export * from "./rich-text";
-
-/** Protocol version this build speaks. */
-export const TSP_VERSION = 1;
-/** APC identifier: every TSP message body starts with `tsp;`. */
-export const TSP_APC_ID = "tsp";
-/** Largest APC body a sender emits before chunking unless the hello reply says otherwise. */
-export const TSP_DEFAULT_APC_LIMIT = 65_536;
-/** Unacknowledged frames a sender may have in flight unless the hello reply says otherwise. */
-export const TSP_DEFAULT_CREDITS = 2;
-
-/** One-letter message verb. */
-export type TspVerb = "q" | "o" | "f" | "b" | "s" | "x" | "r" | "e";
-
-/**
- * Body of an `s` message (feature `styles`): installs or replaces program stylesheet `name` (1–64 of
- * `A–Z a–z 0–9 _ -`) of surface `sf`, the live surface when absent. A null or empty `css` removes it. Selectors
- * are confined to the surface; a surface holds at most 256 KiB of CSS over all its sheets.
- */
-export interface TspStylesheet {
-	sf?: string;
-	name: string;
-	css: string | null;
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Vocabulary
@@ -103,7 +62,6 @@ export const TSP_KINDS = [
 	"meter",
 	"effort",
 	"shell",
-	"el",
 ] as const;
 
 export type TspKind = (typeof TSP_KINDS)[number];
@@ -152,7 +110,7 @@ export interface TspSpan {
 	status?: TspTrayStatus;
 	/** A card shown while the pointer rests on an `md` mark (`marks.{i}`), as {@link TspCommonProps.hovercard}. */
 	hovercard?: TspPropNode;
-	/** On an `md` mark labeling a collapsed paste: its whole text, which a click on the mark shows (Tern: read-only in its draft editor). */
+	/** On an `md` mark labeling a collapsed paste: its whole text, which a click on the mark shows. */
 	expansion?: string;
 }
 
@@ -161,11 +119,9 @@ export type TspText = string | readonly TspSpan[];
 
 /**
  * What a pointer gesture on a node does. `zoom` shows an `image` (and the images
- * beside it) large in the terminal's viewer; it is an image's click by default. `annotate` opens an `image`
- * (with a `blob`) in the terminal's annotator when `hello` lists `"annotate"`; Done sends the annotated
- * picture back as a `change` event.
+ * beside it) large in the terminal's viewer; it is an image's click by default.
  */
-export type TspAction = "toggle" | "copy" | "open" | "zoom" | "select" | "activate" | "annotate" | (string & {});
+export type TspAction = "toggle" | "copy" | "open" | "zoom" | "select" | "activate" | (string & {});
 
 /**
  * One entry of `actions.menu` or `actions.hold`: an action name (labeled from it), `"-"` a separator, a dim
@@ -182,7 +138,7 @@ export type TspMenuEntry =
 			detail?: string;
 			disabled?: boolean | string;
 			danger?: boolean;
-			/** Leaves the row out; `{ id: "copy", hidden: true }` leaves out the Copy Tern adds. */
+			/** Leaves the row out; `{ id: "copy", hidden: true }` leaves out the terminal's default Copy action. */
 			hidden?: boolean;
 	  };
 
@@ -253,7 +209,7 @@ export interface TspCommonProps {
 	 */
 	motionKey?: string;
 	/**
-	 * The part a block of `main` plays in a transcript (Tern's chat capabilities). `note` is a note on the work
+	 * The part a block of `main` plays in a transcript. `note` is a note on the work
 	 * block before it: it folds into that block's work run without counting as a step.
 	 */
 	chatPart?: TspChatPart;
@@ -883,15 +839,14 @@ export interface TspEditorProps {
 	/** The text is code in this language (`python`, `bash`): highlighted, in the mono face. */
 	lang?: string;
 	readonly?: boolean;
-	/** Ready to accept an atomic `send` when advertised in `hello.features`.
-	 *  Independent of text editability or keyboard focus; absent or false is not ready. */
+	/** Ready to accept an atomic `send`, independent of text editability or keyboard focus. */
 	sendable?: boolean;
 	maxLines?: number;
 	/** The program cannot read input yet: while the field has the focus, the terminal keeps
 	 *  what is typed into it, draws it at the caret, and sends it once this clears. */
 	typeahead?: boolean;
 	/** Keys whose holds the program wants reported (`hold` events) while the field has the focus,
-	 *  when `hello.features` lists `"hold"`. Each is a chord: optional `ctrl+`, `alt+`, `shift+`,
+	 *  when the host supports held-key events. Each is a chord: optional `ctrl+`, `alt+`, `shift+`,
 	 *  `cmd+`, then one character or `space`, `enter`, `tab`, `escape`, `backspace`, `delete`,
 	 *  `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `f1`…`f20`; names the
 	 *  terminal can't parse are ignored. A listed key's press still reaches the program (a tap types);
@@ -943,7 +898,7 @@ export interface TspRowsProps {
 	lines: readonly string[];
 }
 
-// ─── Data-first kinds (crates/tern/NATIVE_REDESIGN.md §3–§5) ─────────────
+// ─── Data-first component kinds ──────────────────────────────────────────
 
 /** One selectable picker row. Every field but `id` and `label` is optional. */
 export interface TspPickerItem {
@@ -993,7 +948,7 @@ export interface TspPickerMark {
 export interface TspPickerColumn {
 	id: string;
 	head?: string;
-	/** `elapsed`: the value is an age in ms at send; Tern clocks it. */
+	/** `elapsed`: the value is an age in ms at send; the host clocks it. */
 	format?: "text" | "num" | "price" | "bar" | "time" | "elapsed" | "dim";
 	/** Lower priorities hide first when narrow. */
 	priority?: number;
@@ -1143,8 +1098,8 @@ export interface TspPickerProps {
 	total?: number;
 	/**
 	 * `order` is entries `at … at + order.length - 1` of a list `size` entries long (item ids only, no group
-	 * headers). Tern lays the list out at full length, draws the entries it lacks as placeholders, and asks for
-	 * them with `range` once they scroll into sight; the count reads `size`. Needs the terminal feature `window`;
+	 * headers). The host lays the list out at full length, draws the entries it lacks as placeholders, and asks for
+	 * them with `range` once they scroll into sight; the count reads `size`.
 	 * `tiles` and `flow:"up"` draw `order` alone.
 	 */
 	window?: { at: number; size: number };
@@ -1225,7 +1180,7 @@ export interface TspPrefsSection {
 	rows: readonly TspPrefsRow[];
 }
 
-/** A data-first settings page set (the terminal draws a native settings window). Children are previews placed by `role`. */
+/** A data-first settings page set. Children are previews placed by `role`. */
 export interface TspPrefsProps {
 	title: string;
 	pages: readonly {
@@ -1383,7 +1338,7 @@ export interface TspAgentProps {
 export interface TspEffortProps {
 	/** Unresolved levels, including `auto`, draw an empty dashed ring. */
 	level: string;
-	/** Selectable levels for a native composer menu, including `auto` and `off`. */
+	/** Selectable levels for a composer menu, including `auto` and `off`. */
 	levels?: readonly string[];
 }
 
@@ -1460,7 +1415,7 @@ export interface TspChartPoint {
 	title?: string;
 }
 
-/** Series data drawn natively: the usage heatmap, app dashboards (§9.2). */
+/** Data-first chart series: usage heatmaps and app dashboards. */
 export interface TspChartProps {
 	kind: "heatmap" | "bars" | "spark" | "scatter";
 	/** heatmap: rows × columns of 0–1 intensities (null = no data). */
@@ -1505,28 +1460,13 @@ export interface TspChartProps {
 	selected?: string;
 }
 
-/**
- * A plain HTML element of an allowed tag (`div`, `span`, `p`, `ul`, `li`, `table`, `button`, …; no `svg`),
- * drawn as `<tag class="sf sf-el …class">`: its `text`, then its children. Only the tag's user-agent defaults
- * apply; the look comes from the program's stylesheets (`s`, feature `styles`).
- */
-export interface TspElProps {
-	tag?: string;
-	/** Space-separated class names for the program's stylesheets (`sf` and `sf-*` are Tern's and dropped). */
-	class?: string;
-	/** Plain text drawn before the children. */
-	text?: string;
-	/** `data-*`, `aria-*`, `role`, `colspan`, `rowspan`. */
-	attrs?: Readonly<Record<string, string | number | boolean>>;
-}
-
 /** Engine-produced shell presentation; hosts render rows and forward controls, never syntax or history. */
 export interface TspShellProps {
 	/** Canonical semantic presentation, shared with the ANSI inspector. */
 	presentation: ShellVizPresentation;
 	/** Show replay controls only in the explicitly opened inspector. */
 	inspector?: boolean;
-	/** Changed only by explicit seek/reset/live-mode transitions, clearing native highlight trails. */
+	/** Changed only by explicit seek/reset/live-mode transitions, clearing highlight trails. */
 	replayEpoch?: number;
 	/** This mounted call received a real execution-start event, not a settled historical load. */
 	liveOrigin?: boolean;
@@ -1608,7 +1548,6 @@ export interface TspPropsByKind {
 	meter: TspMeterProps;
 	effort: TspEffortProps;
 	shell: TspShellProps;
-	el: TspElProps;
 }
 
 /**
@@ -1620,239 +1559,15 @@ export type TspProps<K extends TspKind = TspKind> = [K] extends ["chart"]
 	? TspChartProps & Omit<TspCommonProps, "min" | "max">
 	: TspPropsByKind[K] & TspCommonProps;
 
-/**
- * A node tree carried inside a prop (a {@link TspCommonProps.hovercard}): a
- * wire node without ids, mounted by the terminal on demand. `key` is ignored.
- */
+/** A component tree carried inside a prop (a {@link TspCommonProps.hovercard}). */
 export type TspPropNode = {
 	[K in TspKind]: { k: K; p?: TspProps<K>; c?: readonly TspPropNode[]; key?: string };
 }[TspKind];
 
-/** Kinds whose primary text the `text` and `splice` ops address (the `text` prop). */
+/** Kinds whose primary text the component tree addresses through the `text` prop. */
 export const TSP_TEXT_KINDS = ["text", "md", "code", "ansi", "math", "editor", "input", "shimmer", "doc"] as const;
 
-/** A node on the wire. */
-export type TspNode = {
-	[K in TspKind]: { id: string; k: K; p?: TspProps<K>; c?: readonly TspNode[] };
-}[TspKind];
-
-/** Fixed ids of a surface's three regions. */
-export const TSP_REGION_IDS = { main: "main", dock: "dock", layer: "layer" } as const;
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Ops and messages
-// ═══════════════════════════════════════════════════════════════════════════
-
-export type TspOp =
-	| readonly [op: "add", id: string, parent: string, before: string | null, node: TspNode]
-	| readonly [op: "set", id: string, props: Readonly<Record<string, unknown>>]
-	| readonly [op: "text", id: string, mode: "append" | "replace", text: string]
-	| readonly [op: "splice", id: string, at: number, del: number, text: string]
-	| readonly [op: "move", id: string, parent: string, before: string | null]
-	| readonly [op: "del", id: string]
-	| readonly [op: "settle", id: string]
-	| readonly [op: "focus", id: string | null]
-	| readonly [op: "reveal", id: string, where: "start" | "end" | "nearest"]
-	| readonly [op: "scroll", id: string, by: TspScrollBy]
-	| readonly [op: "suspend"]
-	| readonly [op: "resume"];
-
 /**
- * How far a `scroll` op moves the scroller holding a node: a line, a
- * viewport less a line, or to an end (`end` makes a following `ansi` block
- * follow again). Sent only when `hello.features` lists `scroll`.
+ * How far a semantic scroll request moves its viewport: a line, a page, or an end.
  */
 export type TspScrollBy = "line-up" | "line-down" | "page-up" | "page-down" | "start" | "end";
-
-/** Verb `f`: an atomic batch of ops for one surface. */
-export interface TspFrame {
-	/** Surface id. */
-	sf: string;
-	/** Monotonic per-surface sequence number. */
-	s: number;
-	ops: readonly TspOp[];
-}
-
-/** Verb `o`: open (or adopt) a surface. */
-export interface TspOpen {
-	id: string;
-	mode: "inline" | "screen";
-	title?: string;
-	role?: string;
-	adopt?: boolean;
-	/** A `screen` surface Tern draws in place of the live inline one (terminal feature `inline`). */
-	inline?: boolean;
-}
-
-/** Verb `x`: close a surface. */
-export interface TspClose {
-	id: string;
-	/** Keep `main` in scrollback (true) or remove the surface (false). */
-	keep: boolean;
-}
-
-/** Verb `q`. */
-export type TspQuery =
-	| { q: "hello"; v: readonly number[]; app: string; ver?: string; features?: readonly string[] }
-	| { q: "blobs"; ids: readonly string[] }
-	/**
-	 * Live audio (`live-audio` in both `hello.features`): `live-offer` binds the omp-generated media
-	 * connection token `call` to an `audio-endpoints` viewer, its owner, and returns that viewer's SDP
-	 * offer; the other queries for `call` go to the same owner.
-	 */
-	| { q: "live-offer"; call: string; endpoint: string }
-	| { q: "live-answer"; call: string; sdp: string }
-	| { q: "live-mute"; call: string; muted: boolean }
-	| { q: "live-close"; call: string };
-
-/** A remote viewer that can host a pane's live audio (`audio-endpoints`). */
-export interface TspAudioEndpoint {
-	/** The daemon's stable token for the viewer connection. */
-	id: string;
-	/** Human label, e.g. `can@macbook`. */
-	label: string;
-}
-
-/** Verb `r`. */
-export type TspReply =
-	| {
-			r: "hello";
-			v: number;
-			term: string;
-			ver?: string;
-			kinds: readonly string[];
-			features?: readonly string[];
-			apc?: number;
-			credits?: number;
-			cols?: number;
-			cell?: { w: number; h: number };
-			dark?: boolean;
-			reduceMotion?: boolean;
-			/** The user's system reads a 12-hour clock (`false`: 24-hour); absent from older terminals. */
-			hour12?: boolean;
-	  }
-	| { r: "blobs"; have: readonly string[] }
-	/** The owner viewer's SDP offer, or why there is none (the endpoint is gone). */
-	| { r: "live-offer"; call: string; sdp?: string; error?: string }
-	| { r: "live-answer"; call: string; error?: string }
-	| { r: "live-mute"; call: string; error?: string }
-	/** Always replies, even when the owner is gone. */
-	| { r: "live-close"; call: string };
-
-/**
- * An encoded picture a terminal hands back (an annotated `image`): standard base64 `data` of a
- * `mime` image, `w`×`h` pixels.
- */
-export interface TspPicture {
-	mime: "image/png" | "image/jpeg";
-	data: string;
-	w: number;
-	h: number;
-}
-
-/** Verb `e`: terminal → program events. */
-export type TspEvent =
-	| { ev: "ack"; sf: string; s: number }
-	| { ev: "resize"; sf?: string; cols: number; cell?: { w: number; h: number }; visible?: boolean }
-	| { ev: "theme"; dark: boolean }
-	| { ev: "motion"; reduce: boolean }
-	/** The terminal's features changed (a setting: Tern's Agents tray drops `tray`); the list replaces `hello.features`. */
-	| { ev: "features"; features: readonly string[] }
-	| { ev: "visible"; sf?: string; visible: boolean }
-	/** The window reads and shows this pane's checkout (branch, changes, pull request) itself: show them from `shown` and read none of it yourself while `true`. */
-	| { ev: "checkout"; sf?: string; shown: boolean }
-	/**
-	 * The remote viewers showing the pane that can host live audio (local windows share the host's
-	 * devices and are not listed); `active` is the remote viewer whose user last typed into the pane.
-	 * Sent after the `hello` handshake and on every change.
-	 */
-	| { ev: "audio-endpoints"; endpoints: readonly TspAudioEndpoint[]; active?: string }
-	/** The owner viewer's microphone and speaker RMS levels in [0, 1], at most 20 Hz. */
-	| { ev: "live-levels"; call: string; input: number; output: number }
-	/** The owner's media ended: its peer failed, the viewer disconnected, or it closed. A tab or window switch keeps the call. */
-	| { ev: "live-ended"; call: string; error?: string }
-	| { ev: "toggle"; sf: string; id: string; key?: string; collapsed: boolean }
-	/** Menu opening/closing; a toggle of a named sub-item also reports its id. */
-	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
-	| { ev: "select"; sf: string; id: string; item: string }
-	| { ev: "activate"; sf: string; id: string; item: string }
-	/** A windowed picker's placeholder rows `from … to - 1` (whole-list indices) came into sight. */
-	| { ev: "range"; sf: string; id: string; from: number; to: number }
-	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
-	| {
-			ev: "action";
-			sf: string;
-			id: string;
-			act: string;
-			value?: string;
-			mods?: readonly string[];
-			checked?: boolean;
-	  }
-	/** A typed value changed by pointer (prefs rows, picker toggles); `null` resets to the default. */
-	| {
-			ev: "change";
-			sf: string;
-			id: string;
-			item: string;
-			value: boolean | number | string | readonly string[] | null;
-	  }
-	/**
-	 * The user finished annotating `image` node `id` (one whose `actions.click` is `"annotate"`; sent only
-	 * on Done, only when `hello` lists `"annotate"`): `value` is the annotated picture, at its new size (a crop
-	 * makes it smaller).
-	 */
-	| { ev: "change"; sf: string; id: string; value: TspPicture }
-	/** An edited pasted-text attachment chip (`omp.composer.chip` `kind="paste"`): `value` replaces its text. */
-	| { ev: "change"; sf: string; id: string; value: string }
-	/** The user edited a `doc` (~300 ms after typing pauses, and when editing ends): `text` is its full new source. */
-	| { ev: "change"; sf: string; id: string; text: string }
-	/**
-	 * A comment on a `doc`: a new one on `quote` (`at` its UTF-16 offset in the source the user saw), or the
-	 * edited `note` of existing comment `comment`.
-	 */
-	| { ev: "comment"; sf: string; id: string; quote: string; at: number; note: string }
-	| { ev: "comment"; sf: string; id: string; comment: string; note: string }
-	/** Comment `comment` of a `doc` deleted. */
-	| { ev: "uncomment"; sf: string; id: string; comment: string }
-	/** In-place editing of a `doc` started (`on`) or ended. */
-	| { ev: "editing"; sf: string; id: string; on: boolean }
-	/**
-	 * An edit over the terminal's selection in an `editor`/`input` node: replace
-	 * `[from, to)` with `text`, caret to `cursor` (UTF-16 offsets; `len` is the
-	 * text length the terminal saw, a mismatch makes the edit stale).
-	 */
-	| { ev: "edit"; sf: string; id: string; from: number; to: number; text: string; cursor: number; len: number }
-	/**
-	 * Undo the last change to the text of `editor`/`input` node `id` through the
-	 * program's own undo history (an applied `edit` is one unit, as typing is); a
-	 * no-op when there is nothing to undo. Sent only when `hello` lists `"undo"`.
-	 */
-	| { ev: "undo"; sf: string; id: string }
-	/**
-	 * Submit `text` as one prompt through the addressed composer's ordinary
-	 * submission path, without paste or keyboard simulation. Sent only when
-	 * the program's `hello.features` includes `"send"` and `sf`/`id` identify
-	 * a live editable composer whose `sendable` is exactly true. Writable text
-	 * or keyboard focus alone does not imply submission readiness. Blank text is
-	 * a no-op; an existing draft is retained for local recall, not appended to
-	 * the supplied prompt.
-	 */
-	| { ev: "send"; sf: string; id: string; text: string }
-	/**
-	 * Key `key` (its name exactly as `editor`/`input` node `id`'s `hold` lists it) has been held
-	 * 300 ms with no other key pressed (`on`), or that hold ended: the key came up, another key went
-	 * down (this is written ahead of that key), the field lost the keys, or the window went to the
-	 * background. Exactly one `on: false` follows every `on: true`. What the press typed already
-	 * reached the program; it takes that back itself if a hold should not type. Sent only when
-	 * `hello` lists `"hold"`.
-	 */
-	| { ev: "hold"; sf: string; id: string; key: string; on: boolean }
-	/**
-	 * The user clicked into node `id` (an `editor`/`input` without the focus, or
-	 * a `prefs` sheet while the focus is outside it): the program moves its
-	 * keyboard focus there, or ignores it (a modal overlay keeps the keys).
-	 */
-	| { ev: "focus"; sf: string; id: string }
-	| { ev: "error"; sf?: string; s?: number; op?: number; msg: string }
-	/** A lost surface, or (scoped to `sf`) settled main children dropped under the retention budget. */
-	| { ev: "gone"; sf?: string; ids: readonly string[] };

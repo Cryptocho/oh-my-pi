@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/** A tree row's text as Tern is sent it: one line, each line break of the entry a space (a blank line: two). */
+/** The tree picker's label: one line, each entry line break a space (a blank line: two). */
 import { expect, test } from "bun:test";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
 import { TreeSelector, type TreeSelectorNode } from "../../../../src/ui/overlays/pickers/tree-selector";

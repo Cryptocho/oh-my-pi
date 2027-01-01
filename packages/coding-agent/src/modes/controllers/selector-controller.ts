@@ -40,7 +40,6 @@ import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
 import type { ModelSpeed } from "../../config/service-tier";
-import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
 import { settings } from "../../config/settings";
 import { createSettingsHost } from "../../config/settings-ui";
 import type {
@@ -144,12 +143,6 @@ import { ModelHub, type ModelHubProps } from "../../ui/overlays/pickers/model-hu
 import type { ModelHubState } from "../../ui/overlays/pickers/model-hub-state";
 import { ModelPicker, type ModelPickerProps, prewarmModelPicker } from "../../ui/overlays/pickers/model-picker";
 import { type OAuthAuthState, OAuthSelector } from "../../ui/overlays/pickers/oauth-selector";
-import {
-	PICTURE_EXTENSIONS,
-	PictureBrowser,
-	ProviderIconSheet,
-} from "../../ui/overlays/pickers/provider-icon-selector";
-import { chooseFile } from "../../utils/file-dialog";
 import { ResetUsageSelector } from "../../ui/overlays/pickers/reset-usage-selector";
 import { hasRewindPoint, RewindSelector } from "../../ui/overlays/pickers/rewind-selector";
 import { SessionAccountSelector } from "../../ui/overlays/pickers/session-account-selector";
@@ -163,7 +156,6 @@ import { TreeSelector } from "../../ui/overlays/pickers/tree-selector";
 import { closeAction, pickerAction, SelectSheet } from "../../ui/overlays/pickers/select-sheet";
 import { SettingsWindow, type StatusLinePreview } from "../../ui/overlays/settings/settings";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell/overlays";
-import { StatusBarPreview } from "../../ui/status/composer-facts";
 import type { StatusLineSettings } from "../view-model/status-line/types";
 import { isDebugTool } from "../../debug/menu";
 import {
@@ -173,7 +165,6 @@ import {
 	layerContent,
 	layerDock,
 	outcomeLinesView,
-	REWIND_PAGE,
 	successText,
 	transcriptFocus,
 	usageDashboardView,
@@ -322,9 +313,8 @@ export function focusActiveEditorArea(ctx: InteractiveModeContext): void {
 export class SelectorController {
 	/**
 	 * Each single-instance menu from the moment it is requested until it closes,
-	 * so a repeat request (typed or clicked while the first is still loading,
-	 * or from a composer that stays reachable, as in Tern's native view)
-	 * focuses it instead of stacking another menu on top.
+	 * so a repeat request while the first is still loading or open focuses it
+	 * instead of stacking another menu on top.
 	 */
 	#openMenus = new Map<MenuKind, OpenMenu>();
 	/** The open agent hub's handle (deep links into the open hub). */
@@ -341,11 +331,10 @@ export class SelectorController {
 	 * whatever `tui.mouse` says for the session underneath.
 	 */
 	#showScreen(view: () => JSXNode, options: OverlayOptions = {}): OverlayHandle {
-		// Tern draws a menu as a sheet beside or over the session, which hides it only when modal.
 		return this.ctx.shell.overlays.show(view, {
 			...options,
 			mouse: "any",
-			blockUnderlyingFocus: !this.ctx.shell.native(),
+			blockUnderlyingFocus: true,
 		});
 	}
 
@@ -362,11 +351,9 @@ export class SelectorController {
 		view: () => JSXNode,
 		options: { focus?: (screen: UiNode) => UiNode; onKey?: (key: KeyEvent) => boolean; onClose?: () => void } = {},
 	): OverlayHandle {
-		// Tern docks a prefs sheet beside the session when it is a direct layer child.
-		const sheet = kind === "settings" && this.ctx.shell.host?.feature("aside");
-		const handle = this.#showScreen(sheet ? view : () => fullscreenMenuView(kind, view(), options.onKey), {
+		const handle = this.#showScreen(() => fullscreenMenuView(kind, view(), options.onKey), {
 			focus: root => {
-				const screen = sheet ? root : layerContent(root);
+				const screen = layerContent(root);
 				menu.focus = options.onKey ? root : (options.focus?.(screen) ?? screen);
 				return menu.focus;
 			},
@@ -454,9 +441,8 @@ export class SelectorController {
 	 * Show a picker in the composer's place until it calls `done`; the composer
 	 * and its focus come back then. Keys go to the screen's first picker.
 	 *
-	 * A picker is a menu the user opened, not a question waiting on an answer: once the composer takes
-	 * the keys back (in Tern, a click on its row folded under the picker) the picker closes, as a menu
-	 * does on a click outside it, instead of staying open where Esc no longer reaches it.
+	 * A picker is a menu the user opened, not a question waiting on an answer: once focus returns to
+	 * the composer, the picker closes instead of staying open where Esc no longer reaches it.
 	 */
 	#showInEditorArea(build: (done: () => void) => JSXNode, focus: OverlayOptions["focus"] = pickerFocus): void {
 		const done = (): void => handle.close();
@@ -496,7 +482,7 @@ export class SelectorController {
 	 */
 	#openHistoryPicker(slow: boolean, open: () => void): Promise<void> {
 		if (this.#historyPickerOpening) return this.#historyPickerOpening;
-		if (!slow || this.ctx.shell.native()) {
+		if (!slow) {
 			open();
 			return Promise.resolve();
 		}
@@ -549,7 +535,6 @@ export class SelectorController {
 								},
 								onStatusLinePreview: preview => this.ctx.statusLine.previewSettings(statusLinePreview(preview)),
 								getStatusLinePreview: () => this.#statusLinePreviewSpans(),
-								describeStatusLinePreview: () => this.#statusLinePreviewView(),
 								onCancel: () => menu.handle?.close(),
 							},
 						}),
@@ -571,11 +556,6 @@ export class SelectorController {
 	#statusLinePreviewSpans(): readonly TspSpan[] {
 		const row = this.ctx.statusLinePreviewRow(untrack(this.ctx.shell.size).columns);
 		return row ? [{ t: row }] : [];
-	}
-
-	/** The status line with the preview settings, as a bar of its own. */
-	#statusLinePreviewView(): JSXNode {
-		return StatusBarPreview({ settings: this.ctx.statusLine.settings, facts: this.ctx.statusLine.facts });
 	}
 
 	/**
@@ -646,10 +626,7 @@ export class SelectorController {
 		});
 		// Keep focus on the stable layer when the dashboard rebuilds its body.
 		menu.handle = this.#showScreen(
-			() =>
-				usageDashboardView(this.ctx.shell.native(), UsageDashboard({ model: dashboard }), key =>
-					dashboard.key(key.id),
-				),
+			() => usageDashboardView(UsageDashboard({ model: dashboard }), key => dashboard.key(key.id)),
 			{
 				onClose: () => {
 					this.#releaseMenu(kind, menu);
@@ -1266,9 +1243,7 @@ export class SelectorController {
 					options,
 					terminalRows: () => size().rows,
 				});
-				// Tern's picker is the sheet: its composer anchor is measured from the layer.
-				// Only the terminal renderer needs a bottom overlay to place the rows.
-				return this.ctx.shell.native() ? picker : bottomSheetView(menuKind, picker);
+				return bottomSheetView(menuKind, picker);
 			},
 			{
 				focus: root => {
@@ -1506,7 +1481,6 @@ export class SelectorController {
 				void this.#loginThenReopenModelHub(providerId);
 			},
 			onManageAccess: url => openPath(url),
-			onPickProviderIcon: providerId => this.#showProviderIconSelector(providerId),
 			onCatalogRefreshed: async () => {
 				await this.ctx.session.refreshScopedModels();
 				return this.ctx.session.scopedModels;
@@ -1614,56 +1588,6 @@ export class SelectorController {
 		);
 	}
 
-	/**
-	 * The icon sheet over the model hub (Tern): saves the pick to models.yml as
-	 * `providerIcons.<id>`; every picker shows the new mark at once.
-	 */
-	#showProviderIconSelector(providerId: string): void {
-		const registry = this.ctx.session.modelRegistry;
-		const configPath = registry.modelsConfigPath();
-		const handle = this.ctx.shell.overlays.show(() =>
-			ProviderIconSheet({
-				providerId,
-				current: configuredProviderIconValue(providerId),
-				choosePicture: () => this.#choosePicture(),
-				onSave: choice => {
-					handle.close();
-					const name = providerDisplayName(providerId);
-					saveProviderIcon(configPath, providerId, choice).then(
-						() =>
-							this.ctx.showStatus(
-								choice.kind === "default" ? `${name} icon reset` : `${name} icon saved`,
-								feedback.state,
-							),
-						error => this.ctx.showError(`Could not set the ${name} icon: ${errorMessage(error)}`),
-					);
-				},
-				onCancel: () => handle.close(),
-			}),
-		);
-	}
-
-	/** A picture file from the desktop's dialog, else (over SSH, no display) from the in-terminal browser. */
-	async #choosePicture(): Promise<string | undefined> {
-		const dialog = await chooseFile({ title: "Choose a picture", label: "Pictures", extensions: PICTURE_EXTENSIONS });
-		if (dialog.kind === "picked") return dialog.path;
-		if (dialog.kind === "cancelled") return undefined;
-		const { promise, resolve } = Promise.withResolvers<string | undefined>();
-		const handle = this.ctx.shell.overlays.show(
-			() =>
-				PictureBrowser({
-					cwd: this.ctx.sessionManager.getCwd(),
-					onPick: file => {
-						resolve(file);
-						handle.close();
-					},
-					onCancel: () => handle.close(),
-				}),
-			{ focus: pickerFocus, onClose: () => resolve(undefined) },
-		);
-		return promise;
-	}
-
 	/** /login round-trip for a locked provider; reopen the hub on that provider only after a successful login. */
 	async #loginThenReopenModelHub(providerId: string): Promise<void> {
 		const succeeded = await this.#handleOAuthLogin(providerId);
@@ -1690,10 +1614,7 @@ export class SelectorController {
 			const done = () => {
 				overlay?.close();
 			};
-			// Fullscreen alternate-screen overlay: the replica draws over the live
-			// transcript, and the normal screen stays untouched until the rewind
-			// itself rewrites it.
-			const native = this.ctx.shell.native();
+			// The normal screen stays untouched until the rewind itself rewrites it.
 			const overlay = this.#showScreen(
 				() =>
 					fullscreenMenuView(
@@ -1702,24 +1623,17 @@ export class SelectorController {
 							entries,
 							jobResults: jobResults(sessionManager.getEntries()),
 							siblingPaths: entryId => siblingBranchPaths(branchIndex(), entryId),
-							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
 								(leavesUnder ??= sessionLeafCounts(forest, sessionManager.getLeafId())).get(entryId) ?? 1,
 							...options,
 							terminalRows: () => this.ctx.shell.size().rows,
-							...(native
-								? { replica: (turns, clipped) => this.ctx.createTranscriptReplica(turns, clipped) }
-								: {}),
-							onSelect: (entryId, part) =>
+							onSelect: entryId =>
 								void this.#rewindTo(entryId, {
 									done,
 									reopen: () => void this.showUserMessageSelector({ startAt: entryId }),
-									part,
 								}),
 							onCancel: done,
 						}),
-						undefined,
-						REWIND_PAGE,
 					),
 				{ focus: layerDock },
 			);
@@ -1784,7 +1698,6 @@ export class SelectorController {
 			isAuthorized?: () => boolean;
 			onResult?: (applied: boolean) => void;
 			turn?: "edit" | "retry";
-			part?: number;
 			/** No unsaved-preset warning: the move is the feedback (an Esc restore). */
 			silent?: boolean;
 			/** Keep what the user typed since Enter behind the restored prompt instead of replacing it. */
@@ -1855,7 +1768,7 @@ export class SelectorController {
 			const isAskResult =
 				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask";
 			const realLeafId = this.ctx.sessionManager.getLeafId();
-			if (entryId === realLeafId && !isUserTarget && !isAskResult && options.part === undefined) {
+			if (entryId === realLeafId && !isUserTarget && !isAskResult) {
 				done();
 				this.ctx.showStatus("Already at this point");
 				return;
@@ -1894,8 +1807,7 @@ export class SelectorController {
 			}
 
 			// A cut copy lands on a new entry: the transcript is drawn again, not truncated in place.
-			const treeRewind =
-				turn || options.part !== undefined ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
+			const treeRewind = turn ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
 			if (summarize) {
 				// The summary runs under the composer, where the interrupt key aborts it.
 				done();
@@ -1916,7 +1828,6 @@ export class SelectorController {
 				customInstructions,
 				allowAskReopen: true,
 				requireIdle: true,
-				keepPart: options.part,
 				isAuthorized: options.isAuthorized,
 			});
 			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
@@ -2366,9 +2277,7 @@ export class SelectorController {
 						sessions,
 						locked,
 						terminalRows: () => this.ctx.shell.size().rows,
-						showOverlay: (view, options) => this.ctx.shell.overlays.show(view, options),
 						fillHeight: true,
-						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 						onSelect: session => {
 							if (locked.peek()) return;
 							locked.set(true);
@@ -2960,7 +2869,7 @@ export class SelectorController {
 		const { DebugSelector } = await import("../../debug");
 		this.#showInEditorArea(
 			done => DebugSelector({ host: this.ctx, onDone: done }),
-			// The hook card's `list` in Tern, the sheet's `picker` on terminal rows.
+			// Debug tools expose their options as a list.
 			root => firstOfKind(root, "list", "picker"),
 		);
 	}
@@ -3044,7 +2953,6 @@ export class SelectorController {
 					onHubClose: done,
 					initialEntryId: entryId,
 					actions: transcriptActions,
-					hour12: this.ctx.shell.hour12,
 					inspectShell: source => presentShellInspector(this.ctx.shell, source),
 					obfuscator: () => {
 						const session = AgentRegistry.global().get(agentId)?.session;

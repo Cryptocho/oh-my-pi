@@ -15,7 +15,7 @@ import type {
 	Realm,
 } from "puppeteer-core";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
-import { splitKeyCombo, ternKey } from "./tern/keys";
+import { splitKeyCombo, browserKeyInfo } from "./webkit/keys";
 import { devtoolsFrameId } from "./frames";
 import { untilAbortedOrReleased } from "./op-timeouts";
 import { CANCELLED_RELEASE_POINT, OVERLAY_HOST_TAG } from "./relay/protocol";
@@ -2519,7 +2519,7 @@ export function releaseButtonOffPage(page: Page, options: MouseButtonOptions): v
 /**
  * macOS runs editing shortcuts as app-menu commands a CDP key event never reaches, so the key-down
  * names Chrome's editor command instead; elsewhere the plain key event already edits.
- * Keyed by the sorted Tern modifiers and the lower-cased letter.
+ * Keyed by the sorted native modifiers and the lower-cased letter.
  */
 const EDITING_COMMANDS: Readonly<Record<string, string>> =
 	process.platform === "darwin"
@@ -2539,12 +2539,14 @@ function editingCommand(keys: readonly string[]): string | undefined {
 	if (keys.length < 2 || !/^(?:Key[A-Z]|[A-Za-z])$/.test(key)) return undefined;
 	const modifiers = new Set<string>();
 	for (const name of keys.slice(0, -1)) {
-		// ternKey throws on names Tern cannot type; only modifiers can select a command.
-		const modifier = /^(?:Shift|Control|Alt|Meta)(?:Left|Right)?$/.test(name) ? ternKey(name).modifier : undefined;
+		// The native key mapper rejects unsupported names; only modifiers can select a command.
+		const modifier = /^(?:Shift|Control|Alt|Meta)(?:Left|Right)?$/.test(name)
+			? browserKeyInfo(name).modifier
+			: undefined;
 		if (!modifier) return undefined;
 		modifiers.add(modifier);
 	}
-	return EDITING_COMMANDS[`${[...modifiers].sort().join("+")}+${ternKey(key).key.toLowerCase()}`];
+	return EDITING_COMMANDS[`${[...modifiers].sort().join("+")}+${browserKeyInfo(key).key.toLowerCase()}`];
 }
 
 /**

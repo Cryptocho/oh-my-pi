@@ -524,7 +524,6 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 							items={open.items}
 							selected={open.selected}
 							mark={typed.slice(typed.lastIndexOf("/") + 1).toLowerCase()}
-							caret="input"
 							maxLines={10}
 							term={{ columns: [32, 32] }}
 							onPick={acceptCompletion}

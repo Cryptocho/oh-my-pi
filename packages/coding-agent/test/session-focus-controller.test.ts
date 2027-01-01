@@ -4,6 +4,8 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { rememberBuiltinRunner } from "../src/session/agent-session-internal";
 
 type Listener = (event: AgentSessionEvent) => Promise<void> | void;
 type StubOptions = { isStreaming?: boolean; sessionId?: string; steering?: string[] };
@@ -58,15 +60,13 @@ function makeHarness(
 	};
 	const counts = { clearUi: 0, resetAnchors: 0, render: 0, unsubscribe: 0, asyncWait: 0 };
 	let extensionListener: (() => void) | undefined;
-	Object.assign(main.session, {
-		extensionRunner: {
-			emit: async (event: unknown) => {
-				log.extension.push(event);
-				extensionListener?.();
-				extensionListener = undefined;
-			},
+	rememberBuiltinRunner(main.session, {
+		emit: async (event: unknown) => {
+			log.extension.push(event);
+			extensionListener?.();
+			extensionListener = undefined;
 		},
-	});
+	} as ExtensionRunner);
 
 	const ctx = {
 		session: main.session,
@@ -97,7 +97,6 @@ function makeHarness(
 		hud: {
 			status: { background: { inView: { set() {} } } },
 			jobs: { inView: { set() {} } },
-			tangents: { viewed: { set() {} } },
 		},
 		clearWorking: () => false,
 		parkView() {},

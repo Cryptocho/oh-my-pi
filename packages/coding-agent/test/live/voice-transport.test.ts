@@ -3,11 +3,10 @@ import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
-import type { LiveRoute } from "@oh-my-pi/pi-coding-agent/live/routes";
 import { VoiceTransport } from "@oh-my-pi/pi-coding-agent/live/voice-transport";
 import * as natives from "@oh-my-pi/pi-natives";
 
-const ISOLATED_ENV = ["STENCIL_API_KEY", "STENCIL_CLOUD_URL", "TERN_PANE", "TERN_PANE_SOCKET"];
+const ISOLATED_ENV = ["STENCIL_API_KEY", "STENCIL_CLOUD_URL"];
 let savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
@@ -192,7 +191,7 @@ describe("voice transport on Stencil Cloud", () => {
 });
 
 /** A controller on Stencil Cloud with `live.model` set to Grok Voice. */
-function voiceController(route?: LiveRoute) {
+function voiceController() {
 	const session = {
 		modelRegistry: { authStorage: {} },
 		model: { provider: "stencil" },
@@ -207,17 +206,12 @@ function voiceController(route?: LiveRoute) {
 	return new LiveSessionController({
 		session,
 		extractAssistantText: () => "",
-		route,
-		hostDevices: () => ({ inputs: [], outputs: [] }),
-		remoteAudio: {
-			state: () => ({ endpoints: [{ id: "phone", label: "Phone" }], active: "phone" }),
-		} as unknown as LiveSessionControllerOptions["remoteAudio"],
 		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
 	});
 }
 
 describe("live.model on Grok Voice", () => {
-	test("runs the call on the host's audio even while a remote viewer is active", async () => {
+	test("runs the call on the host's audio", async () => {
 		const audio = stubAudio();
 		const cloud = voiceCloud();
 		const controller = voiceController();
@@ -226,19 +220,9 @@ describe("live.model on Grok Voice", () => {
 			expect(controller.route?.kind).toBe("host");
 			expect(audio.opened).toBe(1);
 			expect(cloud.upgrades).toHaveLength(1);
-			await expect(controller.switchRoute({ kind: "remote", endpoint: "phone", label: "Phone" })).rejects.toThrow(
-				"live.model",
-			);
-			expect(audio.closed).toBe(0);
 		} finally {
 			await controller.stop();
 			await cloud.server.stop(true);
 		}
-	});
-
-	test("refuses a call asked for on a remote viewer", async () => {
-		stubAudio();
-		const controller = voiceController({ kind: "remote", endpoint: "phone", label: "Phone" });
-		await expect(controller.start()).rejects.toThrow("live.model");
 	});
 });

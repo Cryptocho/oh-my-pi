@@ -6,9 +6,8 @@
  * the terminal backend routes keys (to `onKey` handlers from the focused
  * node up, then the focused kind's widget); other stages run the case's
  * step for that label (UI events, model calls, clock and screen changes).
- * Every stage compares the described native tree and the painted rows at
- * each recorded width (cell by cell) unless the stage is a listed deviation
- * (`../deviations.ts`).
+ * Every stage compares the painted rows at each recorded width (cell by
+ * cell) unless the stage is a listed deviation (`../deviations.ts`).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -30,14 +29,7 @@ import { decodeMouse } from "@oh-my-pi/pi-tui/driver/input/mouse";
 import { paintNode, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { type WidgetContext, widgetFor, widgetState } from "@oh-my-pi/pi-tui/term/widgets";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	firstDiff,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, type CorpusCase, corpusEnvironment, firstDiff } from "@oh-my-pi/pi-tui/testing/corpus";
 import { captureStage, skipsAt } from "../deviations";
 
 process.env.TZ = "UTC";
@@ -219,41 +211,6 @@ function createDriver(rootOf: () => UiNode, env: StaticEnvironment, height: () =
 	return driver;
 }
 
-/**
- * The first difference between a recorded native tree and ours, ignoring
- * props ours adds (a role, a key fact the old tree left out).
- */
-export function nativeDiff(expected: unknown, actual: unknown, at = "$"): string | null {
-	if (
-		expected &&
-		actual &&
-		typeof expected === "object" &&
-		typeof actual === "object" &&
-		!Array.isArray(expected) &&
-		!Array.isArray(actual)
-	) {
-		const e = expected as Record<string, unknown>;
-		const a = actual as Record<string, unknown>;
-		const keys = new Set([...Object.keys(e), ...Object.keys(a)]);
-		for (const key of keys) {
-			// Extra props are allowed; extra structure (children, keys, kinds) is not.
-			if (!(key in e) && key === "p") continue;
-			if (at.endsWith(".p") && !(key in e)) continue;
-			const diff = nativeDiff(e[key], a[key], `${at}.${key}`);
-			if (diff) return diff;
-		}
-		return null;
-	}
-	if (Array.isArray(expected) && Array.isArray(actual) && expected.length === actual.length) {
-		for (let i = 0; i < expected.length; i++) {
-			const diff = nativeDiff(expected[i], actual[i], `${at}.${i}`);
-			if (diff) return diff;
-		}
-		return null;
-	}
-	return firstDiff(expected, actual, at);
-}
-
 /** Let promises the last step started settle. */
 export async function settle(): Promise<void> {
 	for (let i = 0; i < 5; i++) await Bun.sleep(1);
@@ -262,7 +219,6 @@ export async function settle(): Promise<void> {
 interface StageResult {
 	readonly index: number;
 	readonly label: string;
-	readonly native: string | null;
 	readonly rows: Readonly<Record<string, string | null>>;
 	readonly events: string | null;
 }
@@ -318,15 +274,12 @@ async function runCase(screen: CorpusScreen, file: string): Promise<StageResult[
 				painted[String(width)] = actual;
 				rows[String(width)] = firstCellDiff(expected, actual);
 			}
-			const described = describeTree(currentRoot(), env);
-			const native = nativeDiff(stageNative(corpusCase, index), described);
 			captureStage({
 				screen: screen.dir,
 				file: path.basename(file),
 				index,
 				label: stage.label,
 				rows: painted,
-				native: described,
 			});
 			let events: string | null = null;
 			if (mounted.events) {
@@ -334,7 +287,7 @@ async function runCase(screen: CorpusScreen, file: string): Promise<StageResult[
 				const expected = Array.isArray(note) ? note : ((note as { events?: readonly string[] })?.events ?? []);
 				events = firstDiff(expected, [...mounted.events()]);
 			}
-			results.push({ index, label: stage.label, native, rows, events });
+			results.push({ index, label: stage.label, rows, events });
 		}
 	} finally {
 		mounted.dispose?.();
@@ -362,8 +315,6 @@ export function corpusSuite(screen: CorpusScreen): void {
 				for (const result of results) {
 					const at = String(result.index);
 					const ref = { screen: screen.dir, case: caseName, index: result.index, label: result.label };
-					if (result.native && !skipsAt(ref, "native"))
-						failures.push(`[${at}] ${result.label} native: ${result.native}`);
 					if (result.events) failures.push(`[${at}] ${result.label} events: ${result.events}`);
 					for (const width in result.rows) {
 						const diff = result.rows[width];
@@ -371,11 +322,9 @@ export function corpusSuite(screen: CorpusScreen): void {
 					}
 				}
 				if (process.env.CORPUS_REPORT) {
-					const passed = results.filter(r => {
-						if (r.native) return false;
-						for (const width in r.rows) if (r.rows[width]) return false;
-						return true;
-					}).length;
+					const passed = results.filter(
+						r => !r.events && Object.values(r.rows).every(diff => diff === null),
+					).length;
 					console.log(`PARITY ${screen.dir}/${caseName} ${passed}/${results.length}`);
 					for (const r of results) {
 						const rowsAt = process.env.CORPUS_ROWS;
@@ -383,8 +332,6 @@ export function corpusSuite(screen: CorpusScreen): void {
 							console.log(
 								`  rows [${r.index}] ${r.label} @${rowsAt}: ${r.rows[rowsAt]!.replaceAll("\n", " ¶ ").slice(0, 400)}`,
 							);
-						if (process.env.CORPUS_NATIVE && r.native)
-							console.log(`  native [${r.index}] ${r.label}: ${r.native.slice(0, 300)}`);
 						const listed = skipsAt(
 							{ screen: screen.dir, case: caseName, index: r.index, label: r.label },
 							"rows",

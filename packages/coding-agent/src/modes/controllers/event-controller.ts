@@ -44,16 +44,16 @@ import {
 	followsViewportOnly,
 	isSettledJobFrame,
 	parksAsBackground,
-	readMediaPath,
 	settleWithJobFrame,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
 import type { WorkingSpec } from "../../ui/dock";
 import { formatTooltipKey } from "../../ui/keys/hints";
+import type { ReadToolDetails } from "../../tools/details/read";
+import { readLinkPath } from "../../ui/tools/read";
 import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
-	assistantShowsError,
 	assistantUsageIsBilled,
 	normalizeToolArgs,
 	splitAssistantMessageToolTimeline,
@@ -192,35 +192,6 @@ function hasNestedTodo(details: unknown): boolean {
 	return (
 		Array.isArray(details.cells) && details.cells.some(cell => isRecord(cell) && hasCommittedTodo(cell.statusEvents))
 	);
-}
-
-interface AsyncResultJob {
-	jobId?: string;
-	type?: string;
-	label?: string;
-	durationMs?: number;
-}
-
-/**
- * Toast text for an `async-result` delivery whose jobs are all background
- * task spawns, or undefined when it is anything else (other jobs keep their
- * receipts in the transcript). Native rendering only: the task call's agent nodes carry
- * the outcome, so the delivery needs no transcript block of its own; where
- * the tray draws, each agent left a receipt when it settled
- * (`omp.fleet.receipt`) and the delivery draws nothing at all.
- */
-function nativeTaskJobToast(message: { role: string; customType?: string; details?: unknown }): string | undefined {
-	if (message.role !== "custom" || message.customType !== "async-result" || !isRecord(message.details)) return;
-	const details = message.details as AsyncResultJob & {
-		jobs?: AsyncResultJob[];
-	};
-	const jobs = details.jobs && details.jobs.length > 0 ? details.jobs : [details];
-	if (!jobs.every(job => job.type === "task")) return;
-	if (jobs.length > 1) return `${jobs.length} background tasks completed`;
-	const job = jobs[0]!;
-	const name = sanitizeText(job.label ?? job.jobId ?? "task").trim() || "task";
-	const took = typeof job.durationMs === "number" ? ` · ${formatDuration(job.durationMs)}` : "";
-	return `Background task ${name} completed${took}`;
 }
 
 /** User-visible prose the reply judge sees; tool calls and hidden reasoning are never included. */
@@ -618,9 +589,7 @@ export class EventController {
 				: null,
 		);
 		this.#streamingReveal = new StreamingRevealController({
-			// A terminal that paces streamed `md` itself (Tern) gets the text as it arrives:
-			// pacing it here too is wasted work.
-			getSmoothStreaming: () => cfgDisplaySmoothStreaming.get(this.ctx.settings) && !this.ctx.shell.native(),
+			getSmoothStreaming: () => cfgDisplaySmoothStreaming.get(this.ctx.settings),
 			getHideThinkingBlock: () => this.ctx.effectiveHideThinkingBlock,
 			getProseOnlyThinking: () => this.ctx.proseOnlyThinking,
 		});
@@ -1115,12 +1084,12 @@ export class EventController {
 	#inlineReadToolImages(
 		toolCallId: string,
 		result: {
+			details?: unknown;
 			content: ReadonlyArray<{
 				type: string;
 				data?: string;
 				mimeType?: string;
 			}>;
-			details?: unknown;
 		},
 	): boolean {
 		const assistant = this.#readToolCallAssistantComponents.get(toolCallId);
@@ -1135,10 +1104,9 @@ export class EventController {
 				data: content.data,
 				mimeType: content.mimeType,
 			}));
-		const mediaPath = readMediaPath(result.details);
-		if (images.length === 0 && !mediaPath) return false;
-		assistant.setToolResultMedia(toolCallId, { images, mediaPath });
-		// A media-only result (a model, a PDF) still settles through the read group.
+		if (images.length === 0) return false;
+		const source = readLinkPath(result.details as ReadToolDetails | undefined);
+		assistant.setToolResultMedia(toolCallId, { images, ...(source ? { source } : {}) });
 		return images.length > 0 && cfgTerminalShowImages.get(settings);
 	}
 
@@ -1511,7 +1479,7 @@ export class EventController {
 	}
 
 	/**
-	 * OSC 9;4 progress (Tern's busy dot) while the program works: main's run or
+	 * OSC 9;4 progress while the program works: main's run or
 	 * auto-compaction, or a focused subagent's own.
 	 */
 	#syncTerminalProgress(): void {
@@ -1820,12 +1788,7 @@ export class EventController {
 
 	#setTerminalProgress(active: boolean): void {
 		if (active) {
-			// Tern reads the progress as the pane's busy state (its tab's live
-			// dot), so it gets it whatever the setting says. Tern's panes carry
-			// `KITTY_WINDOW_ID`, so the terminal identity says kitty there.
-			const wanted =
-				Bun.env.TERM_PROGRAM?.toLowerCase() === "tern" ||
-				(this.ctx.settings ? cfgTerminalShowProgress.get(this.ctx.settings) : undefined) === true;
+			const wanted = this.ctx.settings ? cfgTerminalShowProgress.get(this.ctx.settings) : undefined;
 			if (this.#terminalProgressActive || !wanted) return;
 			this.ctx.setTerminalProgress(true);
 			this.#terminalProgressActive = true;
@@ -1970,7 +1933,6 @@ export class EventController {
 			this.#resetReadGroup();
 			// A directly-invoked `/skill:` custom prompt starts the turn's clock.
 			this.#turnUsage.observe(event.message);
-			const taskJobToast = this.ctx.shell.native() ? nativeTaskJobToast(event.message) : undefined;
 			if (
 				event.message.role === "custom" &&
 				this.ctx.optimisticSkillMessagePending &&
@@ -1979,11 +1941,6 @@ export class EventController {
 				// The optimistic `/skill:` row painted at submit time (issue #8895):
 				// swap it for the canonical message instead of appending a duplicate.
 				this.ctx.reconcileOptimisticSkillMessage(event.message);
-			} else if (taskJobToast) {
-				// Native: the task call's `agent` nodes already settled in place
-				// (its terminal async update); the agent's receipt (with the tray), else
-				// a toast, stands in for the delivery, which draws no task job natively.
-				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast, feedback.hint);
 			} else if (
 				!this.#displaceablePollComponent ||
 				!joinNotify(this.#displaceablePollComponent, event.message, this.ctx.shell.transcript)
@@ -2997,7 +2954,6 @@ export class EventController {
 									model?.provider === event.message.provider ? model.baseUrl : undefined,
 								)
 							: event.message.errorMessage,
-						event.message,
 					);
 				}
 			}
@@ -3109,7 +3065,7 @@ export class EventController {
 		const component = this.ctx.pendingTools.get(event.toolCallId);
 		if (component) {
 			const parked = this.#backgroundCallIds.has(event.toolCallId);
-			const viewportOnly = parked && followsViewportOnly(event.toolName, this.ctx.shell.native());
+			const viewportOnly = parked && followsViewportOnly(event.toolName);
 			if (viewportOnly && this.ctx.shell.transcript.contentInHistory(component.block)) {
 				// Its content is in scrollback: later frames would rewrite rows history already holds.
 				component.seal();
@@ -3222,8 +3178,7 @@ export class EventController {
 	): void {
 		const settled = this.#settledBeforeReturn.get(event.toolCallId)?.partialResult;
 		this.#settledBeforeReturn.delete(event.toolCallId);
-		const native = this.ctx.shell.native();
-		const parks = parksAsBackground(event.toolName, event.result.details, native);
+		const parks = parksAsBackground(event.toolName, event.result.details);
 		if (parks && settled) {
 			// The job finished before the call returned: its settled frame, not the
 			// `running` start result, is the card's final state.
@@ -3232,12 +3187,11 @@ export class EventController {
 			return;
 		}
 		// A viewport-only card draws its frames as static results, so its rows can retire as shown.
-		const partial = parks && !followsViewportOnly(event.toolName, native);
+		const partial = parks && !followsViewportOnly(event.toolName);
 		component.updateResult({ ...event.result, isError: event.isError }, partial, event.toolCallId);
 		if (parks) {
 			component.parkAsBackground();
-			// The call returned: its card is final for the transcript (a native terminal still
-			// repaints it with the job's frames; a plain one retires it as it stands).
+			// The call returned: its card is final for the transcript.
 			this.ctx.shell.transcript.settle(component.block);
 			this.#backgroundCallIds.add(event.toolCallId);
 		} else {
@@ -3900,7 +3854,7 @@ export class EventController {
 				const terminalError = this.#restorePinnedErrorInline
 					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
 					: (pinnedError ?? event.finalError);
-				if (terminalError && pinned) this.#pinError(terminalError, pinned.message);
+				if (terminalError && pinned) this.#pinError(terminalError);
 				this.#restorePinnedErrorInline = true;
 			} else {
 				this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
@@ -3911,12 +3865,9 @@ export class EventController {
 
 	/**
 	 * Pins `text`, `message`'s turn-ending error, over the composer, where it outlives the
-	 * transcript's scroll. Not in Tern when the reply shows the error itself: Tern draws that copy
-	 * (its card, with Retry, Copy error and Switch model) where a terminal hides it while pinned,
-	 * so a banner would repeat it.
+	 * transcript's scroll.
 	 */
-	#pinError(text: string, message: AssistantMessage): void {
-		if (this.ctx.shell.native() && assistantShowsError(message)) return;
+	#pinError(text: string): void {
 		this.ctx.showPinnedError(text);
 	}
 

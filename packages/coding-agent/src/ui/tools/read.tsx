@@ -12,7 +12,7 @@
  * Terminal look: `read` (`src/ui/styles/tools/read.ts`), fed by {@link ReadTerm}.
  */
 import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
-import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import { type ReadToolDetails, readSelectorRangeStart, splitPathAndSel } from "../../tools/details/read";
@@ -27,7 +27,7 @@ import type { ToolActivity, ToolHead, ToolPresenter, ToolResult, ToolView, ToolV
 import { resultText } from "./default";
 import { fileHref, pendingLinkPath } from "./file-common";
 import { READ_IMAGE_ROLE } from "../transcript/image-links";
-import { ImageNode, InlineMedia } from "../transcript/messages/image";
+import { ImageNode } from "../transcript/messages/image";
 import { isReadableUrlPath, readUrlPresenter } from "./read-url";
 import { registerToolPresenter } from "./registry";
 import { StatsFoot } from "./search-common";
@@ -350,7 +350,7 @@ function readActivity(args: ReadArgs): ToolActivity {
 	return { label: "Read", detail: sanitizeText(shortenPath(rawPath)) };
 }
 
-/** The `image` node of a read image (decoded only when no native media node shows it). */
+/** The `image` node of a read image. */
 function readPicture(image: { readonly data: string; readonly mimeType: string }, alt: string): JSXNode {
 	return ImageNode({ image, alt, role: READ_IMAGE_ROLE });
 }
@@ -411,8 +411,6 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 	const content = details?.displayContent?.text ?? stripOutputNotice(resultText(result), details?.meta);
 	const split = splitTarget(rawPath);
 	const warnings = readWarnings(details);
-	const mediaPath = details?.mediaPath;
-	const media = mediaPath && nativeSupports("media") ? <InlineMedia nodeKey="media" path={mediaPath} /> : undefined;
 	const image = result.content.find(
 		block => block.type === "image" && typeof (block as { data?: unknown }).data === "string",
 	) as { data: string; mimeType: string } | undefined;
@@ -423,7 +421,7 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 			...(suffix ? { tone: "warning" as const } : {}),
 			inline: true,
 			body: [
-				media ?? readPicture(image, shortenPath(suffix?.to ?? split.path) || "image"),
+				readPicture(image, shortenPath(suffix?.to ?? split.path) || "image"),
 				detail.length > 0 && <ansi text={detail} />,
 				foot,
 			],
@@ -445,7 +443,6 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 		head,
 		inline: true,
 		body: [
-			media,
 			markdown ? (
 				<md text={content} />
 			) : (

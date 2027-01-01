@@ -1,48 +1,25 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** Layers and blocks the selector controller mounts around its screens. */
-import type { JSXNode, KeyEvent, PageProps, UiNode } from "@oh-my-pi/pi-tui";
+import type { JSXNode, KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../ui/styles/apps/screen/look";
 
-/** A page Tern styles as the session it belongs to. */
-export const SESSION_PAGE: PageProps = {};
-
 /**
  * A fullscreen menu (model hub, agent hub, dashboards): the screen fills the
- * terminal's alternate screen. Tern draws a picker or prefs screen as the
- * sheet it is, and any other as a page of its own.
+ * terminal's alternate screen.
  * `onKey` takes the keys on the layer itself, for screens that rebuild their root.
- * `page` names a page with a surface role or a dock of its own.
  */
-export function fullscreenMenuView(
-	key: string,
-	content: JSXNode,
-	onKey?: (key: KeyEvent) => boolean,
-	page: PageProps = SESSION_PAGE,
-): JSXNode {
+export function fullscreenMenuView(key: string, content: JSXNode, onKey?: (key: KeyEvent) => boolean): JSXNode {
 	return (
-		<overlay key={key} size="full" role="omp.app.screen" page={page} onKey={onKey}>
+		<overlay key={key} size="full" role="omp.app.screen" onKey={onKey}>
 			{content}
 		</overlay>
 	);
 }
 
-/** Tern supplies the gauge, padded scrolling body and sticky action bar for the Usage sheet. */
-export function usageDashboardView(native: boolean, content: JSXNode, onKey: (key: KeyEvent) => boolean): JSXNode {
-	if (!native) return fullscreenMenuView("usage-dashboard", content, onKey);
-	return (
-		<overlay
-			key="usage-dashboard"
-			role="omp.overlay.usage"
-			anchor="center"
-			size="lg"
-			modal
-			head="Usage"
-			onKey={onKey}
-		>
-			{content}
-		</overlay>
-	);
+/** The Usage dashboard on the alternate screen. */
+export function usageDashboardView(content: JSXNode, onKey: (key: KeyEvent) => boolean): JSXNode {
+	return fullscreenMenuView("usage-dashboard", content, onKey);
 }
 
 /** A sheet across the foot of the screen over the transcript (the session model picker). */
@@ -100,9 +77,6 @@ export function transcriptFocus(root: UiNode): UiNode {
 	const editor = firstOfKind(root, "editor");
 	return editor === root ? layerContent(root) : editor;
 }
-
-/** Tern's rewind page: the replayed turns are its `main`; the bar (the last child) docks under them. */
-export const REWIND_PAGE: PageProps = { role: "omp.rewind", dock: 1 };
 
 /** The bar a page layer docks (its last child), else the layer. */
 export function layerDock(root: UiNode): UiNode {

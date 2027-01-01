@@ -2,9 +2,8 @@
  * Corpus checks for `tools/<name>` screens painted by the `omp.tool.*` looks.
  *
  * A case records one renderer hook (call or result) driven through display
- * steps. Each stage is replayed as a {@link ToolViewState}; the presenter's
- * view is described as the corpus `toolview` node, and the `tool` node the
- * transcript block builds for it ({@link toolNodeProps}) is painted with the
+ * steps. Each stage is replayed as a {@link ToolViewState}; the `tool` node
+ * the transcript block builds ({@link toolNodeProps}) is painted with the
  * tool's look (no transcript margins) and compared cell by cell.
  */
 import * as fs from "node:fs";
@@ -20,15 +19,7 @@ import {
 	type StaticEnvironment,
 } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
-import {
-	CORPUS_DIR,
-	CORPUS_NOW,
-	type CorpusCase,
-	corpusEnvironment,
-	describeTree,
-	firstDiff,
-	stageNative,
-} from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_DIR, CORPUS_NOW, type CorpusCase, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { TspCardStatus } from "@oh-my-pi/pi-wire";
 import { paintToolLook } from "../../../src/ui/styles/tools/block";
 import "../../../src/ui/styles/tools";
@@ -204,50 +195,6 @@ export function presentStage(screen: ToolScreen, corpusCase: CorpusCase, stage: 
 	return screen.presenter.call?.(args, stage.state);
 }
 
-function clean(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(clean);
-	if (value && typeof value === "object") {
-		const out: Record<string, unknown> = {};
-		for (const key of Object.keys(value).sort()) {
-			const v = (value as Record<string, unknown>)[key];
-			if (v === undefined || typeof v === "function") continue;
-			out[key] = clean(v);
-		}
-		return out;
-	}
-	return value;
-}
-
-/** The `toolview` description of a view, as the corpus recorded it. */
-export function describeToolview(
-	screen: ToolScreen,
-	corpusCase: CorpusCase,
-	stage: ToolStage,
-	view: ToolView | undefined,
-	body: readonly UiNode[],
-	env: StaticEnvironment,
-): unknown {
-	const inputs = corpusCase.inputs as ToolCaseInputs;
-	const presenter = screen.presenter;
-	const args = caseArgs(screen, inputs);
-	const { head, label, body: _body, term: _term, inline, ...rest } = view ?? {};
-	const p = {
-		...rest,
-		tool: head,
-		head: label,
-		describeHooks: true,
-		viewReturned: view !== undefined,
-		mergeCallAndResult: presenter.merge,
-		// The corpus recorded the old renderer-level flag: a presenter's default wins over a view's frame.
-		inline: presenter.inline ?? inline,
-		activity: presenter.activity?.(args, stage.state),
-		figure: presenter.figure?.(args, caseResult(screen, inputs), stage.state),
-	};
-	const out: Record<string, unknown> = { k: "toolview", p: clean(p) };
-	if (body.length > 0) out.c = body.map(node => describeTree(node, env));
-	return out;
-}
-
 /** The status the block gives a stage. */
 function stageStatus(inputs: ToolCaseInputs, stage: ToolStage): TspCardStatus {
 	if (inputs.hook === "renderCall" || stage.state.isPartial)
@@ -303,8 +250,6 @@ export function checkToolScreenCase(screen: ToolScreen, corpusCase: CorpusCase):
 				setSystemTime(new Date(stage.wall));
 				const view = presentStage(screen, corpusCase, stage);
 				const body = bodyNodes(view?.body);
-				const described = describeToolview(screen, corpusCase, stage, view, body, env);
-				const native = firstDiff(stageNative(corpusCase, index), described);
 				const node = stageToolNode(screen, corpusCase, stage, view, body);
 				const rows: Record<string, string | null> = {};
 				const painted: Record<string, readonly string[]> = {};
@@ -315,7 +260,7 @@ export function checkToolScreenCase(screen: ToolScreen, corpusCase: CorpusCase):
 					rows[String(width)] = firstCellDiff(expected, actual);
 				}
 				const label = corpusCase.stages[index]!.label;
-				return capturing ? { label, index, native, rows, painted, described } : { label, index, native, rows };
+				return capturing ? { label, index, rows, painted } : { label, index, rows };
 			} finally {
 				setSystemTime();
 				dispose();

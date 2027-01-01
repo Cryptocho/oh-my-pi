@@ -13,12 +13,11 @@ import { isolateThreadStartsFromConsole } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
-import { TSP_APC_ID } from "@oh-my-pi/pi-wire";
 import { setJamoWidth } from "../text/width";
 import { resolveJamoWidth } from "./caps/identity";
 import { isWsl } from "./caps/env";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
-import { blobFiles, blobId } from "../native/blobs";
+import { blobFiles, blobId } from "../images/blobs";
 import { KITTY_PROBE_PNG, kittyFilesProbeable, kittyPlaceholdersSupported, TerminalImages } from "./images";
 import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
 import { isHerdrDesktopTerminal } from "./mux/detect";
@@ -37,7 +36,6 @@ import { type Signal, signal } from "../reactive";
 
 /** How long a hangup raised on a lost terminal may take to reach its handler before the process quits itself. */
 const HANGUP_GRACE_MS = 1000;
-const TSP_CLOSE_PREFIX = `\x1b_${TSP_APC_ID};x;`;
 
 /** Configuration of {@link createTerminalDriver}. */
 export interface TerminalDriverOptions extends ProcessInputOptions {
@@ -58,7 +56,7 @@ export interface TerminalDriverOptions extends ProcessInputOptions {
 }
 
 /** The full terminal driver plus what the app and painters reach beyond the contract. */
-export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInput, "tspExpected" | "onHelloSettled"> {
+export interface ProcessTerminalDriver extends TerminalDriver {
 	readonly identity: TerminalIdentity;
 	/** Inline images: painters ask it for rows, frames carry its sequences. */
 	readonly images: TerminalImages;
@@ -252,25 +250,20 @@ export function createTerminalDriver(
 	};
 	// A reader that stopped consuming for good never throws: only the backlog tells.
 	const watchdog = new StallWatchdog();
-	// Backpressure keeps the queue far below `watchdog.armBytes`: while Tern frames wait on a
-	// drain, zero forward progress still declares the terminal stalled.
-	const nativeWatchdog = new StallWatchdog(0, 0, watchdog.stallMs);
-	let nativeWaiters = 0;
 	let stallPoll: ReturnType<typeof setInterval> | undefined;
 	const stopStallPoll = (): void => {
 		clearInterval(stallPoll);
 		stallPoll = undefined;
 		watchdog.reset();
-		nativeWatchdog.reset();
 	};
 	const sampleStall = (pending: number): void => {
 		if (dead) return;
 		const now = performance.now();
-		if (watchdog.sample(pending, now) || (nativeWaiters > 0 && nativeWatchdog.sample(pending, now))) {
+		if (watchdog.sample(pending, now)) {
 			disconnected("output stalled");
 			return;
 		}
-		const armed = watchdog.armed || nativeWatchdog.armed;
+		const armed = watchdog.armed;
 		if (armed && !stallPoll) {
 			stallPoll = setInterval(() => sampleStall(stream!.pending()), STALL_POLL_MS);
 			stallPoll.unref?.();
@@ -281,9 +274,7 @@ export function createTerminalDriver(
 	// Frames skipped while the terminal is not draining wait for its drain, then repaint.
 	let deferred = false;
 	let restoredNow = false;
-	let pendingNativeClose = "";
-	/** Native (Tern) waiters arm the zero-progress stall watchdog; frame presents do not. */
-	const deferOutput = (resume: () => void, native: boolean): boolean => {
+	const deferOutput = (resume: () => void): boolean => {
 		if (!stream) return false;
 		const pending = stream.pending();
 		sampleStall(pending);
@@ -293,17 +284,11 @@ export function createTerminalDriver(
 		// A stream without fd backpressure can report itself drained synchronously.
 		let waiting = false;
 		let drained = false;
-		if (native) nativeWaiters++;
 		stream.onDrain(() => {
 			drained = true;
-			if (native && --nativeWaiters === 0) {
-				nativeWatchdog.reset();
-				if (!watchdog.armed && stallPoll) stopStallPoll();
-			}
 			if (waiting) resume();
 		});
 		waiting = true;
-		if (native && !drained) sampleStall(pending);
 		return !drained;
 	};
 	const repaintAfterDrain = (): void => {
@@ -389,9 +374,7 @@ export function createTerminalDriver(
 			clearTimeout(timer);
 		}
 	};
-	const reemitPostStopRestore = (idempotentOnly: boolean, nativeClose: string): void => {
-		pendingNativeClose = "";
-		if (!idempotentOnly && nativeClose) sink.write(nativeClose);
+	const reemitPostStopRestore = (idempotentOnly: boolean): void => {
 		writer.reemitRestore(idempotentOnly ? "idempotent" : "full");
 		const inputRestore = terminal.restoreSequence?.(idempotentOnly ? { idempotentOnly: true } : undefined) ?? "";
 		if (inputRestore) sink.write(inputRestore);
@@ -410,13 +393,11 @@ export function createTerminalDriver(
 			}
 		}
 	};
-	// Bound the output wait independently of the input fence: a slow but moving queue
-	// may take longer to deliver the query than the terminal has to answer it.
+	// Bound the output wait: a slow but moving queue may take several seconds to drain.
 	const flushForHandoff = async (): Promise<void> => {
 		let flushed = false;
 		const pending = sink.flush().then(() => {
 			flushed = true;
-			pendingNativeClose = "";
 			writer.clearPendingRestore();
 		});
 		if (stream) {
@@ -437,11 +418,9 @@ export function createTerminalDriver(
 			await waitBounded(1000, pending);
 		}
 		if (flushed || restoredNow || !stream) return;
-		// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
-		const nativeClose = pendingNativeClose;
 		const outcome = stream.dropQueued ? stream.dropQueued() : stream.syncWrites?.("drop");
 		if (outcome === "dropped" || outcome === "in-flight") {
-			reemitPostStopRestore(outcome === "in-flight", nativeClose);
+			reemitPostStopRestore(outcome === "in-flight");
 		}
 		// A kept tail still drains asynchronously; give it the same bounded wait.
 		if (outcome !== undefined && stream.dropQueued) await waitBounded(250, sink.flush());
@@ -513,7 +492,6 @@ export function createTerminalDriver(
 			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
 			dead = false;
 			restoredNow = false;
-			pendingNativeClose = "";
 			sessionEpoch++;
 			stream?.asyncWrites?.();
 			// Keep foreign fd-1/fd-2 writes off the viewport while we own the terminal; a failing output means
@@ -553,7 +531,7 @@ export function createTerminalDriver(
 			if (kittyHold) await kittyHold;
 			kittyFiles.set(await filesProbe);
 			if (running) {
-				const defer = !terminal.tspExpected && !terminal.capabilities.tsp && options.deferShellLine?.();
+				const defer = options.deferShellLine?.();
 				writer.start(cursor, defer);
 			}
 		},
@@ -568,14 +546,11 @@ export function createTerminalDriver(
 			} finally {
 				running = false;
 				try {
-					const nativeClose = pendingNativeClose;
 					if (handingBack) {
 						if (stream?.syncWrites?.("flush") === "in-flight") {
-							reemitPostStopRestore(true, nativeClose);
+							reemitPostStopRestore(true);
 						}
 					} else if (stream?.syncWrites?.("drop") === "dropped") {
-						pendingNativeClose = "";
-						if (nativeClose) sink.write(nativeClose);
 						writer.reemitRestore("leave-alt");
 					}
 					stopWriter(true);
@@ -584,9 +559,8 @@ export function createTerminalDriver(
 				}
 			}
 		},
-		deferOutput: resume => deferOutput(resume, true),
 		present: (frame: FramePlan) => {
-			if (!deferred) deferred = deferOutput(repaintAfterDrain, false);
+			if (!deferred) deferred = deferOutput(repaintAfterDrain);
 			if (!deferred) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
@@ -597,16 +571,6 @@ export function createTerminalDriver(
 		writeRaw: (data: string) => {
 			if (!running) return;
 			writer.writeRaw(data);
-			// A surface close the queue has not drained yet is replayed if teardown drops the queue; register
-			// after the write so an idle queue does not report it drained before it was queued.
-			if (stream && data.startsWith(TSP_CLOSE_PREFIX)) {
-				pendingNativeClose += data;
-				const tracked = pendingNativeClose;
-				stream.onDrain(() => {
-					if (pendingNativeClose === tracked) pendingNativeClose = "";
-				});
-			}
-			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
 			if (stream) sampleStall(stream.pending());
 		},
 		onInput(listener) {
@@ -638,10 +602,6 @@ export function createTerminalDriver(
 			return () => disconnectListeners.delete(listener);
 		},
 		setTitle: title => terminal.setTitle(title),
-		get tspExpected() {
-			return terminal.tspExpected;
-		},
-		onHelloSettled: listener => terminal.onHelloSettled(listener),
 		setMouse: (tracking, reportFocus) => terminal.setMouse(tracking, reportFocus),
 		refreshAppearance: () => terminal.refreshAppearance(),
 		passthrough: sequence => terminal.passthrough(sequence),

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type Cell, cellGrid, describeStyle, isBlankCell } from "@oh-my-pi/pi-tui/testing/cells";
-import { hasCorpus, loadCase, stageNative } from "@oh-my-pi/pi-tui/testing/corpus";
+import { hasCorpus, loadCase } from "@oh-my-pi/pi-tui/testing/corpus";
 import {
 	compactDiffText,
 	parseCompactDiff,
@@ -273,27 +273,4 @@ describe.skipIf(!hasCorpus("tools/edit"))("corpus: edit tool diffs", () => {
 			}
 		});
 	}
-
-	it("parses the cards' diff text into the hunks their native diff nodes carry", async () => {
-		for (const name of [
-			"call-replace-leading-blank-preview",
-			"call-replace-long-preview-diff",
-			"call-replace-preview-diff",
-			"result-long-diff",
-			"result-unicode-tabs-diff",
-			"result-update-clean",
-		]) {
-			const { capture, text } = await editCase(name);
-			const diffNodes: unknown[] = [];
-			const visit = (node: unknown): void => {
-				if (node === null || typeof node !== "object") return;
-				const { k, p, c } = node as { k?: string; p?: { hunks?: unknown }; c?: unknown[] };
-				if (k === "diff") diffNodes.push(p?.hunks);
-				for (const child of c ?? []) visit(child);
-			};
-			for (let i = 0; i < capture.stages.length; i++) visit(stageNative(capture, i));
-			expect(diffNodes.length).toBeGreaterThan(0);
-			expect(parseCompactDiff(text)).toEqual(diffNodes.at(-1) as never);
-		}
-	});
 });

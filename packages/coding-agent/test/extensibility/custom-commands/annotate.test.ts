@@ -40,7 +40,7 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 
 const ENTER = "\r";
 const UP = "\x1b[A";
-const RIGHT = "\x1b[C";
+const TAB = "\t";
 const CTRL_E = "\x05";
 
 /** Raw input of the keys these tests press, as key ids. */
@@ -425,7 +425,7 @@ describe("/annotate contracts", () => {
 		expect(prompt).toContain("your last reply");
 	});
 
-	it("uses the native selector for a whole session message and preserves its entry without a block", async () => {
+	it("uses the transcript selector for a whole session message and preserves its entry without a block", async () => {
 		const wholeText = "The selected answer, including exact spacing.";
 		const assistant = assistantEntry("assistant-whole", wholeText);
 		const { ctx, pasted, pickedSelections, customCalls } = createContext({
@@ -459,7 +459,7 @@ describe("/annotate contracts", () => {
 		const assistant = entry();
 		const { ctx, pasted, pickedSelections } = createContext({
 			branch: [userEntry("u", "go"), assistant],
-			customKeys: [RIGHT, ENTER],
+			customKeys: [TAB, ENTER],
 		});
 		const generateTextReviewContextSummary = noSummary();
 		const result = await runAnnotateCommand(API, "session", ctx, {

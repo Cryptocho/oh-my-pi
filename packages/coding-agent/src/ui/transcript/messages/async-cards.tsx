@@ -20,34 +20,19 @@
  * `omp.activity` (`panel.ts`), the `omp.custom` frame (`frame.ts`) and the
  * `omp.irc.*` cards (`src/ui/styles/tools/irc.ts`).
  */
-import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
-import { type TspSpan, toolIntentLabel } from "@oh-my-pi/pi-wire";
+import { formatCount, formatDuration } from "@oh-my-pi/pi-utils";
 import type { PersistedSnapshot } from "../../../daemon/daemon-types";
 import type { AsyncNotifyDetails } from "../../../session/transcript/messages";
 import { formatArtifactErrorNotice, type OutputMeta } from "../../../tools/output-meta-format";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
-import { FleetReceipt, receiptLine } from "../../fleet/thread";
-import type { Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
 import { notifySourceLabel } from "../../tools/wait";
-import { Notice, StatusBlock, type StatusRow } from "./notices";
+import { StatusBlock, type StatusRow } from "./notices";
 import { ToolActivity } from "./panel";
-
-/** A native row's trailing facts: each after a dim ` · `, absent ones skipped. */
-export function statusFacts(values: readonly (string | undefined)[]): TspSpan[] {
-	return values.flatMap(value =>
-		value
-			? [
-					{ t: " · ", s: "dim" },
-					{ t: value, s: "dim" },
-				]
-			: [],
-	);
-}
 
 /** Status rows hidden with tool activity. */
 function ActivityRows(props: { rows: readonly StatusRow[]; visible: Reactive<boolean> }): JSXNode {
@@ -93,10 +78,6 @@ function noteRow(text: string, tone: "warning" | "info", indent: number | undefi
 	return {
 		parts: [{ text, color: tone === "warning" ? "warning" : "dim" }],
 		indent,
-		native: {
-			tone,
-			message: [tone === "warning" ? { t: text } : { t: text, s: "dim" }],
-		},
 	};
 }
 
@@ -144,10 +125,6 @@ export function asyncResultRows(details: AsyncResultDetails | undefined, indent?
 				duration ? { text: `(${duration})`, color: "dim" } : undefined,
 			],
 			indent,
-			native: {
-				tone: outcome.tone,
-				message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
-			},
 		});
 		rows.push(...jobNotes(job, indent));
 	}
@@ -156,52 +133,16 @@ export function asyncResultRows(details: AsyncResultDetails | undefined, indent?
 	return rows;
 }
 
-/** The receipt a job other than a task leaves: its id (Show unfolds its tool card) over what it was for, else its label. */
-function jobReceipt(job: AsyncResultJob): Receipt {
-	const name = job.jobId ?? "unknown";
-	const line = receiptLine(sanitizeText(job.intent ? toolIntentLabel(job.intent) : (job.label ?? "")));
-	return {
-		ref: name,
-		kind: "job",
-		name,
-		status: job.status === "failed" ? "failed" : job.status === "cancelled" ? "stopped" : "done",
-		...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
-		...(job.exitCode ? { exitCode: job.exitCode } : {}),
-		summary: line === name ? "" : line,
-	};
-}
-
-/** A note as the native block draws it. */
-function NoteRow(props: { row: StatusRow }): JSXNode {
-	return <Notice tone={props.row.native.tone} message={props.row.native.message} />;
-}
-
 /**
- * Finished background jobs, hidden with tool activity: the terminal draws {@link asyncResultRows}
- * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
- * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
- * draws nothing; a delivery with nothing else is hidden.
+ * Finished background jobs, hidden with tool activity. The terminal draws
+ * {@link asyncResultRows} (`indent` pads them).
  */
 function AsyncResultBlock(props: {
 	details: AsyncResultDetails | undefined;
 	indent?: number;
 	visible: Reactive<boolean>;
 }): JSXNode {
-	const { details, indent } = props;
-	const jobs = asyncResultJobs(details).filter(job => job.type !== "task");
-	const note = deliveryNote(details, indent);
-	const empty = jobs.length === 0 && note === undefined;
-	return (
-		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())} chatPart="note">
-			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
-				{jobs.map(job => [
-					<FleetReceipt details={jobReceipt(job)} />,
-					...jobNotes(job, indent).map(row => <NoteRow row={row} />),
-				])}
-				{note && <NoteRow row={note} />}
-			</col>
-		</ToolActivity>
-	);
+	return <ActivityRows rows={asyncResultRows(props.details, props.indent)} visible={props.visible} />;
 }
 
 /** An `async-result` message (its `details`: {@link AsyncResultDetails}). */
@@ -236,7 +177,6 @@ export function launchCompletionRows(details: LaunchCompletionDetails | undefine
 					color: "dim",
 				},
 			],
-			native: { tone: "success", message: [{ t: content }] },
 		});
 	}
 	for (const daemon of daemons) {
@@ -262,10 +202,6 @@ export function launchCompletionRows(details: LaunchCompletionDetails | undefine
 				exit ? { text: `(${exit})`, color: "dim" } : undefined,
 				duration ? { text: `(${duration})`, color: "dim" } : undefined,
 			],
-			native: {
-				tone: failed ? "error" : "success",
-				message: [{ t: label }, { t: " " }, { t: name, s: "mono" }, ...statusFacts([exit, duration])],
-			},
 		});
 	}
 	return rows;
@@ -290,10 +226,6 @@ export function asyncNotifyRows(details: AsyncNotifyDetails | undefined): Status
 	const detail = (text: string, tone: "info" | "warning"): StatusRow => ({
 		parts: [{ text, color: tone === "warning" ? "warning" : "dim" }],
 		indent: 3,
-		native: {
-			tone,
-			message: [tone === "info" ? { t: text, s: "mono" } : { t: text }],
-		},
 	});
 	for (const report of details?.reports ?? []) {
 		const label = notifySourceLabel(report);
@@ -305,23 +237,14 @@ export function asyncNotifyRows(details: AsyncNotifyDetails | undefined): Status
 				{ text: report.id, color: "accent" },
 				{ text: `(${tally})`, color: "dim" },
 			],
-			native: {
-				tone: "info",
-				message: [{ t: label }, ...statusFacts([report.id, tally])],
-			},
 		});
 		const shown = report.lines.slice(0, PREVIEW_LIMITS.OUTPUT_EXPANDED);
 		for (const line of shown) {
 			const output = replaceTabs(line);
 			rows.push({
-				// Process output: the terminal cuts an overlong line; natively the notice wraps it in full.
+				// Process output: cut overlong lines so they do not flood the transcript.
 				parts: [{ text: truncate(output, TRUNCATE_LENGTHS.LINE), color: "dim" }],
 				indent: 3,
-				native: {
-					tone: "info",
-					body: true,
-					message: [{ t: output, s: "mono" }],
-				},
 			});
 		}
 		if (total > shown.length) rows.push(detail(`… ${total - shown.length} more`, "info"));

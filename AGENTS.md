@@ -8,7 +8,7 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 
 ### Selective Upstream Backports
 
-Upstream `can1357/oh-my-pi` was last reviewed through `056783de1d6e8d8017e5546f3cbc4aac4753f529` (previous cutoff: `02ff784275`). This is a review boundary, not a claim that every upstream commit was imported.
+Upstream `can1357/oh-my-pi` was last selectively reviewed through `820f21070c2edaf760d71dfb1d3a72669f8e2119` (previous cutoff: `056783de1d6e8d8017e5546f3cbc4aac4753f529`). This is a review boundary, not a claim that every upstream commit was imported. Tern-specific changes are not backported.
 
 ### Package Structure
 
@@ -18,7 +18,7 @@ Upstream `can1357/oh-my-pi` was last reviewed through `056783de1d6e8d8017e5546f3
 |`packages/catalog`|Model catalog: bundled models.json, provider descriptors, model identity/classification|
 |`packages/agent`|Agent runtime with tool calling and state management|
 |`packages/coding-agent`|Main CLI application (primary focus)|
-|`packages/tui`|UI library: reactive JSX nodes, terminal and native (TSP) renderers, terminal driver, text, theme|
+|`packages/tui`|UI library: reactive JSX nodes, terminal renderer and driver, text, theme|
 |`packages/natives`|Bindings for native text/image/grep operations|
 |`packages/stats`|Local observability dashboard (`omp stats`)|
 |`packages/omptype`|ArkType-compatible schema validation with a lazy JIT runtime|

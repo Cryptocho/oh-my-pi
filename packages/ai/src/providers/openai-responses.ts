@@ -2,7 +2,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { $flag, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import { stripStencilBodySpeed } from "./stencil-speed";
@@ -99,6 +99,11 @@ import type {
 	ResponseInputText,
 	ResponseStreamEvent,
 } from "./openai-responses-wire";
+import {
+	buildResponsesDeltaInput,
+	type ResponsesAppendBaseline,
+	SentResponsesRequest,
+} from "./openai-responses-baseline";
 import { type StandardResponsesWebSocketLease, OpenAIResponsesTransportSessions } from "./openai-responses-session";
 import {
 	applyCommonResponsesSamplingParams,
@@ -107,7 +112,6 @@ import {
 	applyResponsesCompatPolicy,
 	applyVercelResponsesCacheControls,
 	applyWireModelIdTransform,
-	buildResponsesDeltaInput,
 	buildResponsesInput,
 	clearOpenAIStrictToolsState,
 	createOpenAIStrictToolsState,
@@ -500,16 +504,9 @@ function mapResponsesEffort(
 
 export interface OpenAIResponsesChainState {
 	sessionId: string;
-	/**
-	 * Wire params of the last successful turn; never carries
-	 * `previous_response_id`.
-	 */
-	lastParams?: OpenAIResponsesSamplingParams;
+	/** What the last successful turn left on the server; absent when the next turn must replay in full. */
+	baseline?: ResponsesAppendBaseline;
 	lastPromptCacheBreakpointPolicy?: OpenAIPromptCacheOptions["breakpoint"];
-	lastResponseId?: string;
-	/** Output items of the last response, in replay-sanitized form (matches next-turn input). */
-	lastResponseItems?: ResponseInput;
-	canAppend: boolean;
 	/** Consecutive stale-previous-response failures; reset on a successful chained completion. */
 	staleFailures: number;
 	/** Set once chaining is judged unsupported for this session (circuit breaker). */
@@ -612,7 +609,7 @@ function getOpenAIResponsesChainState(
 	const key = `${resolvedBaseUrl ?? model.baseUrl ?? ""}\u0000${model.id}\u0000${sessionId}`;
 	const existing = providerSessionState.chains.get(key);
 	if (existing) return existing;
-	const created: OpenAIResponsesChainState = { sessionId, canAppend: false, staleFailures: 0, disabled: false };
+	const created: OpenAIResponsesChainState = { sessionId, staleFailures: 0, disabled: false };
 	providerSessionState.chains.set(key, created);
 	return created;
 }
@@ -640,23 +637,21 @@ function buildOpenAIResponsesChainedParams(
 		trailingScaffoldingItems > 0 && Array.isArray(params.input)
 			? { ...params, input: params.input.slice(0, params.input.length - trailingScaffoldingItems) }
 			: params;
-	const deltaInput = chain.canAppend
-		? buildResponsesDeltaInput(chain.lastParams, chain.lastResponseItems, historyParams)
-		: null;
-	if (deltaInput && deltaInput.length > 0 && chain.lastResponseId) {
+	const { baseline } = chain;
+	if (!baseline) return { params };
+	const deltaInput = buildResponsesDeltaInput(baseline, historyParams);
+	if (deltaInput) {
 		const scaffolding =
 			historyParams !== params && Array.isArray(params.input)
 				? params.input.slice(params.input.length - trailingScaffoldingItems)
 				: [];
 		return {
-			params: { ...params, previous_response_id: chain.lastResponseId, input: [...deltaInput, ...scaffolding] },
-			previousResponseId: chain.lastResponseId,
+			params: { ...params, previous_response_id: baseline.responseId, input: [...deltaInput, ...scaffolding] },
+			previousResponseId: baseline.responseId,
 		};
 	}
-	if (chain.canAppend) {
-		// History mutated or options changed — break the chain and replay in full.
-		resetOpenAIResponsesChainState(chain);
-	}
+	// History mutated or options changed — break the chain and replay in full.
+	resetOpenAIResponsesChainState(chain);
 	return { params };
 }
 
@@ -877,7 +872,7 @@ const streamOpenAIResponsesOnce = (
 				providerSessionState
 			) {
 				chainState = getOpenAIResponsesChainState(providerSessionState, model, baseUrl, routingSessionId);
-				if (chainState.canAppend && chainState.lastPromptCacheBreakpointPolicy !== promptCacheBreakpointPolicy) {
+				if (chainState.baseline && chainState.lastPromptCacheBreakpointPolicy !== promptCacheBreakpointPolicy) {
 					resetOpenAIResponsesChainState(chainState);
 				}
 			}
@@ -1586,20 +1581,7 @@ const streamOpenAIResponsesOnce = (
 			const sanitizedResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(nativeOutputItems, {
 				supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 			});
-			// Keep the replay baseline private from the provider payload while
-			// avoiding a full clone of items the sanitizer will discard.
-			const replayableResponseItems = sanitizedResponseItems ? cloneJsonTree(sanitizedResponseItems) : undefined;
-			/** The params this turn sent, minus trailing scaffolding items, as the next turn's baseline. */
-			const sentParamsSnapshot = () =>
-				cloneJsonTree(
-					activeTrailingScaffoldingItems > 0 && Array.isArray(activeParams.input)
-						? {
-								...activeParams,
-								input: activeParams.input.slice(0, activeParams.input.length - activeTrailingScaffoldingItems),
-							}
-						: activeParams,
-				);
-			if (replayableResponseItems) {
+			if (sanitizedResponseItems) {
 				if (
 					providerSessionState &&
 					providerSessionState.closeCount === closeCountAtStart &&
@@ -1609,12 +1591,19 @@ const streamOpenAIResponsesOnce = (
 					reportProviderLatch(options, model, "native-history");
 				}
 				if (chainState) {
-					chainState.lastParams = sentParamsSnapshot();
-					chainState.lastPromptCacheBreakpointPolicy = promptCacheBreakpointPolicy;
-					if (output.responseId && replayableResponseItems.length === nativeOutputItems.length) {
-						chainState.lastResponseId = output.responseId;
-						chainState.lastResponseItems = replayableResponseItems;
-						chainState.canAppend = true;
+					const { input } = activeParams;
+					if (
+						output.responseId &&
+						Array.isArray(input) &&
+						sanitizedResponseItems.length === nativeOutputItems.length
+					) {
+						// Trailing scaffolding items are resent every turn, never part of the history.
+						chainState.baseline = new SentResponsesRequest(
+							activeParams,
+							input,
+							input.length - activeTrailingScaffoldingItems,
+						).complete(output.responseId, sanitizedResponseItems);
+						chainState.lastPromptCacheBreakpointPolicy = promptCacheBreakpointPolicy;
 						// Only a successful CHAINED completion clears the stale counter — a
 						// full-context success must not mask categorical rejection.
 						if (sentPreviousResponseId) chainState.staleFailures = 0;
@@ -1622,20 +1611,12 @@ const streamOpenAIResponsesOnce = (
 						// No response id, or replay sanitization dropped an item the server
 						// still holds. Sanitization is 1:1-or-fewer, so either case makes the
 						// append baseline untrustworthy; next turn must replay in full.
-						chainState.canAppend = false;
-						chainState.lastResponseId = undefined;
-						chainState.lastResponseItems = undefined;
+						resetOpenAIResponsesChainState(chainState);
 					}
 				}
 			} else if (chainState) {
-				// Hidden-empty / fully sanitized successes cannot be used as an append
-				// baseline, but `lastParams` still records the successful wire controls
-				// without re-enabling `previous_response_id` chaining.
-				chainState.canAppend = false;
-				chainState.lastParams = sentParamsSnapshot();
-				chainState.lastPromptCacheBreakpointPolicy = promptCacheBreakpointPolicy;
-				chainState.lastResponseId = undefined;
-				chainState.lastResponseItems = undefined;
+				// Hidden-empty / fully sanitized successes cannot be used as an append baseline.
+				resetOpenAIResponsesChainState(chainState);
 			}
 		} catch (error) {
 			if (chainState) resetOpenAIResponsesChainState(chainState);

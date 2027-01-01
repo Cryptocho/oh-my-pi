@@ -209,7 +209,6 @@ class StreamConsole {
 
 function ConsoleView(props: {
 	readonly console: StreamConsole;
-	readonly native: Accessor<boolean>;
 	readonly rows: Accessor<number>;
 	readonly inputRef: (node: UiNode) => void;
 }): JSXNode {
@@ -243,11 +242,10 @@ function ConsoleView(props: {
 			},
 		];
 	};
-	// The terminal shows the newest entries that fit, bottom-aligned; Tern scrolls the whole log.
+	// Keep the newest entries that fit, bottom-aligned.
 	const logRows = (): JSXNode => {
 		const log = c.log();
 		const entries = log.map((spans, index) => ({ spans, index }));
-		if (props.native()) return entries.map(({ spans, index }) => <text key={String(index)} spans={[...spans]} />);
 		const height = Math.max(0, Math.max(CHROME_ROWS, props.rows()) - CHROME_ROWS);
 		const shown = entries.slice(Math.max(0, entries.length - height));
 		const blank = Math.max(0, height - shown.length);
@@ -275,30 +273,17 @@ function ConsoleView(props: {
 					if (next) c.line.set(next);
 				}}
 			/>
-			{() =>
-				props.native() ? (
-					<row key="hint" gap="xs" align="center" role="omp.hint">
-						<text spans={[{ s: "dim", t: "/title <text> · /quit ·" }]} />
-						<kbd keys={["up"]} />
-						<kbd keys={["down"]} />
-						<text spans={[{ s: "dim", t: "history ·" }]} />
-						<kbd keys={["ctrl+c"]} />
-						<text spans={[{ s: "dim", t: "quit" }]} />
-					</row>
-				) : (
-					<text
-						key="hint"
-						spans={[
-							{
-								s: "dim",
-								t: `/title <text> · /quit · ${formatKeyHints(["up", "down"])} history · ${formatKeyHint("ctrl+c")} quit`,
-							},
-						]}
-						wrap="none"
-						truncate="end"
-					/>
-				)
-			}
+			<text
+				key="hint"
+				spans={[
+					{
+						s: "dim",
+						t: `/title <text> · /quit · ${formatKeyHints(["up", "down"])} history · ${formatKeyHint("ctrl+c")} quit`,
+					},
+				]}
+				wrap="none"
+				truncate="end"
+			/>
 		</col>
 	);
 }
@@ -309,14 +294,7 @@ export async function runStreamTui(host: StreamMuxHost, info: StreamTuiInfo): Pr
 		const stream = new StreamConsole(host, info);
 		let input: UiNode | undefined;
 		return {
-			view: () => (
-				<ConsoleView
-					console={stream}
-					native={screen.shell.native}
-					rows={screen.rows}
-					inputRef={node => (input = node)}
-				/>
-			),
+			view: () => <ConsoleView console={stream} rows={screen.rows} inputRef={node => (input = node)} />,
 			focus: root => input ?? root,
 			done: stream.run(),
 			dispose: () => stream.dispose(),

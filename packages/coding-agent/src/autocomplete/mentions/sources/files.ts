@@ -116,10 +116,9 @@ function buildFileItem(
 		isDirectory: options.isDirectory,
 		label,
 		description: cleanPath,
-		nativeDetail: detail,
-		state: options.dirty ? "dirty" : options.recent ? "recent" : undefined,
+
 		icon: currentTheme().symbols.symbol(options.isDirectory ? "mention.folder" : "mention.file"),
-		iconName: options.isDirectory ? "folder" : "file",
+
 		pickerItem: {
 			id: `file:${completionPath}`,
 			label,
@@ -546,8 +545,8 @@ export class FilesMentionSource implements MentionSource {
 		// Re-sort so exact/strong + dirty files stay near the top while keeping fuzzyFind order on ties.
 		items.sort((a, b) => {
 			if (a.tier !== b.tier) return a.tier - b.tier;
-			const aBoost = a.state === "dirty" ? 0 : a.state === "recent" ? 1 : 2;
-			const bBoost = b.state === "dirty" ? 0 : b.state === "recent" ? 1 : 2;
+			const aBoost = a.pickerItem.facts?.right === "dirty" ? 0 : a.pickerItem.facts?.right === "recent" ? 1 : 2;
+			const bBoost = b.pickerItem.facts?.right === "dirty" ? 0 : b.pickerItem.facts?.right === "recent" ? 1 : 2;
 			return aBoost - bBoost;
 		});
 

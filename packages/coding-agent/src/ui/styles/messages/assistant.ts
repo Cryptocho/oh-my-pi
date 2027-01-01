@@ -224,7 +224,14 @@ function imageRows(cx: PaintContext, image: UiNode): readonly string[] {
 	const label = cx.theme.fg("toolOutput", `[Image: ${mime}]`);
 	// The placeholder links to the image's file (a blob copy of its bytes).
 	if (!cx.images)
-		return [`${" ".repeat(terminalPaddingX())}${imageLink(cx, label, propsOf<{ blob?: string }>(image).blob)}`];
+		return [
+			`${" ".repeat(terminalPaddingX())}${imageLink(
+				cx,
+				label,
+				propsOf<{ blob?: string }>(image).blob,
+				propsOf<{ path?: string }>(image).path,
+			)}`,
+		];
 	const inner = Object.create(cx, { width: { value: Math.max(1, cx.width - 1), enumerable: true } }) as PaintContext;
 	return paintImage(image, inner, label).rows.map(row => ` ${row}`);
 }
