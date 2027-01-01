@@ -698,6 +698,58 @@ void main() {
     await fontLoader.load();
   });
 
+  testWidgets('copies the complete assistant reply source to the clipboard', (
+    tester,
+  ) async {
+    const reply =
+        '## 结论\n\n保留 **完整 Markdown** 与中文。\n\n'
+        '```dart\nvoid main() {\n  print("你好");\n}\n```\n\n最后一行';
+    final copiedTexts = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copiedTexts.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final client = await openChat(
+      tester,
+      [
+        message(1, '不应复制的用户消息', kind: 'user'),
+        {
+          'blockId': 'assistant-reply',
+          'kind': 'assistant',
+          'text': '## 结论\n\n保留 **完整',
+          'textBytes': utf8.encode(reply).length,
+        },
+        {'blockId': 'tool-detail', 'kind': 'tool', 'text': '内部工具输出'},
+      ],
+      blockTextResponses: {'assistant-reply\u0000text': reply},
+    );
+
+    expect(find.text('复制回复'), findsOneWidget);
+    expect(find.text('不应复制的用户消息'), findsOneWidget);
+    expect(find.text('内部工具输出'), findsNothing);
+    await tester.ensureVisible(find.text('复制回复'));
+    await tester.tap(find.text('复制回复'));
+    await tester.pumpAndSettle();
+
+    expect(
+      client.blockTextRequests.any(
+        (request) =>
+            request['blockId'] == 'assistant-reply' &&
+            request['field'] == 'text',
+      ),
+      isTrue,
+    );
+    expect(copiedTexts, [reply]);
+    expect(find.text('已复制整条回复'), findsOneWidget);
+  });
+
   testWidgets(
     'loading older history is tappable, reports failures, retries and preserves the visible row',
     (tester) async {

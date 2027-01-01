@@ -2473,6 +2473,32 @@ class _SessionPageState extends State<SessionPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(value)));
   }
 
+  Future<void> _copyReply(RemoteBlock block) async {
+    if (block.kind != 'assistant') return;
+    final targetSession = _sessionId;
+    final targetRevision = _session.branchRevision;
+    var source = block;
+    if (source.textBytes != null) {
+      await _session.ensureBlockText(block.blockId);
+      if (!mounted ||
+          _sessionId != targetSession ||
+          _session.branchRevision != targetRevision) {
+        return;
+      }
+      final current = _session.blocks
+          .where((candidate) => candidate.blockId == block.blockId)
+          .firstOrNull;
+      if (current == null || current.kind != 'assistant') return;
+      source = current;
+    }
+    if (source.textBytes != null) {
+      _message('完整回复尚未载入，请稍后重试复制。');
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: source.text));
+    if (mounted) _message('已复制整条回复');
+  }
+
   String _operationFeedback(RemoteOperation operation) {
     final message = operation.message?.trim();
     final actor = operation.actorName?.trim();
@@ -2804,6 +2830,7 @@ class _SessionPageState extends State<SessionPage> {
           ? blocks[index + 1]
           : null,
       onRewind: _openRewindTargets,
+      onCopyReply: () => _copyReply(blocks[index]),
       onAttachment: _openAttachment,
       loadAttachment: _loadAttachment,
       onAttachmentDecodeError: _evictAttachment,
@@ -3070,6 +3097,7 @@ class _ChatMessage extends StatelessWidget {
     required this.previous,
     required this.next,
     required this.onRewind,
+    required this.onCopyReply,
     required this.onAttachment,
     required this.loadAttachment,
     required this.onAttachmentDecodeError,
@@ -3085,6 +3113,7 @@ class _ChatMessage extends StatelessWidget {
   final RemoteBlock? previous;
   final RemoteBlock? next;
   final ValueChanged<RemoteBlock> onRewind;
+  final VoidCallback onCopyReply;
   final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
   final Future<ImageDownload> Function(String id) loadAttachment;
   final ValueChanged<String> onAttachmentDecodeError;
@@ -3194,6 +3223,21 @@ class _ChatMessage extends StatelessWidget {
               child: const Text('完整正文加载失败 · 重试'),
             ),
         ...attachments,
+        if (block.kind == 'assistant' &&
+            (block.text.isNotEmpty || block.textBytes != null))
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: onCopyReply,
+              icon: const Icon(Icons.copy_rounded, size: 16),
+              label: const Text('复制回复'),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                foregroundColor: Mocha.muted,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+            ),
+          ),
         if (block.state != null && block.state != 'done')
           _MessageState(
             state: block.state!,
