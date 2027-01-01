@@ -567,6 +567,7 @@ describe("BtwController", () => {
 			return true;
 		});
 		const ctx = makeCtx(fakeSession(answering("Because."), { prompt }));
+		const showError = vi.spyOn(ctx, "showError");
 		await using ui = await nativeShell(ctx.shell);
 		const controller = track(new BtwController(ctx));
 		await controller.start("Why?");
@@ -585,7 +586,7 @@ describe("BtwController", () => {
 
 		ui.click("button", "quote");
 		await drain();
-		expect(ctx.showError.mock.calls.at(-1)?.[0]).toContain("Cannot quote /btw to Main: dispatch failed");
+		expect(showError.mock.calls.at(-1)?.[0]).toContain("Cannot quote /btw to Main: dispatch failed");
 		expect(ui.node("button", "quote").p.text).toBe("Quote to Main");
 
 		ui.click("button", "quote");
