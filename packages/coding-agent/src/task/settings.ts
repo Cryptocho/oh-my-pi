@@ -481,19 +481,19 @@ export const cfgTaskWorkerThreads = register({
 	id: "task.workerThreads",
 	protocolDefault: ["rpc", "acp"],
 	type: "number",
-	default: 4,
+	default: 0,
 	validate: validateWorkerThreads,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Subagent Worker Threads",
 		description:
-			"Maximum worker threads for subagents. Up to 8 concurrent subagents run on the main thread; at 9 one worker joins, and one more each time the count doubles (18, 36, 72). Workers stop a minute after no subagent is live in them; 0 keeps every subagent on the main thread",
+			"Maximum worker threads for subagents. The default keeps runs on the main thread; set a positive limit to enable workers. Up to 8 concurrent subagents run on the main thread; at 9 one worker joins, and one more each time the count doubles (18, 36, 72). Workers stop 10 seconds after no subagent is live in them.",
 		options: [
-			{ value: "0", label: "Main thread only" },
+			{ value: "0", label: "Main thread only", description: "Default" },
 			{ value: "1", label: "Up to 1 worker" },
 			{ value: "2", label: "Up to 2 workers" },
-			{ value: "4", label: "Up to 4 workers", description: "Default" },
+			{ value: "4", label: "Up to 4 workers" },
 			{ value: "8", label: "Up to 8 workers" },
 		],
 	},
@@ -614,26 +614,26 @@ export const cfgTaskCompletionProbe = register({
 export const cfgTaskAgentIdleTtlMs = register({
 	id: "task.agentIdleTtlMs",
 	type: "number",
-	default: 420_000,
+	default: 30_000,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Agent Idle TTL",
 		description:
-			"How long an idle subagent stays live in memory before being parked to disk (ms). Parked agents are revived automatically when messaged or resumed. 0 turns the timer off; Max Idle Agents still applies.",
+			"How long a recoverable idle subagent stays live in memory before being parked to disk (ms). Parked agents are revived automatically when messaged or resumed. Sessions without a usable reviver, with pending work or retained eval state, or currently focused stay live. 0 turns the timer off; Max Idle Agents still applies.",
 	},
 });
 
 export const cfgTaskMaxIdleAgents = register({
 	id: "task.maxIdleAgents",
 	type: "number",
-	default: 16,
+	default: 4,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Max Idle Agents",
 		description:
-			"How many finished subagents stay live in memory at once. Beyond this, the ones idle longest are parked to disk right away, even before their idle TTL; they are revived automatically when messaged or resumed. 0 removes the limit.",
+			"How many recoverable finished subagents stay live in memory at once. Beyond this, the ones idle longest are parked to disk right away, even before their idle TTL; they are revived automatically when messaged or resumed. Sessions without a usable reviver, with pending work or retained eval state, or currently focused stay live. 0 removes the limit.",
 	},
 });
 

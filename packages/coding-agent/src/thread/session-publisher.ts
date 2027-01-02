@@ -57,6 +57,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
 import type { OverlayLayers, Settings } from "../config/settings";
+import { subscribeEvalState } from "../eval/state";
 import type { Skill } from "../extensibility/skills";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
@@ -102,6 +103,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
 		ircWakesPending: read.ircWakesPending(session),
+		hasRetainedEvalState: read.hasRetainedEvalState(session),
 		imagineModeEnabled: read.imagineModeEnabled(session),
 		promptPresetMemory: read.promptPresetMemory(session),
 		pendingWake: session.pendingWake,
@@ -229,6 +231,7 @@ export class SessionPublisher {
 	#streamEvents: SessionEventFrame[] | undefined;
 	#streamImmediate: NodeJS.Immediate | undefined;
 	readonly #gate: QueuedMessageGate;
+	readonly #unsubscribeEvalState: () => void;
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeCompactionProgress: () => void;
 	readonly #unsubscribeRunState: () => void;
@@ -273,6 +276,27 @@ export class SessionPublisher {
 			},
 		};
 		session.agent.queuedMessageGate = this.#gate;
+		const ownerId = session.getEvalKernelOwnerId();
+		const agentId = session.getAgentId();
+		const publishEvalState = () => {
+			if (this.#closed) return;
+			this.schedule();
+		};
+		const notifyLifecycle = () => {
+			publishEvalState();
+			if (!this.#closed && agentId) {
+				queueMicrotask(() => {
+					if (!this.#closed) this.#bridge.remote.notify("evalStateChanged", this.#key);
+				});
+			}
+		};
+		const unsubscribeOwner = subscribeEvalState(ownerId, agentId === ownerId ? notifyLifecycle : publishEvalState);
+		const unsubscribeAgent =
+			agentId && agentId !== ownerId ? subscribeEvalState(agentId, notifyLifecycle) : undefined;
+		this.#unsubscribeEvalState = () => {
+			unsubscribeOwner();
+			unsubscribeAgent?.();
+		};
 		this.#unsubscribe = session.subscribe(event => this.#onEvent(event));
 		this.#unsubscribeCompactionProgress = session.subscribeServerCompactionProgress(progress => {
 			if (this.#closed) return;
@@ -424,6 +448,7 @@ export class SessionPublisher {
 		for (const stop of this.#rawSseWatchStops) stop();
 		if (this.session.agent.queuedMessageGate === this.#gate) this.session.agent.queuedMessageGate = undefined;
 		this.#unsubscribe();
+		this.#unsubscribeEvalState();
 		this.#unsubscribeCompactionProgress();
 		this.#unsubscribeRunState();
 		this.#unsubscribeWakeState();

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
+import { ColdStore, readColdTransiently } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -85,6 +85,137 @@ it(
 	},
 	2 * COLLECT_DEADLINE_MS + 5_000,
 );
+
+it("tracks blob refs on stowed fields without reheating their payload", () => {
+	using dir = TempDir.createSync("omp-cold-blob-marker-");
+	const cold = ColdStore.open(dir.path());
+	if (!cold) throw new Error("Could not create test cold store");
+	const textMessage = { content: [{ type: "text", text: "cold text ".repeat(1_000) }] };
+	const imageMessage = JSON.parse('{"content":[{"type":"image","data":"blob\\u003asha256:fixture"}]}') as {
+		content: unknown[];
+	};
+
+	expect(cold.stow(textMessage, "content")).toBe(true);
+	expect(cold.stow(imageMessage, "content")).toBe(true);
+	expect(cold.hasBlobReference(textMessage, "content")).toBe(false);
+	expect(cold.hasBlobReference(imageMessage, "content")).toBe(true);
+	readColdTransiently(() => JSON.stringify(textMessage.content));
+	expect(Object.getOwnPropertyDescriptor(textMessage, "content")?.get).toBeTypeOf("function");
+	expect(cold.hasBlobReference(textMessage, "content")).toBe(false);
+});
+
+it("reuses a loaded string slot without serializing changed field values", () => {
+	using dir = TempDir.createSync("omp-cold-string-reuse-");
+	const cold = ColdStore.open(dir.path());
+	if (!cold) throw new Error("Could not create test cold store");
+	const original = `${"a".repeat(16_383)}😀"\\\n${"b".repeat(2_000)}`;
+	const message = { content: original };
+	expect(cold.stow(message, "content")).toBe(true);
+	expect(message.content).toBe(original);
+	expect(cold.stow(message, "content")).toBe(true);
+	expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeTypeOf("function");
+
+	const changed = `${original} changed`;
+	message.content = changed;
+	expect(cold.stow(message, "content")).toBe(true);
+	expect(readColdTransiently(() => message.content)).toBe(changed);
+
+	const malformed = { content: `${"x".repeat(4_096)}\udc00!` };
+	expect(cold.stow(malformed, "content")).toBe(true);
+	expect(malformed.content).toBe(`${"x".repeat(4_096)}\udc00!`);
+	malformed.content = `${"x".repeat(4_096)}\ufffd!`;
+	expect(cold.stow(malformed, "content")).toBe(true);
+	expect(readColdTransiently(() => malformed.content)).toBe(`${"x".repeat(4_096)}\ufffd!`);
+});
+
+it("cold-stows a branch that becomes inactive and restores it when selected again", () => {
+	using dir = TempDir.createSync("omp-cold-inactive-branch-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+	const firstText = "ancestor payload ".repeat(2_000);
+	const secondText = "branch payload ".repeat(2_000);
+	const firstId = manager.appendMessage({ role: "user", content: firstText, timestamp: 1 });
+	const secondId = manager.appendMessage({ role: "user", content: secondText, timestamp: 2 });
+
+	manager.branch(firstId);
+	const second = manager.getEntry(secondId);
+	if (second?.type !== "message" || second.message.role !== "user") throw new Error("Missing inactive message");
+	expect(Object.getOwnPropertyDescriptor(second.message, "content")?.get).toBeTypeOf("function");
+
+	manager.branch(secondId);
+	expect(Object.getOwnPropertyDescriptor(second.message, "content")?.get).toBeTypeOf("function");
+	expect(second.message.content).toBe(secondText);
+});
+
+it("re-stows a branched tool result array and mutable details without losing edits", () => {
+	using dir = TempDir.createSync("omp-cold-tool-branch-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+	const rootId = manager.appendMessage({ role: "user", content: "run", timestamp: 1 });
+	const resultId = manager.appendMessage(toolResult("tool", "result text ".repeat(2_000)));
+
+	manager.branch(rootId);
+	const inactive = manager.getEntry(resultId);
+	if (inactive?.type !== "message" || inactive.message.role !== "toolResult") {
+		throw new Error("Missing inactive tool result");
+	}
+	expect(Object.getOwnPropertyDescriptor(inactive.message, "content")?.get).toBeTypeOf("function");
+	expect(Object.getOwnPropertyDescriptor(inactive.message, "details")?.get).toBeTypeOf("function");
+
+	manager.branch(resultId);
+	expect(inactive.message.content).toEqual([{ type: "text", text: "result text ".repeat(2_000) }]);
+	detailsOf(manager, resultId).note = "rewound edit";
+
+	manager.branch(rootId);
+	expect(Object.getOwnPropertyDescriptor(inactive.message, "content")?.get).toBeTypeOf("function");
+	expect(Object.getOwnPropertyDescriptor(inactive.message, "details")?.get).toBeTypeOf("function");
+	manager.branch(resultId);
+	expect(inactive.message.content).toEqual([{ type: "text", text: "result text ".repeat(2_000) }]);
+	expect(detailsOf(manager, resultId)).toMatchObject({ note: "rewound edit" });
+});
+
+it("does not cold-stow an off-branch entry that aliases the active message", () => {
+	using dir = TempDir.createSync("omp-cold-branch-alias-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+	const rootId = manager.appendMessage({ role: "user", content: "run", timestamp: 1 });
+	const shared = toolResult("shared", "result ".repeat(1_000));
+	shared.details = { createdAt: new Date(0), pad: "x".repeat(4_096) };
+	const activeId = manager.appendMessage(shared);
+	manager.appendMessageToBranch(shared, rootId);
+
+	manager.branch(activeId);
+	expect(Object.getOwnPropertyDescriptor(shared, "content")?.get).toBeUndefined();
+	expect(Object.getOwnPropertyDescriptor(shared, "details")?.get).toBeUndefined();
+	expect((shared.details as Record<string, unknown>).createdAt).toBeInstanceOf(Date);
+});
+
+it("leaves non-extensible normal and off-branch messages usable when cold tagging is impossible", () => {
+	using dir = TempDir.createSync("omp-cold-nonextensible-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+	const rootId = manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
+	const message = Object.preventExtensions({
+		role: "user" as const,
+		content: "immutable append ".repeat(300),
+		timestamp: 2,
+	});
+	const messageId = manager.appendMessage(message);
+	const sideMessage = Object.preventExtensions({
+		role: "user" as const,
+		content: "immutable side branch ".repeat(300),
+		timestamp: 3,
+	});
+	const sideMessageId = manager.appendMessageToBranch(sideMessage, rootId);
+
+	expect(() => manager.branch(rootId)).not.toThrow();
+	expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeUndefined();
+	expect(Object.getOwnPropertyDescriptor(sideMessage, "content")?.get).toBeUndefined();
+	expect(() => manager.branch(messageId)).not.toThrow();
+	expect(() => manager.branch(sideMessageId)).not.toThrow();
+	expect(message.content).toBe("immutable append ".repeat(300));
+	expect(sideMessage.content).toBe("immutable side branch ".repeat(300));
+});
 
 it("cold-stows a streamed compacted record while the large journal is loading", async () => {
 	using dir = TempDir.createSync("omp-cold-stream-resume-");

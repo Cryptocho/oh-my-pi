@@ -14,7 +14,7 @@
  * enough subagents run at once: with `n` runs in flight (counting the one being
  * placed) it may use {@link allowedSubagentWorkers}`(n)` of them, none below
  * {@link SUBAGENT_WORKER_THRESHOLD} and one more per doubling, up to
- * `task.workerThreads`. Among the main thread and those worker slots, the run
+ * `task.workerThreads` (off by default). Among the main thread and those worker slots, the run
  * goes where the fewest runs are in flight; resident (idle, kept-alive)
  * sessions keep a worker alive but do not count. A worker starts when a slot
  * is needed and empty, or ahead of a streaming spawn that will need it
@@ -47,13 +47,12 @@ import { isSubagentWorkerLog, receiveWorkerLog } from "./worker-log";
 
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 /**
- * A worker costs ~100–300 MB (its own VM, module graph, and catalog mirror), so it does
- * not outlive subagent activity by much. 60s spans the usual gap between a turn's
- * successive spawns (the model reading one result and writing the next call) and the
- * parent's next turn, so those land warm, while a finished batch releases its memory
- * within a minute; a later spawn pays one ~0.2s boot that its streaming tool call hides.
+ * A worker costs ~100–300 MB (its own VM, module graph, and catalog mirror), so it
+ * should not outlive subagent activity by much. Worker mode is opt-in, and a finished
+ * batch releases its memory soon; a later spawn pays one ~0.2s boot that its streaming
+ * tool call hides.
  */
-const DEFAULT_IDLE_MS = 60_000;
+const DEFAULT_IDLE_MS = 10_000;
 
 /**
  * Concurrent subagent runs below which every run stays on the main thread. A worker costs

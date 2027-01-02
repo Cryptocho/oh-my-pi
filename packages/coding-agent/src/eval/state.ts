@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { escapeXmlText, prompt } from "@oh-my-pi/pi-utils";
+import { escapeXmlText, logger, prompt } from "@oh-my-pi/pi-utils";
 import evalStateContextPrompt from "../prompts/system/eval-state-context.md" with { type: "text" };
 import type { CustomMessage } from "../session/messages";
 import type { ToolSession } from "../tools";
@@ -74,6 +74,34 @@ interface EvalSessionBucket {
 }
 
 const registry = new Map<string, EvalSessionBucket>();
+const ownerListeners = new Map<string, Set<() => void>>();
+
+/** Subscribe to retained-runtime changes owned by this live session. */
+export function subscribeEvalState(ownerId: string, listener: () => void): () => void {
+	let listeners = ownerListeners.get(ownerId);
+	if (!listeners) {
+		listeners = new Set();
+		ownerListeners.set(ownerId, listeners);
+	}
+	listeners.add(listener);
+	let active = true;
+	return () => {
+		if (!active) return;
+		active = false;
+		listeners?.delete(listener);
+		if (listeners?.size === 0) ownerListeners.delete(ownerId);
+	};
+}
+
+function notifyEvalState(ownerId: string): void {
+	for (const listener of [...(ownerListeners.get(ownerId) ?? [])]) {
+		try {
+			listener();
+		} catch (error) {
+			logger.warn("Eval-state observer failed", { error: String(error) });
+		}
+	}
+}
 
 function evalSessionId(session: ToolSession): string {
 	const explicit = session.getEvalSessionId?.();
@@ -182,6 +210,7 @@ function newestRuntimeValue(
 export function updateEvalState(session: ToolSession, update: EvalStateUpdate): void {
 	const sessionId = evalSessionId(session);
 	const ownerId = evalOwnerId(session);
+	const agentId = session.getAgentId?.();
 	const cwd = normalizeCwd(session.cwd);
 	const interpreter = normalizeOptional(update.interpreter);
 	const environment = normalizeOptional(update.environment);
@@ -206,6 +235,8 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 		runtime.interpreter = interpreter ?? runtime.interpreter;
 		runtime.updatedAt = Date.now();
 		bucket.updatedAt = runtime.updatedAt;
+		notifyEvalState(ownerId);
+		if (agentId && agentId !== ownerId) notifyEvalState(agentId);
 		return;
 	}
 
@@ -261,6 +292,8 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 	}
 	if (update.loadedPath) appendLoadedPath(runtime, update.loadedPath);
 	bucket.updatedAt = runtime.updatedAt;
+	notifyEvalState(ownerId);
+	if (agentId && agentId !== ownerId) notifyEvalState(agentId);
 }
 
 function cloneRuntime(runtime: MutableEvalRuntimeState): EvalRuntimeState {

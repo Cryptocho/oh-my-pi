@@ -18,11 +18,16 @@ export interface ModeHarness {
 }
 
 /**
- * Registers hooks that give each test an `InteractiveMode` over a fresh persisted Claude session,
+ * Registers hooks that give each test an `InteractiveMode` over a fresh persisted model session,
  * painting into a 120-column memory terminal. Git lookups are off so no async branch repaint races
  * the frames under test. Read the returned object's fields inside tests.
  */
-export function useModeHarness(prefix: string, rows: number, overrides: Record<string, unknown> = {}): ModeHarness {
+export function useModeHarness(
+	prefix: string,
+	rows: number,
+	overrides: Record<string, unknown> = {},
+	modelSelector = "anthropic/claude-sonnet-4-5",
+): ModeHarness {
 	const harness = {} as ModeHarness;
 	let cleanup: (() => Promise<void>) | undefined;
 	beforeAll(() => initTheme());
@@ -36,8 +41,10 @@ export function useModeHarness(prefix: string, rows: number, overrides: Record<s
 		});
 		const authStorage = createInMemoryAuthStorage();
 		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+		const slash = modelSelector.indexOf("/");
+		const model =
+			slash > 0 ? modelRegistry.find(modelSelector.slice(0, slash), modelSelector.slice(slash + 1)) : undefined;
+		if (!model) throw new Error(`Expected ${modelSelector} to exist in registry`);
 		harness.session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(harness.dir.path(), harness.dir.path()),

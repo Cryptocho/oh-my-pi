@@ -584,7 +584,7 @@ describe("Agent hub data refresh coalescing", () => {
 		session.agent.replaceMessages(manager.buildSessionContext().messages);
 		const lifecycle = new AgentLifecycleManager(registry);
 		cleanups.push(() => lifecycle.dispose());
-		lifecycle.adopt(ref.id, { idleTtlMs: 0 }, ref);
+		lifecycle.adopt(ref.id, { idleTtlMs: 0, revive: async () => session }, ref);
 		// No Hub aggregation occurs between the final .40 assistant message and
 		// detach; parking itself must snapshot the authoritative cumulative 1.00.
 		await lifecycle.park(ref.id);

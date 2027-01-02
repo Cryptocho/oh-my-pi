@@ -13,11 +13,13 @@
  *
  * The spill file is unlinked once open where the system allows it (POSIX), so a crash leaves nothing
  * behind; elsewhere it is removed when its store is collected. A store lives as long as any entry
- * still stows a field in it, including entries a manager snapshot or clone shares.
+ * still stows a field in it, including entries a manager snapshot or clone shares. Managers may retain
+ * a non-empty store while its fields are hot so later branch navigation can reuse its spilled copy.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { BLOB_PREFIX } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { logger } from "@oh-my-pi/pi-utils";
 
 /** Fields shorter than this, as JSON, stay in memory unless they may grow during blob hydration. */
@@ -32,6 +34,12 @@ interface Slot {
 	/** Hash and length of the JSON, to tell a field stowed again unchanged. */
 	readonly hash: number | bigint;
 	readonly chars: number;
+	/** Whether this slot contains an unresolved blob ref. */
+	readonly hasBlobRef: boolean;
+	/** Scalar fingerprint of a well-formed loaded string, never a payload reference. */
+	loadedStringHash?: number | bigint;
+	loadedStringChars?: number;
+	loadedStringWellFormed?: boolean;
 }
 
 /** What a store knows about one holder's fields. */
@@ -57,6 +65,20 @@ function recordOf(holder: object): ColdRecord {
 		Object.defineProperty(holder, kCold, { value: record, configurable: true });
 	}
 	return record;
+}
+
+function isWellFormedString(value: string): boolean {
+	for (let index = 0; index < value.length; index++) {
+		const code = value.charCodeAt(index);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			if (index + 1 >= value.length) return false;
+			const next = value.charCodeAt(++index);
+			if (next < 0xdc00 || next > 0xdfff) return false;
+		} else if (code >= 0xdc00 && code <= 0xdfff) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /** Nesting depth of {@link readColdTransiently}: while positive, loads leave fields stowed. */
@@ -127,6 +149,11 @@ export class ColdStore {
 		return store;
 	}
 
+	/** Whether this spill can accept new fields and reuse its existing slots. */
+	hasReusableSpilledFields(): boolean {
+		return this.#size > 0 && !this.#failed && !this.#closed;
+	}
+
 	/** Close a spill that was created for a load which never transferred ownership to a manager. */
 	close(): void {
 		if (this.#closed) return;
@@ -147,43 +174,96 @@ export class ColdStore {
 	}
 
 	/**
+	 * Whether an unchanged, currently stowed field contains an external blob ref.
+	 * `undefined` means the field is not stowed here and its value must be inspected normally.
+	 */
+	hasBlobReference(holder: object, key: string): boolean | undefined {
+		const descriptor = Object.getOwnPropertyDescriptor(holder, key);
+		if (!descriptor || "value" in descriptor) return undefined;
+		const slot = (holder as ColdHolder)[kCold]?.slots.find(candidate => candidate.key === key);
+		return slot?.store === this ? slot.hasBlobRef : undefined;
+	}
+
+	/**
 	 * Move `holder[key]` to the spill file, leaving an accessor that loads it back. No-op for a field that
 	 * is absent, stowed already, small, or not JSON-serializable, and once a spill write has failed.
 	 * Returns whether it moved the field, so the caller can drop caches derived from the old value.
 	 */
 	stow(holder: object, key: string): boolean {
 		if (this.#closed || this.#failed || (holder as ColdHolder)[kCold]?.settled.includes(key)) return false;
+		if (!Object.hasOwn(holder, kCold) && !Object.isExtensible(holder)) return false;
 		const descriptor = Object.getOwnPropertyDescriptor(holder, key);
 		if (!descriptor || !("value" in descriptor) || !descriptor.configurable) return false;
 		const value: unknown = descriptor.value;
 		if (value === null || (typeof value !== "object" && typeof value !== "string")) return false;
-		let json: string | undefined;
-		try {
-			json = JSON.stringify(value);
-		} catch {
-			json = undefined;
-		}
 		const record = recordOf(holder);
-		const mayGrowDuringHydration = json?.includes("blob:sha256:") ?? false;
-		if (json === undefined || (json.length < MIN_STOW_CHARS && !mayGrowDuringHydration)) {
-			record.settled.push(key);
-			return false;
-		}
-		const hash = Bun.hash(json);
 		const prior = record.slots.find(slot => slot.key === key);
-		let slot = prior;
-		if (!slot || slot.store !== this || slot.hash !== hash || slot.chars !== json.length) {
-			const spilled = this.#append(json);
-			if (!spilled) return false;
-			slot = { store: this, key, offset: spilled.offset, bytes: spilled.bytes, hash, chars: json.length };
-			if (prior) record.slots[record.slots.indexOf(prior)] = slot;
-			else record.slots.push(slot);
+		const stringWellFormed = typeof value === "string" ? isWellFormedString(value) : undefined;
+		const stringHash = stringWellFormed ? Bun.hash(value as string) : undefined;
+		let slot: Slot | undefined;
+		if (
+			typeof value === "string" &&
+			stringWellFormed &&
+			prior?.store === this &&
+			prior.loadedStringWellFormed === true &&
+			prior.loadedStringHash === stringHash &&
+			prior.loadedStringChars === value.length
+		) {
+			slot = prior;
+			slot.loadedStringHash = undefined;
+			slot.loadedStringChars = undefined;
+			slot.loadedStringWellFormed = undefined;
+		} else {
+			if (prior) {
+				prior.loadedStringHash = undefined;
+				prior.loadedStringChars = undefined;
+				prior.loadedStringWellFormed = undefined;
+			}
+			let json: string | undefined;
+			try {
+				json = JSON.stringify(value);
+			} catch {
+				json = undefined;
+			}
+			const hasBlobRef = json?.includes(BLOB_PREFIX) ?? false;
+			if (json === undefined || (json.length < MIN_STOW_CHARS && !hasBlobRef)) {
+				record.settled.push(key);
+				return false;
+			}
+			const hash = Bun.hash(json);
+			if (!prior || prior.store !== this || prior.hash !== hash || prior.chars !== json.length) {
+				const spilled = this.#append(json);
+				if (!spilled) return false;
+				slot = {
+					store: this,
+					key,
+					offset: spilled.offset,
+					bytes: spilled.bytes,
+					hash,
+					chars: json.length,
+					hasBlobRef,
+				};
+				if (prior) record.slots[record.slots.indexOf(prior)] = slot;
+				else record.slots.push(slot);
+			} else {
+				slot = prior;
+				slot.loadedStringHash = undefined;
+				slot.loadedStringChars = undefined;
+				slot.loadedStringWellFormed = undefined;
+			}
 		}
 		const kept = slot;
 		Object.defineProperty(holder, key, {
 			get(this: object) {
 				const loaded = kept.store.#read(kept);
-				if (transientReads === 0) keep(this, key, loaded);
+				if (transientReads === 0) {
+					const loadedString = typeof loaded === "string" ? loaded : undefined;
+					kept.loadedStringWellFormed = loadedString === undefined ? undefined : isWellFormedString(loadedString);
+					kept.loadedStringHash =
+						loadedString === undefined || !kept.loadedStringWellFormed ? undefined : Bun.hash(loadedString);
+					kept.loadedStringChars = loadedString?.length;
+					keep(this, key, loaded);
+				}
 				return loaded;
 			},
 			set(this: object, next: unknown) {
@@ -205,6 +285,11 @@ export class ColdStore {
 				written += fs.writeSync(this.#fd, data, written, data.length - written, offset + written);
 			}
 		} catch (error) {
+			try {
+				fs.ftruncateSync(this.#fd, offset);
+			} catch {
+				// A partial spill must not remain ahead of the next valid slot.
+			}
 			this.#failed = true;
 			logger.warn("Session cold store write failed; history stays in memory", { error: String(error) });
 			return undefined;

@@ -246,6 +246,7 @@ export interface SessionMirrorState {
 	runStartedAt: number | undefined;
 	ircWakesPending: boolean;
 	hasPendingWake: boolean;
+	hasRetainedEvalState: boolean;
 	imagineModeEnabled: boolean;
 	promptPresetMemory: string | undefined;
 	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
@@ -522,6 +523,8 @@ export type SessionBridgeProtocol = {
 	claimQueued: RpcMethod<[key: string, ids: string[]], string[]>;
 	entries: RpcMethod<[key: string, delta: SessionEntriesDelta], void>;
 	closed: RpcMethod<[key: string], void>;
+	/** Recheck auto-parking after the home thread reports an eval-state transition. */
+	evalStateChanged: RpcMethod<[key: string], void>;
 	read: RpcMethod<[session: AgentSessionHandle, fields: readonly PeerStateField[]], Partial<SessionMirrorState>>;
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
 	renderTranscript: RpcMethod<[session: AgentSessionHandle, options: TranscriptViewOptions], string | null>;
@@ -560,6 +563,7 @@ export const SESSION_STATE_READERS: {
 	runStartedAt: session => session.runStartedAt,
 	ircWakesPending: session => session.ircWakesPending,
 	hasPendingWake: session => session.hasPendingWake,
+	hasRetainedEvalState: session => session.hasRetainedEvalState(),
 	imagineModeEnabled: session => session.imagineModeEnabled,
 	promptPresetMemory: session => session.promptPresetMemory,
 	isPaused: session => session.agent.isPaused,

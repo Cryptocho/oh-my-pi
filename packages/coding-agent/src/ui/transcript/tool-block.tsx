@@ -230,6 +230,7 @@ export class ToolCall {
 	readonly #resolveToolCommand: ToolCallOptions["resolveToolCommand"];
 	/** A bash call's shell-viz state (undefined: another tool, or visualization off). */
 	readonly #shell: ShellVizState | undefined;
+	#retiring = false;
 	readonly #shellFrame: Accessor<ShellFrame>;
 	readonly #shellPresentation: Accessor<ShellVizPresentation | undefined>;
 	readonly #inspectShell: ToolCallOptions["inspectShell"];
@@ -282,7 +283,13 @@ export class ToolCall {
 			options.name === "bash" && (options.shellVisualization ?? true)
 				? new ShellVizState(this.#shellTrace.peek)
 				: undefined;
-		this.#shellFrame = scoped(() => computed(() => this.#presentShell()));
+		this.#shellFrame = scoped(() =>
+			computed<ShellFrame>(previous => {
+				// A final state read must not parse a script or queue a replay for an undrawn card.
+				if (this.#retiring && previous === undefined) return undefined;
+				return this.#presentShell();
+			}),
+		);
 		// While a frame renders (a newer trace of the run, a replay seek, a view toggle), keep the
 		// call's last one: dropping it would flash the plain command in between.
 		const nativeFrame = scoped(() =>
@@ -318,6 +325,7 @@ export class ToolCall {
 	 */
 	dispose(): void {
 		this.closeShellInspector();
+		this.#retiring = true;
 		// A block still listed somewhere may be drawn once more: it reads `state` unguarded.
 		try {
 			untrack(this.state);

@@ -150,6 +150,8 @@ export interface AgentSessionHandle {
 	 * job, live service or running subagent of its own that is not waiting on it).
 	 */
 	readonly hasPendingWake: boolean;
+	/** Whether disposing this session would discard retained Python or JavaScript runtime state. */
+	hasRetainedEvalState(): boolean;
 	/** Whether this conversation's durable Imagine-mode marker is active on its current branch. */
 	readonly imagineModeEnabled: boolean;
 	/** Named global-memory document selected by this session's active prompt preset. */

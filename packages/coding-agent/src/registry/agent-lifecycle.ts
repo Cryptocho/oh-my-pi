@@ -4,7 +4,8 @@
  *
  * The task executor hands a finished agent over via {@link AgentLifecycleManager.adopt};
  * from then on the manager arms a TTL timer whenever the agent goes `idle`,
- * parks it on expiry (disposes the live session, keeps the AgentRef +
+ * parks it on expiry only when it has a usable reviver and no retained eval
+ * state, pending work, or focus pin (disposes the live session, keeps the AgentRef +
  * sessionFile), and revives it on demand through
  * {@link AgentLifecycleManager.ensureLive}. Only this manager flips
  * `parked` ↔ `idle`. A killed (`aborted`) agent is revived the same way: its
@@ -24,6 +25,7 @@
 
 import * as fs from "node:fs/promises";
 import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
+import { subscribeEvalState } from "../eval/state";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { sessionUsageTokens } from "../session/session-spend";
@@ -94,11 +96,11 @@ export interface PersistedReviveRefusal {
 }
 
 export interface AdoptOptions {
-	/** TTL before an idle agent is parked. <= 0 disables TTL parking (the idle-agent cap still applies). */
+	/** TTL before a recoverable idle agent is parked. <= 0 disables TTL parking (the idle-agent cap still applies). */
 	idleTtlMs: number;
 	/**
-	 * Process-wide cap on adopted agents kept idle with a live session; when
-	 * exceeded, the longest-idle ones are parked at once regardless of TTL.
+	 * Process-wide cap on recoverable adopted agents kept idle with a live session; when
+	 * exceeded, the longest-idle unpinned ones are parked at once regardless of TTL.
 	 * The latest adoption that supplies it sets the cap; <= 0 disables it.
 	 */
 	maxIdleAgents?: number;
@@ -125,6 +127,7 @@ interface AdoptedAgent {
 	revive?: AgentReviver;
 	onRelease?: (wait?: AbortSignal) => Promise<void>;
 	onReviverDropped?: () => void;
+	evalUnsubscribe?: () => void;
 	timer?: NodeJS.Timeout;
 }
 
@@ -185,6 +188,8 @@ export interface AgentLifecycleApi {
 	setPersistedSubagentReviverFactory(factory: PersistedSubagentReviverFactory, idleTtlMs: () => number): void;
 	/** Take ownership of a finished subagent and arm its idle TTL. */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void;
+	/** Temporarily protect an agent from automatic idle parking; explicit park/kill still works. */
+	pin(id: string): () => void;
 	/** True if the id is adopted (and still bound to `expected` when given). */
 	has(id: string, expected?: AgentRefExpectation): boolean;
 	/** Reclaim a provably-dead parked corpse so a fresh spawn can reuse its id. */
@@ -292,6 +297,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	#teardownAt = 0;
 	/** Cap on idle adopted agents holding a live session (see {@link AdoptOptions.maxIdleAgents}); <= 0 disables. */
 	#maxIdleAgents = 0;
+	/** Focus and other short-lived views that must not be detached by automatic parking. */
+	readonly #pins = new Map<AgentRef, number>();
 	/** Monotonic tick stamped on each idle transition, ordering agents by how long they have been idle. */
 	#idleClock = 0;
 
@@ -331,6 +338,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		const existing = this.#adopted.get(id);
 		clearTimeout(existing?.timer);
+		existing?.evalUnsubscribe?.();
 		const adopted: AdoptedAgent = {
 			ref,
 			idleTtlMs: opts.idleTtlMs,
@@ -339,13 +347,61 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			onRelease: opts.onRelease,
 			onReviverDropped: opts.onReviverDropped,
 		};
+		adopted.evalUnsubscribe = subscribeEvalState(id, () => this.#evalStateChanged(id, adopted));
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
 		if (this.#ownerEnded(ref)) {
-			if (!this.#releasing.has(ref)) void this.#releaseWithinGrace([ref]);
+			if (!this.#releasing.has(ref)) {
+				void this.#releaseWithinGrace([ref]);
+			} else {
+				adopted.evalUnsubscribe?.();
+				if (this.#adopted.get(id) === adopted) this.#adopted.delete(id);
+				dropReviver(adopted);
+			}
 			return;
 		}
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
+		this.#armTimer(id, adopted);
+		this.#enforceIdleCap();
+	}
+
+	/**
+	 * Keep an agent's live session attached while a user is focused on it.
+	 * Explicit park/release still ends it; releasing the final pin resumes its
+	 * idle timer and immediately re-applies the live idle-agent cap.
+	 */
+	pin(id: string): () => void {
+		const ref = this.#registry.get(id);
+		if (!ref || id === MAIN_AGENT_ID) return () => {};
+		this.#pins.set(ref, (this.#pins.get(ref) ?? 0) + 1);
+		const adopted = this.#adopted.get(id);
+		if (adopted?.ref === ref) {
+			clearTimeout(adopted.timer);
+			adopted.timer = undefined;
+		}
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			const count = this.#pins.get(ref);
+			if (count === undefined) return;
+			if (count <= 1) this.#pins.delete(ref);
+			else this.#pins.set(ref, count - 1);
+			const current = this.#adopted.get(id);
+			if (current?.ref === ref && ref.status === "idle") this.#armTimer(id, current);
+			this.#enforceIdleCap();
+		};
+	}
+
+	/** Re-evaluate a worker-homed agent after its mirror reports an eval-state transition. */
+	sessionEvalStateChanged(id: string, instanceKey: string): void {
+		const adopted = this.#adopted.get(id);
+		if (!adopted || adopted.ref.session?.instanceKey !== instanceKey) return;
+		this.#evalStateChanged(id, adopted);
+	}
+
+	#evalStateChanged(id: string, adopted: AdoptedAgent): void {
+		if (!this.#isCurrentIdle(id, adopted)) return;
 		this.#armTimer(id, adopted);
 		this.#enforceIdleCap();
 	}
@@ -434,7 +490,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 	/**
 	 * Dispose the live session, detach it from the registry, and mark the
-	 * agent `parked`. No-op unless the id is adopted and live.
+	 * agent `parked`. No-op unless the id is adopted, idle, and can be revived
+	 * without losing pending work or retained eval state. Explicit calls may
+	 * park a pinned agent; automatic TTL/cap parking may not.
 	 *
 	 * The session is detached (and status flipped to `parked`) *before*
 	 * `session.dispose()` so concurrent {@link ensureLive}/peer sends never
@@ -442,15 +500,19 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * arrives before detach cancels the park and keeps the live session.
 	 */
 	async park(id: string): Promise<void> {
+		return this.#park(id, true);
+	}
+
+	async #park(id: string, force: boolean): Promise<void> {
 		const existing = this.#parks.get(id);
 		if (existing) return existing.promise;
 
 		const adopted = this.#adopted.get(id);
-		if (!adopted) return;
-		const ref = this.#registry.get(id);
-		if (!ref || adopted.ref !== ref) return;
+		if (!adopted || !this.#canPark(id, adopted, force)) return;
+		const ref = adopted.ref;
 		const session = ref.session;
 		if (!session) return;
+		const idleSince = adopted.idleSince;
 
 		if (adopted.timer) {
 			clearTimeout(adopted.timer);
@@ -480,10 +542,20 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				await Promise.resolve();
 				if (cancelled) return;
 
-				// Re-check liveness: release/unregister/replace may have raced us.
-				const live = this.#registry.get(id);
-				if (live !== ref || !live.session || live.session !== session) return;
-				if (this.#adopted.get(id)?.ref !== ref) return;
+				// Re-check eligibility after the cancellation window. The owner fence,
+				// exact ref and wake/eval blockers are shared with cap selection.
+				if (!this.#canPark(id, adopted, force) || ref.session !== session || adopted.idleSince !== idleSince) {
+					if (
+						ref.status === "idle" &&
+						this.#registry.get(id) === ref &&
+						this.#adopted.get(id) === adopted &&
+						!this.#ownerEnded(ref) &&
+						!this.#releasing.has(ref)
+					) {
+						this.#armTimer(id, adopted);
+					}
+					return;
+				}
 
 				// Preserve direct usage before detaching the only live source. The session
 				// usage index includes off-transcript model calls; subtract completed task
@@ -710,7 +782,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 			revive = built;
 			if (revive) {
-				adoption = {
+				const revivedAdoption: AdoptedAgent = {
 					ref,
 					idleTtlMs: prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
 					// Restamped when the revived session goes idle.
@@ -718,7 +790,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					revive,
 					onRelease: prior?.onRelease,
 				};
-				this.#adopted.set(id, adoption);
+				revivedAdoption.evalUnsubscribe = subscribeEvalState(id, () => this.#evalStateChanged(id, revivedAdoption));
+				adoption = revivedAdoption;
+				this.#adopted.set(id, revivedAdoption);
 				coldAdopted = true;
 			}
 		}
@@ -736,7 +810,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// A failed cold revive (stale ctx, missing cwd, bad MCP) must not leave a
 			// poisoned reviver stuck in #adopted — drop it so a later ensureLive
 			// rebuilds via the factory (which may have fresher context by then).
-			if (coldAdopted && this.#adopted.get(id) === adoption) {
+			if (coldAdopted && adoption && this.#adopted.get(id) === adoption) {
+				adoption.evalUnsubscribe?.();
 				if (prior) this.#adopted.set(id, prior);
 				else this.#adopted.delete(id);
 			}
@@ -793,9 +868,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		adopted: AdoptedAgent | undefined,
 		options: AgentReleaseOptions | undefined,
 	): Promise<void> {
+		this.#pins.delete(ref);
 		const onRelease = adopted && adopted.ref === ref ? adopted.onRelease : undefined;
 		if (adopted?.ref === ref) {
 			clearTimeout(adopted.timer);
+			adopted.evalUnsubscribe?.();
 			this.#adopted.delete(id);
 			dropReviver(adopted);
 		}
@@ -853,6 +930,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	async dispose(deadlineAt: number = Date.now() + AGENT_RELEASE_GRACE_MS): Promise<void> {
 		this.#unsubscribe?.();
 		this.#disposed = true;
+		this.#pins.clear();
 		this.#unsubscribe = undefined;
 		const refs = this.#heldRefs();
 		// A turn still running (a revived or woken agent) is cut off by this
@@ -978,24 +1056,54 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	#armTimer(id: string, adopted: AdoptedAgent): void {
-		if (adopted.idleTtlMs <= 0) return;
+		if (adopted.idleTtlMs <= 0 || !adopted.revive || this.#pins.has(adopted.ref)) {
+			clearTimeout(adopted.timer);
+			adopted.timer = undefined;
+			return;
+		}
 		clearTimeout(adopted.timer);
 		const timer = setTimeout(() => {
 			adopted.timer = undefined;
-			// A session still owing turns to IRC messages (held by a run publishing
-			// its result, or queued) would drop them when parked. Try again once the
-			// TTL passes anew.
-			if (adopted.ref.session?.ircWakesPending) {
-				this.#armTimer(id, adopted);
+			// A session with queued turns, other pending work, or retained eval
+			// state must stay live. Recheck after another idle interval.
+			if (!this.#canPark(id, adopted, false)) {
+				if (this.#isCurrentIdle(id, adopted)) this.#armTimer(id, adopted);
 				return;
 			}
-			void this.park(id);
+			void this.#park(id, false);
 		}, adopted.idleTtlMs);
 		timer.unref?.();
 		adopted.timer = timer;
 	}
 
+	#isCurrentIdle(id: string, adopted: AdoptedAgent): boolean {
+		const ref = adopted.ref;
+		return (
+			!this.#disposed &&
+			this.#registry.get(id) === ref &&
+			this.#adopted.get(id) === adopted &&
+			ref.status === "idle" &&
+			!this.#ownerEnded(ref) &&
+			!this.#releasing.has(ref)
+		);
+	}
+
+	#canPark(id: string, adopted: AdoptedAgent, force: boolean): boolean {
+		const ref = adopted.ref;
+		const session = ref.session;
+		return (
+			adopted.revive !== undefined &&
+			this.#isCurrentIdle(id, adopted) &&
+			session !== null &&
+			(force || !this.#pins.has(ref)) &&
+			!session.ircWakesPending &&
+			!session.hasPendingWake &&
+			!session.hasRetainedEvalState()
+		);
+	}
+
 	#onRegistryEvent(event: RegistryEvent): void {
+		if (event.type === "removed") this.#pins.delete(event.ref);
 		if (event.type !== "removed" && this.#ownerEnded(event.ref) && !this.#releasing.has(event.ref)) {
 			// register() emits synchronously, before its caller can adopt the new ref and supply
 			// onRelease. Give that synchronous handoff a chance, then recheck the exact generation.
@@ -1011,6 +1119,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (!adopted || adopted.ref !== event.ref) return;
 		if (event.type === "removed") {
 			clearTimeout(adopted.timer);
+			adopted.evalUnsubscribe?.();
 			this.#adopted.delete(event.ref.id);
 			dropReviver(adopted);
 			return;
@@ -1022,34 +1131,37 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				adopted.timer = undefined;
 			}
 		} else if (event.ref.status === "idle") {
+			adopted.idleSince = ++this.#idleClock;
 			// Don't re-arm while a park is in flight — the park owns the transition.
 			if (this.#parks.has(event.ref.id)) return;
-			adopted.idleSince = ++this.#idleClock;
 			this.#armTimer(event.ref.id, adopted);
 			this.#enforceIdleCap();
 		}
 	}
 
 	/**
-	 * Park the longest-idle agents until at most {@link #maxIdleAgents} adopted
-	 * agents remain idle with a live session. Agents already parking or still
-	 * owing IRC turns (parking would drop them) neither count nor get parked.
+	 * Park the longest-idle recoverable agents until at most {@link #maxIdleAgents}
+	 * unpinned sessions remain. Agents already parking, focused, or holding pending
+	 * work or eval state neither count nor get parked.
 	 */
 	#enforceIdleCap(): void {
+		if (this.#disposed) return;
 		const cap = this.#maxIdleAgents;
 		if (cap <= 0 || this.#adopted.size <= cap) return;
-		const idle: [id: string, adopted: AdoptedAgent][] = [];
-		for (const entry of this.#adopted) {
-			const [id, adopted] = entry;
-			const ref = adopted.ref;
-			if (ref.status !== "idle" || !ref.session || ref.session.ircWakesPending) continue;
-			if (this.#parks.has(id) || this.#registry.get(id) !== ref) continue;
-			idle.push(entry);
-		}
+		const idle = this.#idleCapCandidates();
 		const excess = idle.length - cap;
-		if (excess <= 0) return;
+		for (let index = 0; index < excess; index++) void this.#park(idle[index]![0], false);
+	}
+
+	#idleCapCandidates(): Array<[id: string, adopted: AdoptedAgent]> {
+		const idle: Array<[id: string, adopted: AdoptedAgent]> = [];
+		for (const [id, adopted] of this.#adopted) {
+			const ref = adopted.ref;
+			if (!this.#canPark(id, adopted, false) || this.#refusedRevivals.has(ref) || this.#parks.has(id)) continue;
+			idle.push([id, adopted]);
+		}
 		idle.sort((a, b) => a[1].idleSince - b[1].idleSince);
-		for (let i = 0; i < excess; i++) void this.park(idle[i][0]);
+		return idle;
 	}
 }
 

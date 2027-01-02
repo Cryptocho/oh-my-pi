@@ -10359,6 +10359,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#eval.getKernelOwnerId();
 	}
 
+	/** Whether disposing this session would discard retained Python or JavaScript runtime state. */
+	hasRetainedEvalState(): boolean {
+		return this.#eval.hasRetainedState();
+	}
+
 	/** Current session display name, if set */
 	get sessionName(): string | undefined {
 		return this.sessionManager.getSessionName();

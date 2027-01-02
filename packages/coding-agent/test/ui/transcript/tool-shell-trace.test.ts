@@ -70,6 +70,18 @@ describe("a bash call's shell presentation", () => {
 		resetSettingsForTest();
 	});
 
+	it("keeps a retired card readable without creating a shell frame just to discard it", () => {
+		const call = new ToolCall({ id: "undrawn", name: "bash", args: { command: "echo done" } });
+		call.setArgsComplete();
+		call.updateResult({ content: [{ type: "text", text: "done\n" }] }, false);
+		call.dispose();
+
+		// A block can still be listed for one last paint, even if it was never drawn.
+		expect(call.state().isPartial).toBe(false);
+		expect(call.state().renderContext?.output).toBe("done");
+		expect(presentationOf(call)).toBeUndefined();
+	});
+
 	it("keeps showing what a stopped command ran once its last result arrives without a trace", async () => {
 		const command = "for n in 1 2; do echo $n; done";
 		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });

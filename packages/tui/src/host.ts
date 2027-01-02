@@ -179,6 +179,8 @@ type Renderer = Pick<
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
 	stop(): void;
+	/** Drop paint environments only after the driver has written any deferred frames. */
+	releasePaintCaches(): void;
 };
 
 /** Start the driver and render `surface` in the terminal. */
@@ -286,10 +288,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			openSearch: () => backend.openSearch(),
 			copySelection: () => backend.copySelection(),
 			extendSelection: motion => backend.extendSelection(motion),
+			releasePaintCaches: () => backend.releasePaintCaches(),
 			async suspend(run) {
 				backend.renderNow();
 				backend.stop();
 				await driver.stop();
+				backend.releasePaintCaches();
 				try {
 					return await run();
 				} finally {
@@ -341,6 +345,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				renderer.stop();
 			} finally {
 				await driver.stop();
+				renderer.releasePaintCaches();
 			}
 		},
 	};

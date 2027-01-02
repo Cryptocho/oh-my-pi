@@ -1,12 +1,13 @@
 import type { Agent } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
+import { disposeVmContextsByOwner, hasVmContextOwnedBy } from "../eval/js/context-manager";
 import { namespaceSessionId as namespaceJsSessionId } from "../eval/js";
 import { namespaceSessionId as namespacePythonSessionId } from "../eval/py";
 import {
 	disposeKernelSessionsByOwner,
 	executePython as executePythonCommand,
+	livePythonKernelsOwnedBy,
 	type PythonResult,
 } from "../eval/py/executor";
 import { defaultEvalSessionId } from "../eval/session-id";
@@ -143,6 +144,15 @@ export class EvalRunner {
 	/** Returns the stable owner shared by eval and session-owned tools. */
 	getKernelOwnerId(): string {
 		return this.#kernelOwnerId;
+	}
+
+	/** Whether parking this session would discard a live Python or JavaScript runtime. */
+	hasRetainedState(): boolean {
+		return (
+			this.isRunning ||
+			livePythonKernelsOwnedBy(this.#kernelOwnerId).length > 0 ||
+			hasVmContextOwnedBy(this.#kernelOwnerId)
+		);
 	}
 
 	/** Returns this session's eval executor id, shared by the eval tool and user Python shortcuts. */

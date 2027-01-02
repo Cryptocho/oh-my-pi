@@ -25,7 +25,6 @@ import {
 import { isSeparator } from "../src/ui/overlays/pickers/model-browser-state";
 import { ModelHub } from "../src/ui/overlays/pickers/model-hub";
 import { ModelHubState, resetProviderAutoRefreshGuard } from "../src/ui/overlays/pickers/model-hub-state";
-import { prewarmModelPicker } from "../src/ui/overlays/pickers/model-picker";
 import { fuzzyRank } from "../src/utils/fuzzy";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
@@ -247,14 +246,9 @@ describe("ModelHub", () => {
 	});
 
 	describe("role chips and roles view", () => {
-		test("a prewarmed chat picker opens the hub without resolving roles again or hiding kind runners", async () => {
+		test("the first model-hub open resolves roles and kind runners on demand", () => {
 			const settings = Settings.isolated({ modelRoles: { image: "test/image-model" } });
-			const registry = Object.assign(
-				makeRegistry(() => [CHAT, IMAGE]),
-				{ prewarmCatalog: () => undefined },
-			);
-			await prewarmModelPicker({ source: createModelBrowserSource(settings), registry, scopedModels: [CHAT] });
-
+			const registry = makeRegistry(() => [CHAT, IMAGE]);
 			const source = createModelBrowserSource(settings);
 			const resolve = vi.spyOn(source, "resolveRoleValue");
 			const hub = new ModelHubState(source, registry, [{ model: CHAT }], {
@@ -266,7 +260,7 @@ describe("ModelHub", () => {
 				expect(hub.roles.image?.model).toBe(IMAGE);
 				expect(hub.availableItems.map(item => item.model)).toContain(IMAGE);
 				expect(buildSessionModelScope(source, registry, [CHAT]).items.map(item => item.model)).toEqual([CHAT]);
-				expect(resolve).not.toHaveBeenCalled();
+				expect(resolve).toHaveBeenCalled();
 			} finally {
 				hub.dispose();
 			}

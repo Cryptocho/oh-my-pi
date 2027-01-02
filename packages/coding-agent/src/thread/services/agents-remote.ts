@@ -151,6 +151,10 @@ export class RemoteAgentLifecycle
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
 	}
 
+	pin(_id: string): () => void {
+		throw new Error("Focused-agent pins are managed by the main-thread lifecycle");
+	}
+
 	releaseOwned(_ownerKey: string): Promise<void> {
 		return Promise.reject(new Error("Top-level sessions, which own agents, end on the main thread"));
 	}

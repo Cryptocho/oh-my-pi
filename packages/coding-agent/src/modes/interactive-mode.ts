@@ -34,7 +34,6 @@ import { actionKey } from "../ui/keys/hints";
 import { type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
 import {
-	$env,
 	errorMessage,
 	formatDuration,
 	getActiveProfile,
@@ -2526,11 +2525,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#predictStatusForNextLaunch();
 			work?.();
 			this.composer.warmAutocomplete();
-			this.session.prewarmModelConnection();
-			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) this.#inputController.prewarmTinyTitleModel();
-			this.#selectorController
-				.warmModelPicker(this.#dialogLifetime.signal)
-				.catch(error => logger.warn("Model picker prewarm failed", { error: String(error) }));
 		};
 		this.#cancelStartupBackground = cancel;
 		timer = setTimeout(run, STARTUP_BACKGROUND_QUIET_MS).unref();

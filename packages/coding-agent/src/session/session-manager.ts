@@ -142,6 +142,7 @@ import {
 	readSessionHeaderId,
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
+	containsBlobRef,
 	type SessionLoadResult,
 	visitEntriesFromFile,
 } from "./session-loader";
@@ -481,6 +482,20 @@ function taskUsageFrom(details: unknown): Usage | undefined {
 	if (details === null || typeof details !== "object") return undefined;
 	const maybeUsage = (details as Record<string, unknown>).usage;
 	return maybeUsage !== null && typeof maybeUsage === "object" ? (maybeUsage as Usage) : undefined;
+}
+
+function coldPayloadKeys(message: SessionMessageEntry["message"]): readonly string[] {
+	switch (message.role) {
+		case "assistant":
+			return ["content", "providerPayload"];
+		case "toolResult":
+			// Task details stay hot because the usage index reads them on rebuild.
+			return message.toolName === "task" ? ["content"] : ["content", "details"];
+		case "user":
+			return ["content"];
+		default:
+			return [];
+	}
 }
 
 function entryUsage(entry: SessionEntry): Usage | undefined {
@@ -2081,6 +2096,7 @@ export class SessionManager {
 				}
 			} while (this.#atomicRewriteDirty);
 
+			this.#stowColdEntries();
 			this.#fileIsCurrent = true;
 			this.#rewriteRequired = false;
 			this.#hasTitleSlot = true;
@@ -2418,6 +2434,7 @@ export class SessionManager {
 						this.#rewriteSynchronously();
 						return;
 					}
+					this.#stowColdEntries();
 					if (!this.#sessionFileRelocating || targetPath === this.#sessionFile) {
 						this.#fileIsCurrent = true;
 						this.#materializeBreadcrumb();
@@ -2428,6 +2445,7 @@ export class SessionManager {
 				return;
 			}
 			this.#recordFullRewrite(body.bytes);
+			this.#stowColdEntries();
 			// Only mark the manager current when writing the active session path.
 			// Mid-move writes update the live relocation path; `#sessionFile` is
 			// still the pre-repoint source until moveTo repoints it.
@@ -3042,6 +3060,7 @@ export class SessionManager {
 		this.#entries = retained;
 		this.#index.rebuild(retained);
 		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
+		this.#stowColdEntries();
 	}
 
 	#draftPath(): string | null {
@@ -3218,6 +3237,7 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 		this.#adoptedArtifactManager = null;
 
+		this.#stowColdEntries();
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 	}
 
@@ -3491,12 +3511,24 @@ export class SessionManager {
 			const hotBlobResolutions = new Map<string, Promise<string>>();
 			for (const entry of entries) {
 				const needsColdReload = !coldContext.has(entry.id) && SessionManager.#hasColdPayload(entry);
-				await resolveBlobRefsInEntries([entry], this.#blobs, needsColdReload ? undefined : hotBlobResolutions);
+				// Stowed historical payloads already record whether they contained
+				// external blob refs. Avoid opening every cold field just to prove
+				// that ordinary text has nothing to hydrate; images still follow
+				// the existing eager-resolution path so rewind and transcript reads
+				// retain their established behavior. Compactions still take the
+				// loader path because it also repairs legacy truncated frames.
+				if (
+					coldContext.has(entry.id) ||
+					entry.type === "compaction" ||
+					containsBlobRef(entry, (holder, key) => loadedCold?.hasBlobReference(holder, key))
+				) {
+					await resolveBlobRefsInEntries([entry], this.#blobs, needsColdReload ? undefined : hotBlobResolutions);
+				}
 				if (!coldContext.has(entry.id)) {
 					loadedCold = SessionManager.#stowEntry(entry, resolvedSessionFile, this.#storage, loadedCold);
 				}
 			}
-			if (loadedCold && !entries.some(SessionManager.#hasColdPayload)) {
+			if (loadedCold && !entries.some(SessionManager.#hasColdPayload) && !loadedCold.hasReusableSpilledFields()) {
 				loadedCold.close();
 				loadedCold = undefined;
 			}
@@ -5243,8 +5275,14 @@ export class SessionManager {
 		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
 		if (this.#cold === null) return;
 		const context = this.#coldContextEntryIds();
+		const activeMessages = new Set<object>();
 		for (const entry of this.#entries) {
-			if (!context.has(entry.id)) this.#stowColdEntry(entry);
+			if (context.has(entry.id) && entry.type === "message") activeMessages.add(entry.message);
+		}
+		for (const entry of this.#entries) {
+			if (!context.has(entry.id) && !(entry.type === "message" && activeMessages.has(entry.message))) {
+				this.#stowColdEntry(entry);
+			}
 		}
 	}
 
@@ -5278,24 +5316,20 @@ export class SessionManager {
 		cold: ColdStore | null | undefined,
 	): ColdStore | null | undefined {
 		if (!(storage instanceof FileSessionStorage) || cold === null || entry.type !== "message") return cold;
+		const message = entry.message;
+		const keys = coldPayloadKeys(message);
+		if (
+			!keys.some(key => {
+				const descriptor = Object.getOwnPropertyDescriptor(message, key);
+				return descriptor !== undefined && "value" in descriptor && descriptor.value !== undefined;
+			})
+		) {
+			return cold;
+		}
 		cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
 		if (!cold) return null;
-		const message = entry.message;
 		let stowed = false;
-		switch (message.role) {
-			case "assistant":
-				stowed = cold.stow(message, "content");
-				stowed = cold.stow(message, "providerPayload") || stowed;
-				break;
-			case "toolResult":
-				stowed = cold.stow(message, "content");
-				// Task details remain hot because the usage index reads them on rebuild.
-				if (message.toolName !== "task") stowed = cold.stow(message, "details") || stowed;
-				break;
-			case "user":
-				stowed = cold.stow(message, "content");
-				break;
-		}
+		for (const key of keys) stowed = cold.stow(message, key) || stowed;
 		// Cached model conversions can retain a payload after the journal entry is stowed.
 		if (stowed) invalidateMessageCache(message);
 		return cold;
@@ -5664,12 +5698,14 @@ export class SessionManager {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
+		this.#stowColdEntries();
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
 	resetLeaf(): void {
 		this.#branchNavigationRevision++;
 		this.#setLeaf(null);
+		this.#stowColdEntries();
 	}
 
 	/**

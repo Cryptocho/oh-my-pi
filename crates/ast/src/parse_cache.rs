@@ -55,12 +55,10 @@ const COST_PER_MARKDOWN_NODE: usize = 256;
 
 /// Budget for all retained slots, in [`tree_cost`] bytes.
 ///
-/// The smallest budget under which re-reading a working set of large
-/// (150-350 KB) files caches as well as the old source-length bound did;
-/// typical sessions stay at a fraction of it. One hot ~2 MB file can still be
-/// cached (it evicts everything else, which is what LRU should do when that
-/// file *is* the working set).
-pub const MAX_RETAINED_BYTES: usize = 64 << 20;
+/// Keep a few recent trees available for repeated or adjacent reads without
+/// retaining a large working set of older files. One hot file can still use
+/// most of the budget when its tree fits.
+pub const MAX_RETAINED_BYTES: usize = 12 << 20;
 
 /// Largest source worth parsing for retention.
 ///
@@ -72,11 +70,9 @@ pub const MAX_RETAINED_BYTES: usize = 64 << 20;
 pub const MAX_ENTRY_SOURCE_BYTES: usize =
 	MAX_RETAINED_BYTES / (COST_PER_SOURCE_BYTE + COST_PER_NODE / 4);
 
-/// Slot ceiling, independent of size.
-///
-/// Bounds the LRU scan and the path scan. Twelve covers the realistic hot set
-/// for a coding agent (the handful of files being read and edited).
-pub const MAX_ENTRIES: usize = 12;
+/// Slot ceiling, independent of size. Keeping only the most recent few trees
+/// bounds retention even when their estimated costs are unusually low.
+pub const MAX_ENTRIES: usize = 3;
 
 /// Estimated heap retained by a cached `tree` over `code`.
 ///
@@ -790,7 +786,7 @@ mod tests {
 
 	#[test]
 	fn a_path_keeps_its_current_and_previous_version_only() {
-		let mut cache = cache(MAX_ENTRIES, MAX_RETAINED_BYTES);
+		let mut cache = cache(4, MAX_RETAINED_BYTES);
 		let (v1, v2, v3) = ("const a = 1;\n", "const a = 2;\n", "const a = 3;\n");
 		let other = "const b = 1;\n";
 		put(&mut cache, v1, Some("a.ts"));

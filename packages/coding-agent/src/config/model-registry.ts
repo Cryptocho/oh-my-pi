@@ -26,7 +26,6 @@ import {
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
-import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
 import { applyCatalogMetrics, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import {
 	areModelCacheRowsAbsent,
@@ -80,7 +79,7 @@ import { groupModelCandidates, resolveProviderModelReference } from "../config/m
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
 import { redactUrlForLog } from "../utils/redact-url";
-import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
+import { runSlicedWork } from "../utils/sliced-work";
 import { type ApiKeyResolverModel, type ApiKeyResolverOptions, createApiKeyResolver } from "./api-key-resolver";
 import { ConfigError, type ConfigFile, type LoadResult } from "./config-file";
 import {
@@ -4731,78 +4730,6 @@ export class ModelRegistry {
 		const models = this.#composeStaticModels(matchingProviders);
 		this.#providerLookupSnapshots.set(normalizedProvider, models);
 		return models;
-	}
-
-	/**
-	 * Composes the full catalog ahead of its first reader (the model picker),
-	 * in slices ({@link runSlicedWork}) that yield the event loop: the cached
-	 * provider slices, then every bundled row's window policies (memoized on
-	 * the row), then the snapshot itself, which then reuses all of it. A reader
-	 * arriving first just does the rest. Undefined when the catalog is already
-	 * composed or the work fit in the first slice.
-	 */
-	prewarmCatalog(): Promise<void> | undefined {
-		if (this.#hasFullSnapshot) return undefined;
-		return runSlicedWork(this.#catalogPrewarmWork());
-	}
-
-	/** The work of {@link prewarmCatalog}; it may pause at every `yield` and stops once a reader composed the catalog. */
-	*#catalogPrewarmWork(): Generator<void | typeof END_SLICE, void, undefined> {
-		if (this.#startupCatalog?.descriptor) {
-			yield END_SLICE;
-			if (this.#hasFullSnapshot) return;
-			const standard = this.#startupCatalog && this.#startupStandardBase(this.#startupCatalog, true);
-			if (standard) {
-				this.#startupCatalog = undefined;
-				this.#ensureFullSnapshot(standard);
-				return;
-			}
-		}
-		const now = Date.now();
-		for (const providerId of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
-			if (!this.#pendingStandardCacheProviders.has(providerId)) continue;
-			// The parse is memoized per payload, so the slice load below reads the same
-			// rows: their window policies are resolved here a row per step.
-			const cache = readModelCache<Api>(
-				this.#resolveStartupModelCacheProviderId(providerId),
-				STANDARD_MODEL_CACHE_TTL_MS,
-				Date.now,
-				this.#cacheDbPath,
-			);
-			yield;
-			for (const row of cache?.models ?? []) {
-				if (row.provider !== providerId) continue;
-				this.#prewarmModel(row, now);
-				yield;
-			}
-			if (this.#hasFullSnapshot) return;
-			if (this.#pendingStandardCacheProviders.has(providerId)) this.#getCachedStandardModels(new Set([providerId]));
-			yield;
-		}
-		for (const provider of getBundledProviders()) {
-			const providerOverride = this.#providerOverrides.get(provider);
-			for (const bundled of getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[]) {
-				this.#prewarmModel(
-					providerOverride ? this.#overriddenBuiltInModel(bundled, providerOverride, now) : bundled,
-					now,
-				);
-				yield;
-			}
-		}
-		for (const discovered of [...this.#cachedDiscoverableModels, ...this.#runtimeDiscoveredModels]) {
-			this.#prewarmModel(discovered, now);
-			yield;
-		}
-		getBundledModelReferenceIndex();
-		// The composition reuses all of the above but still runs as one step: let it start a slice.
-		yield END_SLICE;
-		if (!this.#hasFullSnapshot) this.#ensureFullSnapshot();
-	}
-
-	/** The memoized per-row work a composition does for `model`: its window policies and metric lookup keys. */
-	#prewarmModel(model: Model<Api>, now: number): void {
-		if (!model.contextWindowAuthoritative) this.#contextWindowResolution(model, now);
-		if (!this.#catalogMetrics.isEmpty) this.#catalogMetrics.resolve(model);
 	}
 
 	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */

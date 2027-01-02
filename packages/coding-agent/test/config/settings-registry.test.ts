@@ -25,7 +25,12 @@ import {
 	cfgTopK,
 	cfgTopP,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskAgentIdleTtlMs,
+	cfgTaskMaxConcurrency,
+	cfgTaskMaxIdleAgents,
+	cfgTaskWorkerThreads,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgToolInterceptorRules, DEFAULT_TOOL_INTERCEPTOR_RULES } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { cfgSearxngBasicPassword, cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -41,6 +46,16 @@ const resolved = (setting: { get(s: Settings): unknown; provenance(s: Settings):
 
 describe("settings registry", () => {
 	const box = useSettingsSandbox();
+
+	it("keeps subagent workers opt-in and preserves explicit limits with prompt idle parking defaults", () => {
+		const defaults = Settings.isolated();
+		expect(cfgTaskWorkerThreads.get(defaults)).toBe(0);
+		expect(cfgTaskAgentIdleTtlMs.get(defaults)).toBe(30_000);
+		expect(cfgTaskMaxIdleAgents.get(defaults)).toBe(4);
+
+		const explicit = Settings.isolated({ "task.workerThreads": 2 });
+		expect(cfgTaskWorkerThreads.get(explicit)).toBe(2);
+	});
 
 	it("ranks a runtime override over an override env, that env over persisted layers, and a fallback env only over the default", () => {
 		Bun.env.PI_EDIT_FUZZY = "0";

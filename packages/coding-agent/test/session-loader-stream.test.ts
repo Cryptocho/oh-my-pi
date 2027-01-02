@@ -7,8 +7,8 @@ import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
-// Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
-// parseSessionContent on identical content. loadEntriesFromFileStream works on any file size (8MiB is only
+// Parity contract for the ≥1MiB streaming loader: it must produce the SAME entries + titleSlot as
+// parseSessionContent on identical content. loadEntriesFromFileStream works on any file size (1MiB is only
 // the routing decision in loadEntriesFromFile), so small fixtures exercise the full code path.
 
 const ISO = "2026-06-29T12:00:00.000Z";

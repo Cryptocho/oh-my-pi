@@ -31,6 +31,7 @@ import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
+import { containsBlobRef } from "./blob-ref-scan";
 import { readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
@@ -41,7 +42,7 @@ import {
 
 const LF = new Uint8Array([0x0a]);
 
-const STREAM_LOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
+const STREAM_LOAD_THRESHOLD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_ENTRIES = 8_192;
 /**
@@ -52,6 +53,8 @@ const STREAM_YIELD_ENTRIES = 8_192;
 const STREAM_FIRST_READ_BYTES = 64 * 1024;
 const STREAM_READ_BYTES = 1 * 1024 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
+
+export { containsBlobRef };
 
 /**
  * Complete optional accounting fields from persisted/imported assistant turns.
@@ -723,27 +726,6 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
 
 	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey);
-}
-
-/**
- * Cheap synchronous precheck: does this value's tree contain any `blob:sha256:` string?
- * Early-exits on the first hit, so blob-free entries skip the
- * {@link collectBlobRefSites} descent entirely. Conservative — a blob ref in a
- * non-resolved position still returns true, which only costs an extra (no-op) walk.
- */
-function containsBlobRef(value: unknown): boolean {
-	if (typeof value === "string") return isBlobRef(value);
-	if (Array.isArray(value)) {
-		for (const item of value) {
-			if (containsBlobRef(item)) return true;
-		}
-		return false;
-	}
-	if (typeof value !== "object" || value === null) return false;
-	for (const key in value) {
-		if (containsBlobRef((value as Record<string, unknown>)[key])) return true;
-	}
-	return false;
 }
 
 /**

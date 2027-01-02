@@ -47,6 +47,8 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
  */
 export class SessionFocusController {
 	#focusedAgentId: string | undefined;
+	/** Keeps a focused child live through idle TTL/cap parking until view exit. */
+	#releaseFocusPin: (() => void) | undefined;
 	/** Session currently attached while focused; undefined when unfocused. */
 	#attachedSession: AgentViewSession | undefined;
 	#focusAttachment: Promise<void> | undefined;
@@ -87,9 +89,10 @@ export class SessionFocusController {
 
 	/** Focus agent `id` as focus request `request`, which drops once a newer request is made. */
 	async #focus(id: string, request: number): Promise<void> {
+		const lifecycle = this.lifecycle();
 		let session: AgentViewSession;
 		try {
-			const live = await this.lifecycle().ensureLive(id);
+			const live = await lifecycle.ensureLive(id);
 			// Main-thread handles are local sessions or mirrors of worker-homed ones, both viewable; only a
 			// worker's peer handle (a session homed on another thread, seen from a worker) is not.
 			if (!isAgentViewSession(live)) {
@@ -112,6 +115,8 @@ export class SessionFocusController {
 		if (sameSession) {
 			if (!attachment) return;
 		} else {
+			const previousPin = this.#releaseFocusPin;
+			this.#releaseFocusPin = lifecycle.pin(id);
 			++this.#attachGeneration;
 			this.#focusedAgentId = id;
 			this.#attachedSession = session;
@@ -120,6 +125,7 @@ export class SessionFocusController {
 			this.#registryUnsubscribe ??= this.registry.onChange(e => this.#onRegistryEvent(e));
 			attachment = this.#attach(session);
 			this.#focusAttachment = attachment;
+			previousPin?.();
 		}
 		try {
 			await attachment;
@@ -159,6 +165,8 @@ export class SessionFocusController {
 		if (!this.#focusedAgentId) return;
 		this.#focusedAgentId = undefined;
 		this.#attachedSession = undefined;
+		this.#releaseFocusPin?.();
+		this.#releaseFocusPin = undefined;
 		await this.#attach(this.ctx.session);
 	}
 
@@ -168,6 +176,8 @@ export class SessionFocusController {
 		// teardown: invalidate both generations the way leave-main does.
 		this.#focusRequestSeq++;
 		++this.#attachGeneration;
+		this.#releaseFocusPin?.();
+		this.#releaseFocusPin = undefined;
 		this.#registryUnsubscribe?.();
 		this.#registryUnsubscribe = undefined;
 	}
@@ -313,6 +323,8 @@ export class SessionFocusController {
 			if (generation === this.#attachGeneration) {
 				this.#focusedAgentId = undefined;
 				this.#attachedSession = undefined;
+				this.#releaseFocusPin?.();
+				this.#releaseFocusPin = undefined;
 				// Keep a failed main replay subscribed; never recursively recover it.
 				if (target !== this.ctx.session) {
 					try {

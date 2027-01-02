@@ -44,6 +44,7 @@ function makeFakeSession(): FakeSession {
 	const communicated: CustomMessage[] = [];
 	const session = {
 		isStreaming: true,
+		hasRetainedEvalState: () => false,
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			if (nextError) {
 				const err = nextError;
@@ -245,7 +246,10 @@ describe("IRC", () => {
 			});
 			const dispose = Promise.withResolvers<void>();
 			globalStub.session.dispose = () => dispose.promise;
-			AgentLifecycleManager.global().adopt("0-Sub", { idleTtlMs: 0 });
+			AgentLifecycleManager.global().adopt("0-Sub", {
+				idleTtlMs: 0,
+				revive: async () => makeFakeSession().session,
+			});
 			const parking = AgentLifecycleManager.global().park("0-Sub");
 
 			const customRegistry = new AgentRegistry();

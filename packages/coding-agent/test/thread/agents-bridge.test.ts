@@ -138,8 +138,15 @@ describe("agent bridging across subagent workers", () => {
 		const remote = mirrorOf(ref.session);
 		expect(remote.instanceKey).toBe(key);
 		expect(remote.home).toBe(worker.threadId);
+		expect(await remote.hasRetainedEvalState()).toBe(false);
 		expect(key.startsWith(`${worker.threadId}:`)).toBe(true);
 		expect(worker.load).toBe(1);
+		await probe.setEvalState("W1", true);
+		await waitFor(() => remote.hasRetainedEvalState());
+		expect(remote.hasRetainedEvalState()).toBe(true);
+		await probe.setEvalState("W1", false);
+		await waitFor(() => !remote.hasRetainedEvalState());
+		expect(remote.hasRetainedEvalState()).toBe(false);
 
 		const runStates: string[] = [];
 		remote.subscribeRunState(state => runStates.push(state));
@@ -287,6 +294,7 @@ describe("agent bridging across subagent workers", () => {
 			isPeer: true,
 			key: main.instanceKey,
 			isStreaming: false,
+			hasRetainedEvalState: false,
 			messageCount: 0,
 			sessionFile: undefined,
 			canonical: true,

@@ -3469,7 +3469,7 @@ async function createAgentSessionScoped(
 						// model: any value derived from the earlier fallback model's
 						// `thinking.defaultLevel` must not become sticky.
 						adoptThinkingForModel(restoredModel);
-						void prewarmModelConnection(restoredModel);
+						if (!options.deferInteractiveStartupWork) void prewarmModelConnection(restoredModel);
 						return true;
 					}
 				}
@@ -3785,7 +3785,7 @@ async function createAgentSessionScoped(
 					);
 					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
 				}
-				void prewarmModelConnection(selectedModel);
+				if (!options.deferInteractiveStartupWork) void prewarmModelConnection(selectedModel);
 				break;
 			}
 			if (!model) {
@@ -3807,7 +3807,7 @@ async function createAgentSessionScoped(
 					model = parentFallback.model;
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
-					void prewarmModelConnection(parentFallback.model);
+					if (!options.deferInteractiveStartupWork) void prewarmModelConnection(parentFallback.model);
 					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
 				}
 			}
@@ -3845,7 +3845,7 @@ async function createAgentSessionScoped(
 				// `pickInitialThinkingLevel` closes over `defaultRoleSpec`,
 				// so the role's explicit selector (e.g. `:max`) now applies.
 				adoptThinkingForModel(resolvedDefaultModel);
-				void prewarmModelConnection(resolvedDefaultModel);
+				if (!options.deferInteractiveStartupWork) void prewarmModelConnection(resolvedDefaultModel);
 				return true;
 			};
 
@@ -3919,7 +3919,7 @@ async function createAgentSessionScoped(
 						restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
 					}
 					adoptThinkingForModel(resolved.model);
-					void prewarmModelConnection(resolved.model);
+					if (!options.deferInteractiveStartupWork) void prewarmModelConnection(resolved.model);
 					return true;
 				}
 				return false;

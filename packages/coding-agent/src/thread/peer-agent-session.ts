@@ -129,6 +129,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("hasPendingWake");
 	}
 
+	hasRetainedEvalState(): boolean {
+		return this.#field("hasRetainedEvalState");
+	}
+
 	get imagineModeEnabled(): boolean {
 		return this.#field("imagineModeEnabled");
 	}

@@ -2,6 +2,7 @@ import * as path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { EvalRunner, type EvalRunnerHost } from "@oh-my-pi/pi-coding-agent/session/eval-runner";
 import type {
 	KernelExecuteResult,
 	KernelShutdownResult,
@@ -9,7 +10,12 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
-import { formatEvalStateContext, getEvalState } from "@oh-my-pi/pi-coding-agent/eval/state";
+import {
+	formatEvalStateContext,
+	getEvalState,
+	subscribeEvalState,
+	updateEvalState,
+} from "@oh-my-pi/pi-coding-agent/eval/state";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 const OK_RESULT: KernelExecuteResult = {
@@ -74,6 +80,38 @@ afterEach(async () => {
 });
 
 describe("python eval state reporting", () => {
+	it("notifies the owner on alive/dead transitions and stops after unsubscribe", () => {
+		const ownerId = "eval-state-notify-owner";
+		const session = {
+			cwd: process.cwd(),
+			getEvalSessionId: () => "eval-state-notify-session",
+			getEvalKernelOwnerId: () => ownerId,
+		} as ToolSession;
+		const changes: number[] = [];
+		const unsubscribe = subscribeEvalState(ownerId, () => changes.push(changes.length));
+		updateEvalState(session, { language: "js", kernelId: "notify-kernel", alive: true });
+		updateEvalState(session, { language: "js", kernelId: "notify-kernel", alive: false });
+		unsubscribe();
+		updateEvalState(session, { language: "js", kernelId: "notify-kernel", alive: true });
+
+		expect(changes).toEqual([0, 1]);
+	});
+
+	it("reports a retained Python kernel until it exits", async () => {
+		const ownerId = "eval-parking-owner";
+		const kernel = new FakeKernel("py-retained-state");
+		const { options } = setup("eval-parking-state", kernel);
+		const runner = new EvalRunner({} as unknown as EvalRunnerHost, { kernelOwnerId: ownerId });
+
+		expect(runner.hasRetainedState()).toBe(false);
+		await executePython("receipt = 42", { ...options, kernelOwnerId: ownerId });
+		expect(runner.hasRetainedState()).toBe(true);
+
+		kernel.die();
+		await kernel.whenDead();
+		expect(runner.hasRetainedState()).toBe(false);
+	});
+
 	it("lists a retained Python kernel in the host registry across load, death, and replacement", async () => {
 		const first = new FakeKernel("py-first");
 		const second = new FakeKernel("py-second");

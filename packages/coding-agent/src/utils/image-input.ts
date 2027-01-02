@@ -133,11 +133,12 @@ function jpegStreamIsComplete(bytes: Uint8Array): boolean {
  * `IEND` trailer, so header sniffing and chunk-framing walks both pass it —
  * while real-world images that decoders render happily do have odd framing, so
  * a structural walk rejects payloads providers accept. Decoding is the ground
- * truth on both sides. Callers on hot paths must cache the verdict.
+ * truth on both sides. Callers that already hold the raw bytes can pass them to
+ * skip an otherwise redundant base64 decode.
  */
-export async function imageDecodeFailureReason(image: ImageContent): Promise<string | null> {
-	const decoded = decodeBase64ImageData(image.data);
-	if (decoded.reason !== undefined) return decoded.reason;
+export async function imageDecodeFailureReason(image: ImageContent, inputBytes?: Uint8Array): Promise<string | null> {
+	const decoded = inputBytes ? { bytes: inputBytes } : decodeBase64ImageData(image.data);
+	if ("reason" in decoded && decoded.reason !== undefined) return decoded.reason;
 	const { bytes } = decoded;
 	const detected = parseImageMetadata(bytes);
 	if (detected && detected.mimeType !== image.mimeType.toLowerCase()) {

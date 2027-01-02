@@ -454,8 +454,8 @@ function encodedResult(
  *  4. If still too large, walk a dimension-scale ladder × quality ladder.
  *  5. If still too large, return the smallest variant produced.
  *
- * The source is decoded and resized once per target size; the format/quality ladder
- * re-encodes from a lossless intermediate at that size.
+ * The quality and dimension ladders re-encode from a lossless intermediate at
+ * each size. Initial format candidates run serially to bound encoder overlap.
  *
  * A source with translucent pixels keeps its alpha: it resizes premultiplied (`Bun.Image`
  * resamples straight alpha, bleeding the color under transparent pixels into the edges)
@@ -608,25 +608,17 @@ export async function resizeImage(
 				const image = new Bun.Image(source);
 				return width === undefined || height === undefined ? image : image.resize(width, height);
 			};
-			const candidates = await Promise.all([
-				...(translucent
-					? []
-					: [
-							pipeline()
-								.jpeg({ quality })
-								.bytes()
-								.then(b => ({ buffer: b, mimeType: "image/jpeg" })),
-						]),
-				...(opts.excludeWebP
-					? []
-					: [
-							pipeline()
-								.webp({ quality })
-								.bytes()
-								.then(b => ({ buffer: b, mimeType: "image/webp" })),
-						]),
-			]);
-			return pickSmallest(...candidates);
+			let best: EncodedCandidate | undefined;
+			if (!translucent) {
+				const buffer = await pipeline().jpeg({ quality }).bytes();
+				best = { buffer, mimeType: "image/jpeg" };
+			}
+			if (!opts.excludeWebP) {
+				const buffer = await pipeline().webp({ quality }).bytes();
+				if (!best || buffer.length < best.buffer.length) best = { buffer, mimeType: "image/webp" };
+			}
+			if (!best) throw new Error("resizeImage: no lossy encoder is available for this image");
+			return best;
 		}
 
 		// Quality ladder — more aggressive steps for tighter budgets
@@ -636,7 +628,7 @@ export async function resizeImage(
 		let finalWidth = targetWidth;
 		let finalHeight = targetHeight;
 
-		// First attempt: resize to target and try PNG/JPEG (+ WebP) in parallel, pick the
+		// First attempt: resize to target and try PNG/JPEG (+ WebP) serially, pick the
 		// smallest. PNG wins for line art / few-color UI; JPEG wins for photographic
 		// content; WebP usually beats JPEG by 25–35% but is disabled when OMP_NO_WEBP is
 		// set because many local inference backends (llama.cpp STB) don't decode it.
@@ -648,10 +640,8 @@ export async function resizeImage(
 			targetPng = await resizedPng(targetWidth, targetHeight);
 			firstLossy = lossy ? await encodeLossy(targetPng, opts.jpegQuality) : undefined;
 		} else {
-			[targetPng, firstLossy] = await Promise.all([
-				resizedPng(targetWidth, targetHeight),
-				encodeLossy(inputBuffer, opts.jpegQuality, targetWidth, targetHeight),
-			]);
+			firstLossy = lossy ? await encodeLossy(inputBuffer, opts.jpegQuality, targetWidth, targetHeight) : undefined;
+			targetPng = await resizedPng(targetWidth, targetHeight);
 		}
 		let best: EncodedCandidate = { buffer: targetPng, mimeType: "image/png" };
 		if (firstLossy) best = pickSmallest(best, firstLossy);

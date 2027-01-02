@@ -283,6 +283,14 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		claimQueued: (bridge, key, ids) => bridge.session(key)?.claimQueued(ids) ?? [],
 		entries: (bridge, key, delta) => bridge.session(key)?.applyEntries(delta),
 		closed: (bridge, key) => bridge.closed(key),
+		evalStateChanged: (bridge, key) => {
+			const session = bridge.session(key);
+			if (!session?.agentId) return;
+			const lifecycle = AgentLifecycleManager.global();
+			if (lifecycle instanceof AgentLifecycleManager) {
+				lifecycle.sessionEvalStateChanged(session.agentId, session.instanceKey);
+			}
+		},
 		read: (_bridge, session, fields) => readSessionFields(session, fields),
 		readMessages: (_bridge, session) => toWireData(session.messages),
 		renderTranscript: (_bridge, session, options) => session.renderTranscript(options),

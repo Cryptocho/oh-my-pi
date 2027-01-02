@@ -141,7 +141,7 @@ import { HistorySearch } from "../../ui/overlays/pickers/history-search";
 import { LogoutAccountSelector } from "../../ui/overlays/pickers/logout-account-selector";
 import { ModelHub, type ModelHubProps } from "../../ui/overlays/pickers/model-hub";
 import type { ModelHubState } from "../../ui/overlays/pickers/model-hub-state";
-import { ModelPicker, type ModelPickerProps, prewarmModelPicker } from "../../ui/overlays/pickers/model-picker";
+import { ModelPicker, type ModelPickerProps } from "../../ui/overlays/pickers/model-picker";
 import { type OAuthAuthState, OAuthSelector } from "../../ui/overlays/pickers/oauth-selector";
 import { ResetUsageSelector } from "../../ui/overlays/pickers/reset-usage-selector";
 import { hasRewindPoint, RewindSelector } from "../../ui/overlays/pickers/rewind-selector";
@@ -1053,25 +1053,6 @@ export class SelectorController {
 	}
 
 	/**
-	 * Builds what the first alt+p reads ahead of it, in background slices
-	 * ({@link prewarmModelPicker}), once the startup model discovery settled:
-	 * composing the catalog earlier would make each discovery land recompose it.
-	 */
-	async warmModelPicker(signal: AbortSignal): Promise<void> {
-		const registry = this.ctx.session.modelRegistry;
-		await registry.awaitInitialBackgroundRefresh(signal);
-		if (signal.aborted) return;
-		const viewed = this.ctx.viewSession;
-		await prewarmModelPicker({
-			source: createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
-			registry,
-			scopedModels: this.ctx.session.scopedModels.map(entry => entry.model),
-			currentContextTokens: viewed.getContextUsage()?.tokens ?? 0,
-			signal,
-		});
-	}
-
-	/**
 	 * Session-only model switch (`/switch <selector>`, `/model <selector>`) for the viewed session:
 	 * applies the resolved model without persisting it, like a pick in the alt+p picker.
 	 * A `speed` sets the main session's tier once the switch lands, like `/fast` does.
@@ -1564,8 +1545,8 @@ export class SelectorController {
 		this.#showFullscreenMenu(
 			"model-hub",
 			menu,
-			() =>
-				ModelHub({
+			() => {
+				return ModelHub({
 					source: createModelBrowserSource(this.ctx.settings, model =>
 						this.ctx.session.effectiveServiceTier(model),
 					),
@@ -1583,7 +1564,8 @@ export class SelectorController {
 					onState: state => {
 						hub = state;
 					},
-				}),
+				});
+			},
 			{ onClose: () => (closed = true) },
 		);
 	}

@@ -534,7 +534,7 @@ export class TermBackend {
 	/** Main nodes with rows of their own in terminal history: a separator alone does not count. */
 	readonly #withContent = new Set<UiNode>();
 	/** Covering or `fittable` dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
-	readonly #dockFit = new WeakMap<UiNode, { readonly height: number; readonly block: Block }>();
+	#dockFit = new WeakMap<UiNode, { readonly height: number; readonly block: Block }>();
 	/** The next frame is the shutdown flush (see {@link flush}). */
 	#flushing = false;
 	/**
@@ -646,6 +646,7 @@ export class TermBackend {
 		this.#running = false;
 		this.#leavePointerWindow();
 		this.#closeSearch();
+		this.#hover.set(null);
 		clearTimeout(this.#frame);
 		clearTimeout(this.#tick);
 		this.#frame = undefined;
@@ -654,6 +655,14 @@ export class TermBackend {
 		for (const off of this.#unsubscribe.splice(0)) off();
 		this.#disposeWatch?.();
 		this.#disposeWatch = undefined;
+	}
+
+	/** Release all paint caches after the host's driver has drained deferred history writes. */
+	releasePaintCaches(): void {
+		if (this.#running) return;
+		for (const node of new Set([...this.#surface.main(), ...this.#surface.dock(), ...this.#surface.layer()]))
+			releasePaintTree(node);
+		this.#dockFit = new WeakMap();
 	}
 
 	/**

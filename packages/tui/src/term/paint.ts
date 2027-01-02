@@ -276,6 +276,8 @@ interface CachedNode {
 	[kCache]?: PaintCache;
 }
 
+const disposalHooks = new WeakSet<UiNode>();
+
 /** Most sizes cached per node before the oldest is dropped. */
 const MAX_SIZES_PER_NODE = 4;
 
@@ -289,10 +291,12 @@ export function paintNode(env: PaintEnvironment, node: UiNode, width: number, he
 	let cache = holder[kCache];
 	if (cache && cache.env !== env) releasePaintCache(node);
 	if (!cache || cache.env !== env) {
-		const fresh = cache === undefined;
 		cache = { env, entries: new Map() };
 		holder[kCache] = cache;
-		if (fresh) node.onDispose(() => releasePaintCache(node));
+		if (!disposalHooks.has(node)) {
+			disposalHooks.add(node);
+			node.onDispose(() => releasePaintCache(node));
+		}
 	}
 	let entry = cache.entries.get(size);
 	if (!entry) {
@@ -324,8 +328,10 @@ export function paintNode(env: PaintEnvironment, node: UiNode, width: number, he
 
 /** Drop every cached block of `node`. */
 export function releasePaintCache(node: UiNode): void {
-	const cache = (node as CachedNode)[kCache];
+	const holder = node as CachedNode;
+	const cache = holder[kCache];
 	if (!cache) return;
+	delete holder[kCache];
 	for (const entry of cache.entries.values()) entry.dispose();
 	cache.entries.clear();
 }

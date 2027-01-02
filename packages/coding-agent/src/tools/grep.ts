@@ -922,36 +922,44 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// ranges to the renderer, which hides the continuation rows they exclude.
 				const rangesByMatch = new Map<GrepMatch, LineRange[]>();
 				if (rangesByAbsPath.size > 0) {
-					const filteredMatches: GrepMatch[] = [];
-					for (const match of result.matches) {
+					// Range selectors can fetch far more matches than they keep; compact the
+					// native array in place instead of retaining a second large match array.
+					const matches = result.matches;
+					let keptMatches = 0;
+					const filteredFiles = new Set<string>();
+					const trimContext = (context: GrepMatch["contextBefore"], ranges: LineRange[]) => {
+						if (!context || context.length === 0) return undefined;
+						if (context.every(c => isLineInRanges(c.lineNumber, ranges))) return context;
+						const trimmed = context.filter(c => isLineInRanges(c.lineNumber, ranges));
+						return trimmed.length > 0 ? trimmed : undefined;
+					};
+					for (let index = 0; index < matches.length; index++) {
+						const match = matches[index]!;
 						const abs = resolveSearchResultPath(searchPath, match.path);
 						// Native absolute matches can retain forward slashes on Windows; range keys use path.resolve.
 						const ranges = rangesByAbsPath.get(path.isAbsolute(match.path) ? path.resolve(abs) : abs);
 						if (!ranges) {
 							// Path has no line-range constraint (e.g. a peer entry without `:N-M`).
-							filteredMatches.push(match);
+							matches[keptMatches++] = match;
+							filteredFiles.add(match.path);
 							continue;
 						}
 						if (!isLineInRanges(match.lineNumber, ranges)) continue;
 						// Drop context lines that fall outside the allowed ranges; they would
 						// otherwise leak content the caller explicitly excluded.
-						const trimBefore = match.contextBefore?.filter(c => isLineInRanges(c.lineNumber, ranges));
-						const trimAfter = match.contextAfter?.filter(c => isLineInRanges(c.lineNumber, ranges));
-						const kept: GrepMatch = {
-							...match,
-							contextBefore: trimBefore && trimBefore.length > 0 ? trimBefore : undefined,
-							contextAfter: trimAfter && trimAfter.length > 0 ? trimAfter : undefined,
-						};
-						filteredMatches.push(kept);
+						const trimBefore = trimContext(match.contextBefore, ranges);
+						const trimAfter = trimContext(match.contextAfter, ranges);
+						const kept =
+							trimBefore === match.contextBefore && trimAfter === match.contextAfter
+								? match
+								: { ...match, contextBefore: trimBefore, contextAfter: trimAfter };
+						matches[keptMatches++] = kept;
+						filteredFiles.add(kept.path);
 						rangesByMatch.set(kept, ranges);
 					}
-					result = {
-						matches: filteredMatches,
-						totalMatches: filteredMatches.length,
-						filesWithMatches: new Set(filteredMatches.map(match => match.path)).size,
-						filesSearched: result.filesSearched,
-						limitReached: result.limitReached,
-					};
+					matches.length = keptMatches;
+					result.totalMatches = keptMatches;
+					result.filesWithMatches = filteredFiles.size;
 				}
 				if (archiveDisplayMap.size > 0) {
 					for (const match of result.matches) {

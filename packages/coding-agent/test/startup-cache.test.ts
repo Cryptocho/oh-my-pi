@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as startupCache from "../src/modes/interactive/startup-cache";
@@ -83,21 +83,34 @@ describe("startup cache status prediction", () => {
 });
 
 describe("interactive mode status prediction", () => {
-	const h = useModeHarness("pi-status-prediction-", 24, {
-		"statusLine.segmentOptions": { model: { showProvider: true } },
+	const h = useModeHarness(
+		"pi-status-prediction-",
+		24,
+		{
+			"statusLine.segmentOptions": { model: { showProvider: true } },
+		},
+		"openai/gpt-4.1",
+	);
+	beforeEach(() => {
+		// Interactive startup reads the Remote config under agentDir; keep that
+		// integration pointed at this test's temp tree, not the host profile.
+		vi.spyOn(h.session.settings, "getAgentDir").mockReturnValue(h.dir.path());
 	});
 	afterEach(() => vi.restoreAllMocks());
 
-	/** Run init()'s deferred startup pass, which writes the prediction, against a temporary cache. */
+	/** Run init()'s deferred startup pass and wait for its status prediction write. */
 	async function predictOnStartup(): Promise<StartupCache> {
 		const cache = StartupCache.open(h.dir.join("composer.db"));
 		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
-		// The pass ends with the model-connection prewarm.
-		const startupRan = Promise.withResolvers<void>();
-		vi.spyOn(h.session, "prewarmModelConnection").mockImplementation(() => startupRan.resolve());
+		const predictionWritten = Promise.withResolvers<void>();
+		const writeStatus = cache.writeStatus.bind(cache);
+		vi.spyOn(cache, "writeStatus").mockImplementation((cwd, status, options) => {
+			writeStatus(cwd, status, options);
+			predictionWritten.resolve();
+		});
 		try {
 			await h.mode.init();
-			await startupRan.promise;
+			await predictionWritten.promise;
 		} finally {
 			h.mode.stop();
 		}
@@ -105,32 +118,46 @@ describe("interactive mode status prediction", () => {
 	}
 
 	it("caches the configured default model, not the model this session switched to", async () => {
-		h.session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
-		h.session.settings.setModelRole("default", "anthropic/claude-opus-4-5");
+		h.session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		h.session.settings.setModelRole("default", "openai/gpt-4.1-mini");
 		const cache = await predictOnStartup();
 		const predicted = cache.read(getProjectDir()).status!;
 		// The other project's first frame shares a global default.
 		const elsewhere = cache.read(h.dir.join("never-ran")).status;
 		cache.close();
-		// The live session runs claude-sonnet-4-5 (a `--model` launch, a temporary switch, a focused agent).
-		expect(predicted.facts.model?.id).toBe("claude-opus-4-5");
+		// The live session runs gpt-4.1 (a `--model` launch, a temporary switch, a focused agent).
+		expect(predicted.facts.model?.id).toBe("gpt-4.1-mini");
 		expect(elsewhere).toEqual(predicted);
 		const bar = predictedStatusLine(predicted, h.dir.path());
 		const label = segmentView("model", bar.facts(), effectiveStatusSettings(bar.settings()))
 			?.spans.map(part => part.t)
 			.join("");
-		expect(label).toContain("Anthropic/");
+		expect(label).toContain("OpenAI/");
 	});
 
 	it("keeps a project-scoped default out of other folders' first frame", async () => {
-		h.session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
-		h.session.settings.setProjectModelRole("default", "anthropic/claude-opus-4-5");
+		h.session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		h.session.settings.setProjectModelRole("default", "openai/gpt-4.1-mini");
 		const cache = await predictOnStartup();
 		const own = cache.read(getProjectDir()).status;
 		const elsewhere = cache.read(h.dir.join("never-ran")).status;
 		cache.close();
-		expect(own?.facts.model?.id).toBe("claude-opus-4-5");
+		expect(own?.facts.model?.id).toBe("gpt-4.1-mini");
 		expect(elsewhere).toBeUndefined();
+	});
+
+	it("loads and paints the switcher on its first explicit open", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		h.mode.showModelSelector({ temporaryOnly: true });
+		await h.term.waitFor(screen => screen.some(line => line.includes("Switch Model")), 1_000);
+		expect(h.term.text()).toContain("Switch Model");
+	});
+
+	it("loads and paints the model hub on its first explicit open", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		h.mode.showModelSelector();
+		await h.term.waitFor(screen => screen.some(line => line.includes("Models")), 1_000);
+		expect(h.term.text()).toContain("Models");
 	});
 });
 

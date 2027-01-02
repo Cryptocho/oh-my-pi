@@ -19,7 +19,7 @@ import { decodeStillImageJpeg, VideoError } from "./video";
 
 /** Largest edge rasterized from SVG before it enters the image pipeline. */
 const SVG_IMAGE_MAX_EDGE_PX = 2048;
-const MODEL_BOUNDARY_IMAGE_CACHE_MAX_SIZE = 64 * 1024 * 1024;
+const MODEL_BOUNDARY_IMAGE_CACHE_MAX_SIZE = 16 * 1024 * 1024;
 const MODEL_BOUNDARY_IMAGE_CACHE_MAX_ENTRIES = 128;
 type NormalizedImagePayload = Pick<ImageContent, "data" | "mimeType">;
 const modelBoundaryImageCache = new LRUCache<string, NormalizedImagePayload | null>({
@@ -178,6 +178,16 @@ export interface LoadedImageInput {
 	bytes: number;
 }
 
+function imageFromBytes(bytes: Uint8Array, mimeType: string): ImageContent {
+	return {
+		type: "image",
+		mimeType,
+		get data() {
+			return bytes.toBase64();
+		},
+	};
+}
+
 interface LoadInMemoryImageInputOptions {
 	image: ImageContent;
 	/** Raw bytes of `image.data` when the caller already holds them; skips a base64 decode in resize. */
@@ -189,10 +199,11 @@ interface LoadInMemoryImageInputOptions {
 	autoResize: boolean;
 	maxBytes: number;
 	excludeWebP: boolean | undefined;
+	onOriginalBytes?: () => void;
 }
 
 async function loadInMemoryImageInput(options: LoadInMemoryImageInputOptions): Promise<LoadedImageInput> {
-	const inputBytes = Buffer.byteLength(options.image.data, "base64");
+	const inputBytes = options.bytes?.byteLength ?? Buffer.byteLength(options.image.data, "base64");
 	if (inputBytes > options.maxBytes) {
 		throw new ImageInputTooLargeError(inputBytes, options.maxBytes);
 	}
@@ -200,33 +211,35 @@ async function loadInMemoryImageInput(options: LoadInMemoryImageInputOptions): P
 	// Decode before anything else: a payload that cannot be decoded is rejected
 	// by the provider for the whole request, so it must fail here — where the
 	// caller still has a path to act on — instead of entering the transcript.
-	const decodeFailure = await imageDecodeFailureReason(options.image);
+	const decodeFailure = await imageDecodeFailureReason(options.image, options.bytes);
 	if (decodeFailure !== null) {
 		throw new InvalidImageDataError(options.resolvedPath, options.image.mimeType, decodeFailure);
 	}
 
-	let outputData = options.image.data;
+	let outputData: string | undefined;
 	let outputMimeType = options.image.mimeType;
 	let outputBytes = inputBytes;
 	let dimensionNote: string | undefined;
+	let usesOriginalBytes = true;
 
 	const shouldReencodeWebP = options.excludeWebP === true && options.image.mimeType === "image/webp";
 	if (options.autoResize || shouldReencodeWebP) {
 		try {
 			const resized = await resizeImage(
-				options.bytes
-					? { bytes: options.bytes, mimeType: options.image.mimeType, data: options.image.data }
-					: options.image,
+				options.bytes ? { bytes: options.bytes, mimeType: options.image.mimeType } : options.image,
 				{ excludeWebP: options.excludeWebP },
 			);
 			outputData = resized.data;
 			outputMimeType = resized.mimeType;
 			outputBytes = resized.buffer.byteLength;
 			dimensionNote = formatDimensionNote(resized);
+			usesOriginalBytes = options.bytes !== undefined ? resized.buffer === options.bytes : !resized.wasResized;
 		} catch {
 			// Keep the original image when resize fails.
 		}
 	}
+	outputData ??= options.image.data;
+	if (usesOriginalBytes) options.onOriginalBytes?.();
 
 	const sourceMimeType = options.sourceMimeType ?? options.image.mimeType;
 	let textNote = `${options.textNotePrefix} [${sourceMimeType}]`;
@@ -386,19 +399,16 @@ export async function loadImageInput(options: LoadImageInputOptions): Promise<Lo
 	}
 
 	const inputBuffer = await fs.readFile(resolvedPath);
-	const data = inputBuffer.toBase64();
-	const loaded = await loadInMemoryImageInput({
-		image: { type: "image", data, mimeType },
+	return loadInMemoryImageInput({
+		image: imageFromBytes(inputBuffer, mimeType),
 		bytes: inputBuffer,
 		resolvedPath,
 		textNotePrefix: "Read image file",
 		autoResize: options.autoResize,
 		maxBytes,
 		excludeWebP: options.excludeWebP,
+		onOriginalBytes: () => noteBlobSourceFile(inputBuffer, resolvedPath, stat),
 	});
-	// Kept unchanged: a terminal drawing the image may load it from the file itself.
-	if (loaded.data === data) noteBlobSourceFile(inputBuffer, resolvedPath, stat);
-	return loaded;
 }
 
 /** Rasterizes an explicitly selected local SVG/SVGZ into a vision-model image input. */
@@ -427,7 +437,7 @@ export async function loadSvgImageInput(options: LoadImageInputOptions): Promise
 	}
 
 	return loadInMemoryImageInput({
-		image: { type: "image", data: png.toBase64(), mimeType: "image/png" },
+		image: imageFromBytes(png, "image/png"),
 		bytes: png,
 		resolvedPath,
 		textNotePrefix: "Read SVG file",
@@ -464,7 +474,7 @@ export async function loadHeifImageInput(
 	}
 
 	return loadInMemoryImageInput({
-		image: { type: "image", data: jpeg.toBase64(), mimeType: "image/jpeg" },
+		image: imageFromBytes(jpeg, "image/jpeg"),
 		bytes: jpeg,
 		resolvedPath,
 		textNotePrefix: "Read image file",
@@ -511,7 +521,7 @@ export async function loadTranscodedImageInput(
 		throw new InvalidImageDataError(resolvedPath, options.detectedMimeType, reason);
 	}
 	return loadInMemoryImageInput({
-		image: { type: "image", data: png.toBase64(), mimeType: "image/png" },
+		image: imageFromBytes(png, "image/png"),
 		bytes: png,
 		resolvedPath,
 		textNotePrefix: "Read image file",

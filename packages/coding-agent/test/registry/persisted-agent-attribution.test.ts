@@ -234,6 +234,7 @@ describe("persisted agent model attribution", () => {
 		const session = (cost: number, subagentCost = 0) =>
 			({
 				sessionManager: { getUsageStatistics: () => ({ cost, subagentCost }) },
+				hasRetainedEvalState: () => false,
 				dispose: async () => {},
 			}) as unknown as AgentSession;
 
@@ -241,7 +242,7 @@ describe("persisted agent model attribution", () => {
 		expect(registry.attachSession("BuildThing", session(1.25, 0.25), transcriptFile, ref)).toBe(true);
 		expect(registry.setStatus("BuildThing", "idle", ref)).toBe(true);
 		const lifecycle = new AgentLifecycleManager(registry);
-		lifecycle.adopt("BuildThing", { idleTtlMs: 0 }, ref);
+		lifecycle.adopt("BuildThing", { idleTtlMs: 0, revive: async () => session(1.25, 0.25) }, ref);
 		await lifecycle.park("BuildThing");
 
 		expect(ref).toMatchObject({ status: "parked", session: null });

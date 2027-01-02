@@ -155,6 +155,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		runStartedAt: undefined,
 		ircWakesPending: false,
 		hasPendingWake: false,
+		hasRetainedEvalState: false,
 		imagineModeEnabled: false,
 		promptPresetMemory: undefined,
 		ircQueuedFrom: [],
@@ -595,6 +596,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		});
 		const aiu = sessionTreeAiu(this.#state.usageStatistics, tree);
 		return aiu ? { ...stats, aiu } : stats;
+	}
+
+	/** Whether disposing the worker session would discard retained eval runtime state. */
+	hasRetainedEvalState(): boolean {
+		return this.#state.hasRetainedEvalState;
 	}
 
 	getAdvisorStatusOverview(): AgentSessionAdvisorOverview {

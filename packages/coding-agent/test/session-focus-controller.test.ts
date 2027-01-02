@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -16,6 +16,8 @@ function makeSessionStub(opts: StubOptions = {}) {
 		sessionId: "provider-session",
 		sessionManager: { getSessionId: () => opts.sessionId ?? "session" },
 		isStreaming: opts.isStreaming ?? false,
+		hasRetainedEvalState: () => false,
+		dispose: async () => {},
 		runStartedAt: undefined as number | undefined,
 		agent: { state: { streamMessage: null } },
 		subscribe(fn: Listener) {
@@ -114,7 +116,7 @@ function makeHarness(
 
 	const registry = new AgentRegistry();
 	const lifecycle = options.ensureLive
-		? ({ ensureLive: options.ensureLive } as unknown as AgentLifecycleManager)
+		? ({ ensureLive: options.ensureLive, pin: () => () => {} } as unknown as AgentLifecycleManager)
 		: new AgentLifecycleManager(registry);
 	const controller = new SessionFocusController(ctx, registry, () => lifecycle);
 	/** Register a running subagent with a fresh session stub. */
@@ -127,7 +129,7 @@ function makeHarness(
 	const onExtensionEvent = (listener: () => void) => {
 		extensionListener = listener;
 	};
-	return { ctx, controller, registry, main, log, counts, sub, onExtensionEvent };
+	return { ctx, controller, registry, lifecycle, main, log, counts, sub, onExtensionEvent };
 }
 
 /** A render hold: `hold()` marks it started and returns a promise settled by `release`/`fail`. */
@@ -176,6 +178,34 @@ describe("SessionFocusController", () => {
 		expect(h.log.setSession.at(-1)).toEqual([h.main.session, undefined]);
 		expect(h.log.reloadTodos).toEqual([worker.session, h.main.session]);
 		expect(h.log.pending.at(-1)).toEqual(["main steer alpha"]);
+	});
+
+	it("pins the focused agent against idle TTL parking until focus returns to Main", async () => {
+		vi.useFakeTimers();
+		try {
+			const h = makeHarness();
+			const worker = h.sub("Worker");
+			await h.controller.focusAgent("Worker");
+			const ref = h.registry.get("Worker");
+			if (!ref) throw new Error("focused worker was not registered");
+			h.registry.setStatus("Worker", "idle", ref);
+			h.lifecycle.adopt("Worker", { idleTtlMs: 50, revive: async () => worker.session }, ref);
+
+			vi.advanceTimersByTime(500);
+			await flushAsync();
+			expect(ref).toMatchObject({ status: "idle", session: worker.session });
+			expect(h.controller.focusedAgentId).toBe("Worker");
+			expect(h.controller.target).toBe(worker.session);
+
+			await h.controller.unfocus();
+			vi.advanceTimersByTime(50);
+			await flushAsync();
+			expect(ref).toMatchObject({ status: "parked", session: null });
+			expect(h.controller.focusedAgentId).toBeUndefined();
+			expect(h.controller.target).toBeUndefined();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("returning to a main session whose run awaits outside work keeps it running, not idle", async () => {

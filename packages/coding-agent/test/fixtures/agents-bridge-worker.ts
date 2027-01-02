@@ -20,6 +20,8 @@ import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
+import { updateEvalState } from "../../src/eval/state";
+import type { ToolSession } from "../../src/tools";
 import { attachIrcWakeTurnMonitor } from "../../src/task/executor";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
 import { PeerAgentSession } from "../../src/thread/peer-agent-session";
@@ -35,6 +37,7 @@ export interface PeerReport {
 	isPeer: boolean;
 	key: string;
 	isStreaming: boolean;
+	hasRetainedEvalState: boolean;
 	messageCount: number;
 	sessionFile: string | undefined;
 	canonical: boolean;
@@ -64,6 +67,8 @@ export interface AgentsProbe {
 	open(id: string, options: AgentsProbeOpenOptions): Promise<string>;
 	/** What the worker-homed session of `id` itself reports: tree-inclusive credits. */
 	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined }>;
+	/** Update a live session's synthetic eval owner state and publish its mirror patch. */
+	setEvalState(id: string, alive: boolean): Promise<void>;
 	/** Run a prompt and report the actual model and effort passed to its provider. */
 	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
 	/** Wait for a worker session's pending settings-driven model-role synchronization. */
@@ -127,6 +132,7 @@ interface ProviderSelection {
 
 const selections = new Map<string, ProviderSelection>();
 const sessions = new Map<string, AgentSession>();
+const retainedEvalState = new Set<string>();
 const byKey = new Map<string, AgentSession>();
 const grabbed = new Map<string, AgentRef>();
 const peerSeen: { events: string[]; runStates: string[] } = { events: [], runStates: [] };
@@ -230,6 +236,19 @@ const probe: AgentsProbe = {
 	localSpend: async id => ({
 		aiu: local(id).getSessionStats().aiu,
 	}),
+	setEvalState: async (id, alive) => {
+		const session = local(id);
+		if (alive) retainedEvalState.add(id);
+		else retainedEvalState.delete(id);
+		session.hasRetainedEvalState = () => retainedEvalState.has(id);
+		const ownerSession = {
+			cwd: session.sessionManager.getCwd(),
+			getEvalSessionId: () => session.getEvalSessionId(),
+			getEvalKernelOwnerId: () => session.getEvalKernelOwnerId(),
+			getAgentId: () => session.getAgentId(),
+		} as ToolSession;
+		updateEvalState(ownerSession, { language: "js", kernelId: `probe:${id}`, alive });
+	},
 	prompt: async (id, text) => {
 		selections.delete(id);
 		await local(id).prompt(text);
@@ -283,6 +302,7 @@ const probe: AgentsProbe = {
 			isPeer: session instanceof PeerAgentSession,
 			key: session.instanceKey,
 			isStreaming: session.isStreaming,
+			hasRetainedEvalState: await session.hasRetainedEvalState(),
 			messageCount: session.messages.length,
 			sessionFile: session.sessionFile,
 			canonical: session === registry.get(id)?.session,

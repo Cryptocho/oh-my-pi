@@ -76,6 +76,33 @@ describe("resizeImage defaults", () => {
 			// A lossy encode of a solid strip beats PNG unless WebP is excluded.
 			expect(formats).toContain(result.mimeType);
 			expect(result.buffer.length).toBeLessThanOrEqual(500 * 1024);
+			const source = Buffer.from(oversizedPng, "base64");
+			const candidates = [
+				{
+					mimeType: "image/png",
+					buffer: await new Bun.Image(source).resize(result.width, result.height).png().bytes(),
+				},
+				{
+					mimeType: "image/jpeg",
+					buffer: await new Bun.Image(source).resize(result.width, result.height).jpeg({ quality: 80 }).bytes(),
+				},
+				...(!excludeWebP
+					? [
+							{
+								mimeType: "image/webp",
+								buffer: await new Bun.Image(source)
+									.resize(result.width, result.height)
+									.webp({ quality: 80 })
+									.bytes(),
+							},
+						]
+					: []),
+			];
+			const expected = candidates.reduce((best, candidate) =>
+				candidate.buffer.length < best.buffer.length ? candidate : best,
+			);
+			expect(result.mimeType).toBe(expected.mimeType);
+			expect(result.buffer).toEqual(expected.buffer);
 		},
 	);
 

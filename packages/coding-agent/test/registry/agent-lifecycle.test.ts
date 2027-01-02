@@ -15,6 +15,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { updateEvalState } from "@oh-my-pi/pi-coding-agent/eval/state";
+import type { ToolSession } from "../../src/tools";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
@@ -26,6 +28,7 @@ interface SessionStub {
 function makeSessionStub(dispose?: () => Promise<void>): SessionStub {
 	let calls = 0;
 	const stub = {
+		hasRetainedEvalState: () => false,
 		dispose: async () => {
 			calls++;
 			await dispose?.();
@@ -154,7 +157,7 @@ describe("AgentLifecycleManager", () => {
 		vi.useFakeTimers();
 		const stub = makeSessionStub();
 		registerIdleSub("2-Sub", stub.session);
-		lifecycle.adopt("2-Sub", { idleTtlMs: TTL });
+		lifecycle.adopt("2-Sub", { idleTtlMs: TTL, revive: async () => makeSessionStub().session });
 		registry.setStatus("2-Sub", "running");
 
 		vi.advanceTimersByTime(TTL * 10);
@@ -169,6 +172,62 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("2-Sub")).toMatchObject({ status: "parked", session: null, sessionFile: "/tmp/2-Sub.jsonl" });
 		expect(stub.disposeCalls()).toBe(1);
 		expect(lifecycle.has("2-Sub")).toBe(true);
+	});
+
+	it("does not probe the persisted factory or park an idle session without a warm reviver", async () => {
+		vi.useFakeTimers();
+		const stub = makeSessionStub();
+		registerIdleSub("No-Reviver", stub.session);
+		const factory = vi.fn(async () => undefined);
+		coldFactory(factory);
+		lifecycle.adopt("No-Reviver", { idleTtlMs: TTL });
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+
+		expect(factory).not.toHaveBeenCalled();
+		expect(registry.get("No-Reviver")).toMatchObject({ status: "idle", session: stub.session });
+		expect(stub.disposeCalls()).toBe(0);
+	});
+
+	it("keeps idle sessions with live eval state instead of destroying their runtime", async () => {
+		vi.useFakeTimers();
+		const stub = makeSessionStub();
+		let retained = true;
+		Object.assign(stub.session, { hasRetainedEvalState: () => retained });
+		registerIdleSub("Eval-State", stub.session);
+		lifecycle.adopt("Eval-State", { idleTtlMs: TTL, revive: async () => makeSessionStub().session });
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Eval-State")).toMatchObject({ status: "idle", session: stub.session });
+		expect(stub.disposeCalls()).toBe(0);
+
+		retained = false;
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Eval-State")).toMatchObject({ status: "parked", session: null });
+		expect(stub.disposeCalls()).toBe(1);
+	});
+
+	it("retries TTL parking only after queued IRC turns are no longer pending", async () => {
+		vi.useFakeTimers();
+		const stub = makeSessionStub();
+		let pending = true;
+		Object.defineProperty(stub.session, "ircWakesPending", { configurable: true, get: () => pending });
+		registerIdleSub("Irc-Pending", stub.session);
+		lifecycle.adopt("Irc-Pending", { idleTtlMs: TTL, revive: async () => makeSessionStub().session });
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Irc-Pending")).toMatchObject({ status: "idle", session: stub.session });
+		expect(stub.disposeCalls()).toBe(0);
+
+		pending = false;
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Irc-Pending")).toMatchObject({ status: "parked", session: null });
+		expect(stub.disposeCalls()).toBe(1);
 	});
 
 	it("never parks Main or an agent adopted with idleTtlMs <= 0", async () => {
@@ -242,6 +301,137 @@ describe("AgentLifecycleManager", () => {
 			await flushAsync();
 			expect(registry.get("Cap-Old")?.status).toBe("parked");
 			expect(["Cap-Busy", "Cap-Owed"].every(isLive)).toBe(true);
+		});
+
+		it("does not count or park nonrestorable sessions", async () => {
+			const nonrestorable = makeSessionStub();
+			registerIdleSub("Cap-Nonrestorable", nonrestorable.session, null);
+			lifecycle.adopt("Cap-Nonrestorable", { idleTtlMs: 0, maxIdleAgents: 1 });
+			adoptIdle("Cap-Restorable", 1);
+			adoptIdle("Cap-Restorable-Newer", 1);
+			await flushAsync();
+
+			expect(registry.get("Cap-Nonrestorable")).toMatchObject({
+				status: "idle",
+				session: nonrestorable.session,
+				sessionFile: null,
+			});
+			expect(registry.get("Cap-Restorable")).toMatchObject({ status: "parked", session: null });
+			expect(registry.get("Cap-Restorable-Newer")?.session).not.toBeNull();
+			expect(nonrestorable.disposeCalls()).toBe(0);
+		});
+
+		it("re-enforces a cap-only policy when a retained eval runtime exits", async () => {
+			const evalSession = makeSessionStub();
+			let retained = true;
+			Object.assign(evalSession.session, { hasRetainedEvalState: () => retained });
+			registerIdleSub("Cap-Eval", evalSession.session);
+			lifecycle.adopt("Cap-Eval", { idleTtlMs: 0, maxIdleAgents: 1, revive: async () => evalSession.session });
+			const stateSession = {
+				cwd: process.cwd(),
+				getEvalSessionId: () => "cap-eval-state",
+				getEvalKernelOwnerId: () => "Cap-Eval",
+				getAgentId: () => "Cap-Eval",
+			} as unknown as ToolSession;
+			updateEvalState(stateSession, { language: "js", kernelId: "cap-eval-kernel", alive: true });
+			adoptIdle("Cap-Normal", 1);
+			await flushAsync();
+
+			expect(isLive("Cap-Eval")).toBe(true);
+			expect(isLive("Cap-Normal")).toBe(true);
+			expect(evalSession.disposeCalls()).toBe(0);
+
+			retained = false;
+			updateEvalState(stateSession, { language: "js", kernelId: "cap-eval-kernel", alive: false });
+			await flushAsync();
+			expect(registry.get("Cap-Eval")).toMatchObject({ status: "parked", session: null });
+			expect(isLive("Cap-Normal")).toBe(true);
+			expect(evalSession.disposeCalls()).toBe(1);
+		});
+
+		it("re-applies the idle cap when the last pin is released", async () => {
+			const pinned = makeSessionStub();
+			registerIdleSub("Pinned-Old", pinned.session);
+			const releasePin = lifecycle.pin("Pinned-Old");
+			lifecycle.adopt("Pinned-Old", { idleTtlMs: 0, maxIdleAgents: 1, revive: async () => pinned.session });
+			adoptIdle("Pinned-New", 1);
+			await flushAsync();
+			expect(["Pinned-Old", "Pinned-New"].every(isLive)).toBe(true);
+
+			releasePin();
+			await flushAsync();
+			expect(registry.get("Pinned-Old")).toMatchObject({ status: "parked", session: null });
+			expect(isLive("Pinned-New")).toBe(true);
+		});
+
+		it("lets ensureLive hand a cancelled cap victim to its caller before cap selection resumes", async () => {
+			const target = makeSessionStub();
+			registerIdleSub("Cap-Wake", target.session);
+			lifecycle.adopt("Cap-Wake", { idleTtlMs: 0, maxIdleAgents: 1, revive: async () => target.session });
+			adoptIdle("Cap-Other", 1);
+
+			const session = await lifecycle.ensureLive("Cap-Wake");
+			const releasePin = lifecycle.pin("Cap-Wake");
+			await flushAsync();
+			expect(session).toBe(target.session);
+			expect(registry.get("Cap-Wake")).toMatchObject({ status: "idle", session: target.session });
+			expect(isLive("Cap-Other")).toBe(true);
+
+			releasePin();
+			await flushAsync();
+			expect(registry.get("Cap-Wake")).toMatchObject({ status: "parked", session: null });
+			expect(isLive("Cap-Other")).toBe(true);
+		});
+
+		it("allows an explicit park while a session is pinned", async () => {
+			const pinned = makeSessionStub();
+			registerIdleSub("Explicit-Pinned", pinned.session);
+			lifecycle.pin("Explicit-Pinned");
+			lifecycle.adopt("Explicit-Pinned", { idleTtlMs: 0, revive: async () => makeSessionStub().session });
+
+			await lifecycle.park("Explicit-Pinned");
+
+			expect(registry.get("Explicit-Pinned")).toMatchObject({ status: "parked", session: null });
+			expect(pinned.disposeCalls()).toBe(1);
+		});
+
+		it("does not retry cap parking for an owner-ended ref while its release fence is disposing", async () => {
+			const stuck = gatedSessionStub();
+			const ref = registry.register({
+				id: "Owner-Ended",
+				displayName: "task",
+				kind: "sub",
+				ownerKey: "ended-owner",
+				session: stuck.session,
+				sessionFile: "/tmp/Owner-Ended.jsonl",
+				status: "idle",
+			});
+			lifecycle.adopt(
+				"Owner-Ended",
+				{
+					idleTtlMs: 0,
+					maxIdleAgents: 1,
+					revive: async () => makeSessionStub().session,
+				},
+				ref,
+			);
+			const releasing = lifecycle.releaseOwned("ended-owner");
+			await stuck.disposing.promise;
+
+			// Model a late worker adoption racing the main-side release fence.
+			lifecycle.adopt(
+				"Owner-Ended",
+				{ idleTtlMs: 0, maxIdleAgents: 1, revive: async () => makeSessionStub().session },
+				ref,
+			);
+			adoptIdle("Owner-Other", 1);
+			await flushAsync();
+
+			expect(ref).toMatchObject({ status: "idle", session: stuck.session });
+			expect(stuck.disposeCalls()).toBe(1);
+			stuck.finish.resolve();
+			await releasing;
+			expect(registry.get("Owner-Ended")).toBeUndefined();
 		});
 
 		it("a cap <= 0 never parks", async () => {
@@ -557,7 +747,7 @@ describe("AgentLifecycleManager", () => {
 		const stale = lifecycle.ensureLive(id);
 		const live = makeSessionStub();
 		const replacement = registerIdleSub(id, live.session);
-		lifecycle.adopt(id, { idleTtlMs: 0 }, replacement);
+		lifecycle.adopt(id, { idleTtlMs: 0, revive: async () => makeSessionStub().session }, replacement);
 		ready.resolve();
 
 		await expect(stale).rejects.toThrow(/changed while its persisted session was being prepared/);
@@ -601,7 +791,7 @@ describe("AgentLifecycleManager", () => {
 		const stub = makeSessionStub();
 		const onRelease = vi.fn(async () => {});
 		registerIdleSub("Owned-Sub", stub.session);
-		lifecycle.adopt("Owned-Sub", { idleTtlMs: TTL, onRelease });
+		lifecycle.adopt("Owned-Sub", { idleTtlMs: TTL, revive: async () => makeSessionStub().session, onRelease });
 
 		vi.advanceTimersByTime(TTL);
 		await flushAsync();
@@ -678,7 +868,7 @@ describe("AgentLifecycleManager", () => {
 	it("isParking is true while park is in flight; session is detached before dispose", async () => {
 		const stub = gatedSessionStub();
 		registerIdleSub("7-Sub", stub.session);
-		lifecycle.adopt("7-Sub", { idleTtlMs: 0 });
+		lifecycle.adopt("7-Sub", { idleTtlMs: 0, revive: async () => makeSessionStub().session });
 
 		// park() registers the in-flight entry synchronously, then yields a cancel window before detach.
 		const parking = lifecycle.park("7-Sub");
@@ -701,7 +891,7 @@ describe("AgentLifecycleManager", () => {
 		const id = "ReplacedWhileParking";
 		const original = gatedSessionStub();
 		const ref = registerIdleSub(id, original.session);
-		lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+		lifecycle.adopt(id, { idleTtlMs: 0, revive: async () => makeSessionStub().session }, ref);
 		const parking = lifecycle.park(id);
 		await original.disposing.promise;
 		const live = lifecycle.ensureLive(id);
@@ -743,7 +933,7 @@ describe("AgentLifecycleManager", () => {
 	it("ensureLive during pre-detach park cancels park and keeps the live session", async () => {
 		const stub = gatedSessionStub();
 		registerIdleSub("Race-Keep", stub.session);
-		lifecycle.adopt("Race-Keep", { idleTtlMs: 0 });
+		lifecycle.adopt("Race-Keep", { idleTtlMs: 0, revive: async () => makeSessionStub().session });
 
 		const parking = lifecycle.park("Race-Keep");
 		// Same tick as park start: cancel window is still open.
@@ -761,7 +951,7 @@ describe("AgentLifecycleManager", () => {
 		const id = "KillCancelledPark";
 		const original = gatedSessionStub();
 		const ref = registerIdleSub(id, original.session, path.join(tempDir.path(), `${id}.jsonl`));
-		lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+		lifecycle.adopt(id, { idleTtlMs: 0, revive: async () => makeSessionStub().session }, ref);
 		const revived = makeSessionStub();
 		const factory = vi.fn(async () => async () => revived.session);
 		coldFactory(factory);
@@ -790,7 +980,7 @@ describe("AgentLifecycleManager", () => {
 		const id = "RemoveWhileParking";
 		const original = gatedSessionStub();
 		const ref = registerIdleSub(id, original.session);
-		lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+		lifecycle.adopt(id, { idleTtlMs: 0, revive: async () => makeSessionStub().session }, ref);
 
 		const parking = lifecycle.park(id);
 		const waiter = lifecycle.ensureLive(id);
@@ -811,7 +1001,7 @@ describe("AgentLifecycleManager", () => {
 		const id = "KillReplacedPark";
 		const original = gatedSessionStub();
 		const ref = registerIdleSub(id, original.session, null);
-		lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+		lifecycle.adopt(id, { idleTtlMs: 0, revive: async () => makeSessionStub().session }, ref);
 		const parking = lifecycle.park(id);
 		await original.disposing.promise;
 		const stale = lifecycle.ensureLive(id);
@@ -861,7 +1051,7 @@ describe("AgentLifecycleManager", () => {
 	it("concurrent park calls coalesce into one dispose", async () => {
 		const stub = makeSessionStub();
 		registerIdleSub("Race-ParkOnce", stub.session);
-		lifecycle.adopt("Race-ParkOnce", { idleTtlMs: 0 });
+		lifecycle.adopt("Race-ParkOnce", { idleTtlMs: 0, revive: async () => makeSessionStub().session });
 
 		await Promise.all([lifecycle.park("Race-ParkOnce"), lifecycle.park("Race-ParkOnce")]);
 
@@ -909,7 +1099,7 @@ describe("AgentLifecycleManager", () => {
 		vi.useFakeTimers();
 		const stub = makeSessionStub();
 		registerIdleSub("Park-Rearm", stub.session);
-		lifecycle.adopt("Park-Rearm", { idleTtlMs: TTL });
+		lifecycle.adopt("Park-Rearm", { idleTtlMs: TTL, revive: async () => makeSessionStub().session });
 
 		const parking = lifecycle.park("Park-Rearm");
 		expect(await lifecycle.ensureLive("Park-Rearm")).toBe(stub.session);

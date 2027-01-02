@@ -111,13 +111,19 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 		expect(expected).toContain(result![0]!.mimeType);
 	});
 
-	test("honors resize options when caching STB image normalization", async () => {
+	test("keeps repeated STB normalization stable while honoring resize options", async () => {
 		const webp = { type: "image" as const, data: await makeRedWebP(400, 400), mimeType: "image/webp" };
 		const model = stb;
+		const resize = { maxWidth: 120, maxHeight: 120, minDimension: 1 };
 
 		const first = await normalizeModelContextImages([webp], {
 			model,
-			resize: { maxWidth: 120, maxHeight: 120, minDimension: 1 },
+			resize,
+			autoResize: true,
+		});
+		const repeated = await normalizeModelContextImages([webp], {
+			model,
+			resize,
 			autoResize: true,
 		});
 		const second = await normalizeModelContextImages([webp], {
@@ -128,6 +134,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 		const firstMetadata = await new Bun.Image(Buffer.from(first![0]!.data, "base64")).metadata();
 		const secondMetadata = await new Bun.Image(Buffer.from(second![0]!.data, "base64")).metadata();
 
+		expect(repeated).toEqual(first);
 		expect(firstMetadata.width).toBe(120);
 		expect(secondMetadata.width).toBe(60);
 	});
