@@ -10,13 +10,13 @@ const discover = (rows: Record<string, unknown>[]) =>
 			fetch: listFetch(rows).fetch,
 		}),
 	);
-const OPUS = "anthropic/claude-opus-5-5";
+const GPT = "openai/gpt-6-luna";
 
 describe("Bifrost discovery", () => {
 	test("routes decision models to openai-decisions and drops non-chat rows", async () => {
 		const models = await discover([
 			{
-				id: OPUS,
+				id: GPT,
 				context_length: 1_000_000,
 				max_output_tokens: 128_000,
 				architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
@@ -40,7 +40,7 @@ describe("Bifrost discovery", () => {
 		]);
 
 		expect(Object.fromEntries([...models].map(([id, model]) => [id, model.api]))).toEqual({
-			[OPUS]: "openai-completions",
+			[GPT]: "openai-completions",
 			"openrouter/google/gemini-decision-1": "openai-decisions",
 			"openai/gpt-6-luna-decisions": "openai-decisions",
 			"custom/drex-max-v1.1": "openai-decisions",
@@ -51,7 +51,7 @@ describe("Bifrost discovery", () => {
 		expect(models.get("openai/gpt-6-luna-decisions")?.kind).toBe("judge");
 		// A judge matched by its full id also takes its metadata from the bundled reference for that id.
 		expect(models.get("cloudflare/clef")?.contextWindow).toBeGreaterThan(0);
-		expect(models.get(OPUS)).toMatchObject({
+		expect(models.get(GPT)).toMatchObject({
 			reasoning: true,
 			supportsTools: true,
 			input: ["text", "image"],
@@ -62,8 +62,8 @@ describe("Bifrost discovery", () => {
 	});
 
 	test("keeps explicit zero pricing and inherits bundled rates only when pricing is absent", async () => {
-		const free = await discover([{ id: OPUS, pricing: { prompt: "0", completion: "0" } }]);
-		expect(free.get(OPUS)?.cost).toMatchObject({ input: 0, output: 0 });
-		expect((await discover([{ id: OPUS }])).get(OPUS)?.cost.input).toBeGreaterThan(0);
+		const free = await discover([{ id: GPT, pricing: { prompt: "0", completion: "0" } }]);
+		expect(free.get(GPT)?.cost).toMatchObject({ input: 0, output: 0 });
+		expect((await discover([{ id: GPT }])).get(GPT)?.cost.input).toBeGreaterThan(0);
 	});
 });

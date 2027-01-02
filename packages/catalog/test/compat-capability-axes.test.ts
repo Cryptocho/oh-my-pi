@@ -1,33 +1,33 @@
 import { expect, test } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
-import { getBundledModel, getBundledModels, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
-import type { Model } from "@oh-my-pi/pi-catalog/types";
+import type { Api } from "@oh-my-pi/pi-catalog/types";
+import { fixtureModel } from "./helpers/ucatalog1";
 
-function fixture(provider: GeneratedProvider, predicate?: (candidate: Model) => boolean): Model {
-	const models = getBundledModels(provider);
-	const found = predicate ? models.find(predicate) : models[0];
-	if (!found) throw new Error(`missing bundled fixture for ${provider}`);
-	return found;
-}
+const fixture = (api: Api, provider: string) => buildModel(fixtureModel("fixture-model", api, provider));
 
 test("transports that cannot encode output limits are omitted", () => {
-	expect(supportsOutputTokenLimit(fixture("openai-codex", m => m.api === "openai-codex-responses"))).toBe(false);
-	expect(supportsOutputTokenLimit(fixture("cursor", m => m.api === "cursor-agent"))).toBe(false);
-	expect(supportsOutputTokenLimit(fixture("gitlab-duo-agent"))).toBe(false);
+	expect(supportsOutputTokenLimit(fixture("openai-codex-responses", "openai-codex"))).toBe(false);
+	expect(supportsOutputTokenLimit(fixture("cursor-agent", "cursor"))).toBe(false);
+	expect(supportsOutputTokenLimit(fixture("gitlab-duo-agent", "gitlab-duo-agent"))).toBe(false);
 	// Model-level omitMaxOutputTokens still vetoes through the same helper.
-	expect(supportsOutputTokenLimit(fixture("ollama-cloud"))).toBe(false);
+	expect(
+		supportsOutputTokenLimit(
+			buildModel(fixtureModel("fixture-model", "openai-completions", "ollama-cloud", { omitMaxOutputTokens: true })),
+		),
+	).toBe(false);
 	// Providers riding encoding-capable apis are unaffected.
-	expect(supportsOutputTokenLimit(fixture("gitlab-duo", m => m.api === "anthropic-messages"))).toBe(true);
-	expect(supportsOutputTokenLimit(getBundledModel("anthropic", "claude-sonnet-4-6")!)).toBe(true);
+	expect(supportsOutputTokenLimit(fixture("anthropic-messages", "gitlab-duo"))).toBe(true);
+	expect(supportsOutputTokenLimit(fixture("anthropic-messages", "anthropic"))).toBe(true);
 });
 
 test("requiresNativeTools marks only cursor-agent transports", () => {
-	expect(requiresNativeTools(fixture("cursor", m => m.api === "cursor-agent"))).toBe(true);
-	expect(requiresNativeTools(fixture("gitlab-duo", m => m.api === "anthropic-messages"))).toBe(false);
+	expect(requiresNativeTools(fixture("cursor-agent", "cursor"))).toBe(true);
+	expect(requiresNativeTools(fixture("anthropic-messages", "gitlab-duo"))).toBe(false);
 });
 
 test("requiresToolFreeHistoryForToolOptOut marks only bedrock-converse-stream", () => {
-	expect(requiresToolFreeHistoryForToolOptOut(fixture("amazon-bedrock", m => m.reasoning))).toBe(true);
-	expect(requiresToolFreeHistoryForToolOptOut(getBundledModel("anthropic", "claude-sonnet-4-6")!)).toBe(false);
+	expect(requiresToolFreeHistoryForToolOptOut(fixture("bedrock-converse-stream", "amazon-bedrock"))).toBe(true);
+	expect(requiresToolFreeHistoryForToolOptOut(fixture("anthropic-messages", "anthropic"))).toBe(false);
 });

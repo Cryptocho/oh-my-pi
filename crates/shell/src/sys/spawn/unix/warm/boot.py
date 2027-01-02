@@ -28,6 +28,29 @@ def _omp_warm():
 
     import os
 
+    def open_fds():
+        result = set()
+        path = "/proc/self/fd" if sys.platform.startswith("linux") else "/dev/fd"
+        try:
+            names = os.listdir(path)
+        except OSError:
+            return None
+        for name in names:
+            if not name.isdigit():
+                continue
+            fd = int(name)
+            try:
+                os.fstat(fd)
+            except OSError:
+                continue
+            result.add(fd)
+        return result
+
+    # Startup imports can leave loader descriptors open; a fresh interpreter
+    # must not expose those bootstrap-only descriptors to the program. Keep
+    # this baseline rather than closing an fd owned by a loaded library.
+    initial_fds = open_fds()
+
     if sys.version_info < (3, 10) or sys.implementation.name != "cpython":
         return
     import _socket
@@ -329,6 +352,10 @@ def _omp_warm():
     ctl = _socket.socket(fileno=3)
     retitle([b"omp: idle interpreter"])
     rename(b"omp-spare")
+    current_fds = open_fds()
+    if initial_fds is None or current_fds is None or current_fds - initial_fds:
+        ctl.sendall(b"U")
+        return
 
     def receive():
         """The job's bytes after the length prefix, its descriptors, and whether any were lost."""

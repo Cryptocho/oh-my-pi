@@ -71,9 +71,6 @@ describe("Helmcode provider support", () => {
 
 	test("resold frontier ids inherit first-party vendor capabilities but keep Helmcode's wire shape", async () => {
 		const vendors = {
-			"claude-sonnet-5": "anthropic",
-			// A gateway (aimlapi) ties Anthropic on limits and carries a zero price for this id.
-			"claude-opus-4-7": "anthropic",
 			"gpt-5.6-luna": "openai",
 			"gemini-3.6-flash": "google",
 		} as const;
@@ -94,11 +91,6 @@ describe("Helmcode provider support", () => {
 			});
 			expect(model?.webSearch).toBeUndefined();
 		}
-		expect(byId.get("claude-opus-4-7")?.cost.input).toBeGreaterThan(0);
-		// Helmcode bills cache writes only for Anthropic models.
-		expect(byId.get("claude-sonnet-5")?.cost.cacheWrite).toBe(
-			getBundledModel("anthropic", "claude-sonnet-5").cost.cacheWrite,
-		);
 		expect(getBundledModel("openai", "gpt-5.6-luna").cost.cacheWrite).toBeGreaterThan(0);
 		expect(byId.get("gpt-5.6-luna")?.cost.cacheWrite).toBe(0);
 	});

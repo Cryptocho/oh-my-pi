@@ -9,7 +9,7 @@ describe("AIML API built-in provider", () => {
 	test("discovers chat models over the OpenAI-compatible completions transport", async () => {
 		const { fetch, calls } = listFetch([
 			{ id: "alibaba/qwen-image" },
-			{ id: "claude-sonnet-4-5" },
+			{ id: "deepseek-v3.2" },
 			{ id: "gpt-4o", name: "GPT-4o" },
 			{ id: "text-embedding-3-large" },
 		]);
@@ -20,7 +20,7 @@ describe("AIML API built-in provider", () => {
 		expect(calls).toMatchObject([
 			{ url: "https://api.aimlapi.com/v1/models", authorization: "Bearer aiml-test-key" },
 		]);
-		expect(models?.map(model => model.id)).toEqual(["claude-sonnet-4-5", "gpt-4o"]);
+		expect(models?.map(model => model.id)).toEqual(["deepseek-v3.2", "gpt-4o"]);
 		expect(models?.[1]).toMatchObject({
 			name: "GPT-4o",
 			api: "openai-completions",

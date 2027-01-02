@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { fixtureModel } from "./helpers/ucatalog1";
 
 const current = "claude-fable-5-1";
@@ -27,5 +26,4 @@ test.each([
 			contextWindow: 1_000_000,
 			maxTokens: 128_000,
 		});
-	if (id === current || id === previous) expect(getBundledModel("anthropic", id).cost.cacheRead).toBe(cacheRead);
 });

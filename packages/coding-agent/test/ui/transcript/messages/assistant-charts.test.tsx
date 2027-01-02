@@ -4,7 +4,6 @@
  * still being written is not charted.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { isSettled, signal } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
@@ -113,7 +112,7 @@ test.each(["viewport is too short", "rasterization fails"])("keeps table spacing
 	setTableCharts("always");
 	const fail = reason === "rasterization fails";
 	const raster = fail
-		? spyOn(figure, "rasterizeFigure").mockRejectedValueOnce(new Error("rasterization failed"))
+		? spyOn(figure, "rasterizeFigurePixels").mockRejectedValueOnce(new Error("rasterization failed"))
 		: undefined;
 	const { block, paint, transcript } = terminalReply("kitty", { figureRows: fail ? undefined : 2 });
 	try {

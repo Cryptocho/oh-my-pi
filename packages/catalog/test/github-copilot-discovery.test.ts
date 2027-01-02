@@ -7,10 +7,12 @@ import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { githubCopilotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { withTempDir } from "./helpers/ucatalog1";
+import { COPILOT_API_HEADERS } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
 
 const opus = "claude-opus-5";
-const longOpus = `${opus}-1m`;
+const unreviewed = "gpt-9-cache-tiered";
+const unreviewedLong = `${unreviewed}-1m`;
 const price = { input_price: 500, output_price: 2500, cache_price: 50 };
 
 function row(id: string, window: number, output: number, prompt?: number, tokenPrices?: object) {
@@ -62,14 +64,21 @@ it("bounds default and long context independently using each billed tier's promp
 it("keeps live default-tier limits over bundled limits on cached reads", async () => {
 	await withTempDir(async dir => {
 		const options = {
-			...host(row(opus, 1_000_000, 64_000, 936_000, promptTier(136_000, 936_000))),
+			...host(row(unreviewed, 1_000_000, 64_000, 936_000, promptTier(136_000, 936_000))),
+			staticModels: [
+				fixtureModel(unreviewed, "openai-completions", "github-copilot", {
+					baseUrl: "https://api.githubcopilot.com",
+					headers: COPILOT_API_HEADERS,
+					contextWindow: 1_000_000,
+					maxTokens: 64_000,
+				}),
+			],
 			cacheDbPath: path.join(dir, "models.db"),
-			modelsDev: { additiveOnly: true, fetch: async () => [], map: () => [] },
 		};
 		for (const strategy of ["online", "online-if-uncached", "offline"] as const) {
 			const { models } = await resolveProviderModels(options, strategy);
-			expect(models.find(model => model.id === opus)?.contextWindow).toBe(200_000);
-			expect(models.find(model => model.id === longOpus)?.contextWindow).toBe(1_000_000);
+			expect(models.find(model => model.id === unreviewed)?.contextWindow).toBe(200_000);
+			expect(models.find(model => model.id === unreviewedLong)?.contextWindow).toBe(1_000_000);
 		}
 	});
 });
@@ -96,15 +105,15 @@ it("derives adaptive efforts for unreferenced modern Claude models but not legac
 it("restores the generated 1M sibling's wire id and trusted API headers offline", async () => {
 	await withTempDir(async dir => {
 		const options = {
-			...host(row(opus, 1_000_000, 64_000, undefined, contextTier(200_000, 936_000))),
+			...host(row(unreviewed, 1_000_000, 64_000, undefined, contextTier(200_000, 936_000))),
 			cacheDbPath: path.join(dir, "models.db"),
 		};
 		await resolveProviderModels(options, "online");
 		const { models } = await resolveProviderModels(options, "offline");
-		const base = models.find(model => model.id === opus);
-		const variant = models.find(model => model.id === longOpus);
+		const base = models.find(model => model.id === unreviewed);
+		const variant = models.find(model => model.id === unreviewedLong);
 		expect(base?.reasoning).toBe(true);
-		expect(variant).toMatchObject({ requestModelId: opus, contextWindow: 1_000_000 });
+		expect(variant).toMatchObject({ requestModelId: unreviewed, contextWindow: 1_000_000 });
 		for (const model of [base, variant]) expect(model?.headers?.["X-GitHub-Api-Version"]).toBe("2026-08-01");
 	});
 });
@@ -321,7 +330,7 @@ it("caps tiered Copilot base rows at their default-tier threshold while keeping 
 	for (const [baseId, defaultWindow, fullWindow] of [
 		["gpt-5.6-luna", 200_000, 1_050_000],
 		["gpt-6.2-sol", 272_000, 1_050_000],
-		["claude-haiku-5.5", 100_000, 1_000_000],
+		["gpt-6.1-terra", 272_000, 1_000_000],
 		["grok-4.7", 200_000, 500_000],
 	] as const) {
 		// An upstream row reporting the long tier's full window is capped by the KDL limits-patch.

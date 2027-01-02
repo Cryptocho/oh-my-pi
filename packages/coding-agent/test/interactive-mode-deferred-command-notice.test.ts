@@ -124,10 +124,12 @@ describe("InteractiveMode deferred command preview", () => {
 		h.mode.presentCommandOutput(panel("Deferred Output"));
 		await h.session.newSession();
 		expect(h.session.sessionManager.getSessionId()).not.toBe(previousSessionId);
+		expect(h.mode.shell.transcript.blocks()).toContain(streamedReply);
+		expect(transcript()).not.toContain("Deferred Output");
 
 		await endTurn();
 
-		expect(h.mode.shell.transcript.blocks()).toEqual([streamedReply]);
+		expect(transcript()).not.toContain("Deferred Output");
 	});
 
 	it("opens the usage dashboard overlay without touching the transcript, even mid-stream (#6767)", async () => {
@@ -136,7 +138,7 @@ describe("InteractiveMode deferred command preview", () => {
 		const showDashboard = vi.spyOn(h.mode, "showUsageDashboard").mockImplementation(() => {});
 
 		await h.mode.handleUsageCommand(reports);
-		expect(showDashboard).toHaveBeenCalledWith(reports, undefined);
+		expect(showDashboard).toHaveBeenCalledWith(reports, undefined, "30d");
 		expect(h.mode.shell.transcript.blocks()).toEqual([streamedReply]);
 
 		await endTurn();

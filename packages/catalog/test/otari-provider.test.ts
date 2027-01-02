@@ -6,8 +6,8 @@ import { discoverById, listFetch, withTempDir } from "./helpers/ucatalog2";
 
 const BASE_URL = "https://api.otari.ai/api/v1";
 // Otari's `/models` serves OpenRouter-style metadata where it has models.dev data, bare id + pricing otherwise.
-const HAIKU = {
-	id: "anthropic/claude-haiku-4.5",
+const GPT = {
+	id: "openai/gpt-5.5",
 	supported_parameters: ["tools", "reasoning"],
 	architecture: { input_modalities: ["text", "image", "pdf"], output_modalities: ["text"] },
 	context_window: 200000,
@@ -27,7 +27,7 @@ const MISTRAL = {
 describe("Otari discovery", () => {
 	test("maps the live roster and drops rows that cannot answer a chat completion", async () => {
 		const { fetch, calls } = listFetch([
-			HAIKU,
+			GPT,
 			MISTRAL,
 			// Metadata says it writes no text.
 			{
@@ -44,11 +44,11 @@ describe("Otari discovery", () => {
 
 		expect(calls).toMatchObject([{ url: `${BASE_URL}/models`, authorization: "Bearer otari-test-key" }]);
 		expect([...models.keys()].sort()).toEqual([
-			"anthropic/claude-haiku-4.5",
 			"mistralai/mistral-medium-3",
 			"openai/gpt-5.1-codex",
+			"openai/gpt-5.5",
 		]);
-		expect(models.get(HAIKU.id)).toMatchObject({
+		expect(models.get(GPT.id)).toMatchObject({
 			reasoning: true,
 			input: ["text", "image"],
 			contextWindow: 200000,
@@ -67,7 +67,7 @@ describe("Otari discovery", () => {
 
 	test("a region stored at login wins the discovery endpoint and sends only the key", async () => {
 		const eu = "https://eu.api.otari.ai/api/v1";
-		const { fetch, calls } = listFetch([HAIKU]);
+		const { fetch, calls } = listFetch([GPT]);
 		const apiKey = JSON.stringify({ token: "otari-eu-key", baseUrl: eu });
 		const models = await otariModelManagerOptions({ apiKey, baseUrl: BASE_URL, fetch }).fetchDynamicModels?.();
 		expect(calls).toMatchObject([{ url: `${eu}/models`, authorization: "Bearer otari-eu-key" }]);
@@ -78,10 +78,10 @@ describe("Otari discovery", () => {
 		await withTempDir(async dir => {
 			const cacheDbPath = path.join(dir, "shared.db");
 			const a = await resolveProviderModels(
-				{ ...otariModelManagerOptions({ apiKey: "key-a", fetch: listFetch([HAIKU]).fetch }), cacheDbPath },
+				{ ...otariModelManagerOptions({ apiKey: "key-a", fetch: listFetch([GPT]).fetch }), cacheDbPath },
 				"online",
 			);
-			expect(a.models.map(model => model.id)).toEqual([HAIKU.id]);
+			expect(a.models.map(model => model.id)).toEqual([GPT.id]);
 
 			// Within A's TTL, B's normal startup must still fetch its own roster.
 			const { fetch, calls } = listFetch([{ id: MISTRAL.id }]);

@@ -29,6 +29,7 @@
 //! its argument strings, and an idle one shows `omp: idle interpreter`.
 //!
 //! **Protocol** on the control socket (fd 3 in the spare): spare `R` (ready),
+//! or `U` (bootstrap descriptors cannot be hidden safely),
 //! spawner the job ([`Job::message`]), spare `A` (installed) or `D`
 //! (declined), spawner `G` (run). The program starts only on `G`: a spare
 //! that declines, dies or stays silent for [`ANSWER`] is killed and the spawn
@@ -48,7 +49,8 @@
 //! **Lifetime.** At most [`MAX_SPARES`] spares per process, the oldest
 //! evicted; one idle for [`IDLE`] is killed. A spare that exits on its own
 //! before it is ready marks its interpreter as unsupported (Python before
-//! 3.10, other implementations, no `ctypes`); one killed then
+//! 3.10, other implementations, no `ctypes`, or bootstrap-only file
+//! descriptors); one killed then
 //! (`pkill python`) does not. No spare outlives omp: it exits when its
 //! control socket closes.
 
@@ -357,7 +359,7 @@ pub(super) fn claim(
 	let mut unsupported = false;
 	for mut spare in gone {
 		let status = spare.end();
-		unsupported |= libc::WIFEXITED(status) && !spare.ready;
+		unsupported |= spare.unsupported || libc::WIFEXITED(status) && !spare.ready;
 	}
 	let mut pool = POOL.lock();
 	if unsupported {
@@ -471,6 +473,7 @@ impl Recipe {
 			pid,
 			ctl: ours,
 			ready: false,
+			unsupported: false,
 			released: false,
 			expires: Instant::now() + IDLE,
 		})
@@ -480,15 +483,17 @@ impl Recipe {
 /// A started interpreter waiting for its job. Dropping one that did not
 /// become a job kills and reaps it.
 struct Spare {
-	key:      Key,
-	pid:      i32,
-	ctl:      UnixStream,
+	key:         Key,
+	pid:         i32,
+	ctl:         UnixStream,
 	/// It sent `R`.
-	ready:    bool,
+	ready:       bool,
+	/// It declined spare use before readiness.
+	unsupported: bool,
 	/// It runs a job: the spawn's `ExtProc` owns the process.
-	released: bool,
+	released:    bool,
 	/// When the janitor kills it unless a job takes it first.
-	expires:  Instant,
+	expires:     Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,6 +514,10 @@ impl Spare {
 			Ok(1) if byte == *b"R" => {
 				self.ready = true;
 				Readiness::Ready
+			},
+			Ok(1) if byte == *b"U" => {
+				self.unsupported = true;
+				Readiness::Gone
 			},
 			Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
 				Readiness::Starting
@@ -803,11 +812,38 @@ fn parse(argv: &[BString]) -> Option<Parsed<'_>> {
 #[cfg(test)]
 fn ready_spares() -> Vec<(i32, Key)> {
 	let mut pool = POOL.lock();
-	pool
-		.spares
-		.iter_mut()
-		.filter_map(|s| (s.check() == Readiness::Ready).then(|| (s.pid, s.key.clone())))
-		.collect()
+	let mut ready = Vec::new();
+	let mut at = 0;
+	while at < pool.spares.len() {
+		match pool.spares[at].check() {
+			Readiness::Ready => {
+				let spare = &pool.spares[at];
+				ready.push((spare.pid, spare.key.clone()));
+				at += 1;
+			},
+			Readiness::Starting => at += 1,
+			Readiness::Gone => {
+				let mut spare = pool.spares.swap_remove(at);
+				let status = spare.end();
+				if spare.unsupported || libc::WIFEXITED(status) && !spare.ready {
+					pool.mark_broken(&spare.key);
+				}
+			},
+		}
+	}
+	ready
+}
+
+#[cfg(test)]
+fn interpreter_broken(path: &[u8]) -> bool {
+	let Some(file) = interpreter(path) else {
+		return false;
+	};
+	POOL
+		.lock()
+		.broken
+		.iter()
+		.any(|(known, id)| known.as_slice() == path && *id == file)
 }
 
 #[cfg(test)]

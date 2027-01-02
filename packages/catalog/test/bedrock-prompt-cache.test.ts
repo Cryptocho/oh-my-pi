@@ -203,8 +203,8 @@ describe("Bedrock prompt-cache compat", () => {
 	});
 
 	test("keeps bundled models memoized while materializing resolved compat", () => {
-		const first = getBundledModel<"bedrock-converse-stream">("amazon-bedrock", "anthropic.claude-opus-4-6-v1");
-		const second = getBundledModel<"bedrock-converse-stream">("amazon-bedrock", "anthropic.claude-opus-4-6-v1");
+		const first = getBundledModel<"bedrock-converse-stream">("amazon-bedrock", "us.amazon.nova-pro-v1:0");
+		const second = getBundledModel<"bedrock-converse-stream">("amazon-bedrock", "us.amazon.nova-pro-v1:0");
 		expect(first).toBe(second);
 		expect(first?.compat.promptCacheMode).toBe("explicit");
 	});

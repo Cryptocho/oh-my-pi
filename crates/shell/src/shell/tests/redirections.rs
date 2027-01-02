@@ -223,7 +223,18 @@ async fn builtin_and_redirection_changes_reach_the_change_sink() {
 
 	assert_eq!(result.exit_code, Some(0));
 	assert!(dir.path().join("external.txt").exists());
-	let external = crate::has_seccomp_tracking().then_some(r#"external.txt: - -> "own\n""#);
+	let tracks_external = match crate::sys::test_user_notification_environment() {
+		Ok(true) => {
+			assert!(crate::has_seccomp_tracking(), "minimal listener probe succeeded");
+			true
+		},
+		Ok(false) => false,
+		Err(error) => panic!(
+			"could not probe seccomp user-notification support: {}",
+			std::io::Error::from_raw_os_error(error)
+		),
+	};
+	let external = tracks_external.then_some(r#"external.txt: - -> "own\n""#);
 	let expected: Vec<&str> = [
 		r#"a.txt: "a = 1\n" -> "a = 2\n""#,
 		r#"a.txt: "a = 2\n" -> -"#,

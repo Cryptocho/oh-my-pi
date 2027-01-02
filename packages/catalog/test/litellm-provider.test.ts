@@ -138,7 +138,7 @@ describe("LiteLLM provider discovery", () => {
 	test.each(["rich", "models"] as const)(
 		"keeps bare-reference routing and pricing out of %s proxy discovery",
 		async endpoint => {
-			const proxied = ["azure/gpt-5.6-sol-pro", "volcengine/doubao-seed-1-6-250615", "proxy/claude-fable-5.1"];
+			const proxied = ["azure/gpt-5.6-sol-pro", "volcengine/doubao-seed-1-6-250615", "proxy/gpt-6-luna"];
 			const { models, byId } = await discover({
 				[MODELS]: ids(...proxied),
 				[GROUP]:
@@ -147,7 +147,7 @@ describe("LiteLLM provider discovery", () => {
 						: undefined,
 			});
 			expect(byId(proxied[0])?.name).toBe("GPT-5.6 Sol Pro");
-			expect(byId(proxied[2])?.name).toBe("Claude Fable 5.1");
+			expect(byId(proxied[2])?.name).toBe("GPT-6 Luna");
 			expect(models).toHaveLength(3);
 			for (const model of models ?? []) {
 				expect(model).not.toHaveProperty("requestModelId");

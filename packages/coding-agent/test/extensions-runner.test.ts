@@ -16,7 +16,6 @@ import {
 	kStreamingBlockIndex,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -67,6 +66,7 @@ import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { EventBus } from "../src/utils/event-bus";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { testModel } from "./helpers/t-model-3";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
 const ext = (body: string) => `export default function(pi) {\n${body}\n}\n`;
@@ -200,11 +200,13 @@ const nextTurn = () => {
 	return promise;
 };
 
-const anthropicModel = () => {
-	const model = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled Anthropic model to exist");
-	return model;
-};
+const anthropicFixture = () =>
+	testModel<"anthropic-messages">({
+		id: "anthropic-test",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+	});
 
 describe("ExtensionRunner", () => {
 	let tempDir: TempDir;
@@ -653,9 +655,12 @@ describe("ExtensionRunner", () => {
 
 	describe("provider request hooks", () => {
 		it("exposes the request/response model to handlers instead of the primary session model", async () => {
-			const primaryModel = getBundledModel("openai-codex", "gpt-5.6-sol");
-			const requestModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!primaryModel || !requestModel) throw new Error("Expected bundled cross-provider models to exist");
+			const primaryModel = testModel<"openai-codex-responses">({
+				id: "codex-test",
+				api: "openai-codex-responses",
+				provider: "openai-codex",
+			});
+			const requestModel = anthropicFixture();
 			const { runner } = await setup({
 				"models.ts": ext(`
 					const describe = ctx => {
@@ -3086,7 +3091,7 @@ describe("ExtensionRunner", () => {
 				);
 			}) as typeof fetch;
 			await streamAnthropic(
-				anthropicModel(),
+				anthropicFixture(),
 				{
 					systemPrompt: ["system"],
 					messages: convertToLlm(wrapSteeringForModel(transformed)),

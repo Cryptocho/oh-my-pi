@@ -68,6 +68,17 @@ pub fn has_seccomp_tracking() -> bool {
 use self::unix as imp;
 #[cfg(windows)]
 use self::windows as imp;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_user_notification_environment() -> Result<bool, i32> {
+	unix::seccomp::test_environment_supports_user_notifications()
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) fn test_user_notification_environment() -> Result<bool, i32> {
+	Ok(false)
+}
+
 use crate::{
 	bash::{ExtProc, SpawnSpec, StdioSpec},
 	sys::pump::{End, Feed, Pump, os},

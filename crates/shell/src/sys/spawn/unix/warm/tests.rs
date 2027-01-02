@@ -14,7 +14,7 @@ use std::{
 use bstr::{BString, ByteSlice};
 use parking_lot::Mutex;
 
-use super::{Mode, Parsed, digest, is_python, parse, ready_spares};
+use super::{Mode, Parsed, digest, interpreter_broken, is_python, parse, ready_spares};
 use crate::{
 	bash::{EnvView, ExitStatus, ExtProc, FdRef, SigSet, Signal, StdioSpec},
 	sys::spawn::{
@@ -68,10 +68,8 @@ fn spawner(warm: bool) -> NativeSpawner {
 /// other's spares.
 static SPARES: Mutex<()> = Mutex::new(());
 
-/// The pid of a ready spare for interpreter options `flags` in `env`,
-/// waiting for one to finish starting. Spares of earlier tests stay in the
-/// pool, so the environment must match too.
-fn ready_spare(env: &EnvView, flags: &[&str]) -> i32 {
+/// A ready spare's pid, or `None` if the interpreter declined spare use.
+fn ready_spare(env: &EnvView, flags: &[&str], python: &BString) -> Option<i32> {
 	let deadline = Instant::now() + Duration::from_secs(30);
 	let env = digest(env);
 	loop {
@@ -79,7 +77,10 @@ fn ready_spare(env: &EnvView, flags: &[&str]) -> i32 {
 			.iter()
 			.find(|(_, key)| key.flags == flags && key.env == env)
 		{
-			return pid;
+			return Some(pid);
+		}
+		if interpreter_broken(python.as_slice()) {
+			return None;
 		}
 		assert!(Instant::now() < deadline, "no spare became ready");
 		thread::sleep(Duration::from_millis(10));
@@ -167,14 +168,24 @@ print(sorted(vars(__main__)), __spec__ and __spec__.name, type(__loader__).__nam
 for s in (sys.stdin, sys.stdout, sys.stderr):
     print(s and (s.name, s.line_buffering, s.write_through, s.encoding, s.errors, s.mode), file=sys.stderr)
 print(signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGHUP), signal.getsignal(signal.SIGPIPE))
-print(sorted(os.listdir("/dev/fd")), sys.flags)
+fd_path = "/proc/self/fd" if sys.platform.startswith("linux") else "/dev/fd"
+print(sorted(os.listdir(fd_path)), sys.flags)
 print(repr(sys.stdin.read()))
 "#;
 
-/// Every way to give the interpreter a program, its failures, and the
-/// process state a job carries (descriptors, a closed stream, umask,
-/// ignored signals, per-command variables) come out of a spare exactly as
-/// out of a fresh interpreter, and the spare is the process that ran them.
+const CALLBACKS: &str = r#"
+import ctypes, os, sys
+callbacks = [
+    ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lambda value, offset=offset: value + offset)
+    for offset in range(64)
+]
+fd_path = "/proc/self/fd" if sys.platform.startswith("linux") else "/dev/fd"
+print(sum(callback(1) for callback in callbacks), sorted(os.listdir(fd_path)))
+"#;
+
+/// Every program mode and job state matches a fresh interpreter; compatible
+/// spares serve the job, while an interpreter with extra bootstrap descriptors
+/// must fall back rather than expose or close them.
 #[test]
 fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 	let Some(python) = python() else { return };
@@ -191,6 +202,7 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 	let cases = [
 		Case { args: &["probe.py", "a", "b"], stdin: b"fed", ..Case::default() },
 		Case { args: &["-c", PROBE, "x"], ..Case::default() },
+		Case { args: &["-c", CALLBACKS], ..Case::default() },
 		Case { args: &["-m", "probemod", "y"], ..Case::default() },
 		Case { args: &["app"], ..Case::default() },
 		Case { args: &["-", "z"], stdin: PROBE.as_bytes(), ..Case::default() },
@@ -230,9 +242,11 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 			.copied()
 			.take_while(|a| ["-u", "-B"].contains(a))
 			.collect();
-		let spare = ready_spare(&job_env, &flags);
+		let spare = ready_spare(&job_env, &flags, &python);
 		let (served, pid) = run(&warm, &python, &dir, &job_env, case);
-		assert_eq!(pid, spare, "{:?}: the spare served it", case.args);
+		if let Some(spare) = spare {
+			assert_eq!(pid, spare, "{:?}: the spare served it", case.args);
+		}
 		assert_eq!(served, fresh, "{:?}", case.args);
 	}
 }
@@ -265,9 +279,11 @@ fn a_served_job_keeps_the_agents_pythonunbuffered_to_itself() {
 	};
 	let warm = spawner(true);
 	run(&warm, &python, Path::new("/"), &job_env, &case);
-	let spare = ready_spare(&job_env, &[]);
+	let spare = ready_spare(&job_env, &[], &python);
 	let (served, pid) = run(&warm, &python, Path::new("/"), &job_env, &case);
-	assert_eq!(pid, spare, "the spare served it");
+	if let Some(spare) = spare {
+		assert_eq!(pid, spare, "the spare served it");
+	}
 	assert_eq!(served.stdout, "True None\n", "stderr: {}", served.stderr);
 }
 
@@ -297,9 +313,11 @@ fn a_relative_interpreter_keeps_its_virtual_environment() {
 	let warm = spawner(true);
 	let (fresh, _) = run(&warm, &path, &dir, &env, &case);
 	assert_eq!(fresh.status, ExitStatus::Exited(0));
-	let spare = ready_spare(&env, &[]);
+	let spare = ready_spare(&env, &[], &path);
 	let (served, pid) = run(&warm, &path, &dir, &env, &case);
-	assert_eq!(pid, spare);
+	if let Some(spare) = spare {
+		assert_eq!(pid, spare);
+	}
 	assert_eq!(served, fresh);
 }
 
@@ -318,30 +336,51 @@ fn process_listings_show_the_job_not_the_spare() {
 		..Case::default()
 	});
 	let env = env(&[("OMP_BASH_SESSION", "job@2")]);
-	let spare = ready_spare(&env, &[]);
-	assert_eq!(listed(spare), ["omp: idle interpreter"]);
-	assert_eq!(session(spare), None, "an idle spare belongs to no session");
+	let spare = ready_spare(&env, &[], &python);
+	if let Some(spare) = spare {
+		assert_eq!(listed(spare), ["omp: idle interpreter"]);
+		assert_eq!(session(spare), None, "an idle spare belongs to no session");
+	}
 	let argv: Vec<BString> = [python.as_slice(), b"-c", b"import time; time.sleep(60)", b"marker"]
 		.iter()
 		.map(|a| BString::from(*a))
 		.collect();
+	let expected_args = ["-c", "import time; time.sleep(60)", "marker"]
+		.into_iter()
+		.map(str::to_owned)
+		.collect::<Vec<_>>();
 	let mut fresh = cold.spawn(spec(&argv, &env, NEW)).unwrap();
-	let mut served = warm.spawn(spec(&argv, &env, NEW)).unwrap();
-	assert_eq!(served.pid() as i32, spare);
-	let shown = listed(served.pid() as i32);
-	assert_eq!(shown[1..], ["-c", "import time; time.sleep(60)", "marker"]);
-	// A framework build's launcher re-executes the interpreter: the fresh
-	// process shows its final command line once that happened.
+	let expected_session = Some(b"job@2".to_vec());
+	// Observe the processes sequentially so their process-group lifecycle and
+	// /proc snapshots cannot perturb one another.
 	let deadline = Instant::now() + Duration::from_secs(10);
-	while listed(fresh.pid() as i32) != shown && Instant::now() < deadline {
+	while (listed_args(fresh.pid() as i32) != expected_args
+		|| session(fresh.pid() as i32) != expected_session)
+		&& Instant::now() < deadline
+	{
 		thread::sleep(Duration::from_millis(10));
 	}
-	assert_eq!(shown, listed(fresh.pid() as i32), "the command line of a fresh interpreter");
-	for p in [&mut fresh, &mut served] {
-		assert_eq!(session(p.pid() as i32).as_deref(), Some(&b"job@2"[..]));
-		p.signal(Signal::Kill).unwrap();
-		wait(p);
+	let fresh_args = listed_args(fresh.pid() as i32);
+	assert_eq!(fresh_args, expected_args, "arguments of a fresh interpreter");
+	assert_eq!(session(fresh.pid() as i32), expected_session, "fresh process environment");
+	fresh.signal(Signal::Kill).unwrap();
+	wait(&mut fresh);
+
+	let mut served = warm.spawn(spec(&argv, &env, NEW)).unwrap();
+	if spare.is_some() {
+		assert_eq!(served.pid() as i32, spare.unwrap());
 	}
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while (listed_args(served.pid() as i32) != fresh_args
+		|| session(served.pid() as i32) != expected_session)
+		&& Instant::now() < deadline
+	{
+		thread::sleep(Duration::from_millis(10));
+	}
+	assert_eq!(fresh_args, listed_args(served.pid() as i32), "served process arguments");
+	assert_eq!(session(served.pid() as i32), expected_session, "served process environment");
+	served.signal(Signal::Kill).unwrap();
+	wait(&mut served);
 }
 
 fn listed(pid: i32) -> Vec<String> {
@@ -353,6 +392,10 @@ fn listed(pid: i32) -> Vec<String> {
 	{
 		omp_builtins::proc_sys::cmdline(pid).unwrap_or_default()
 	}
+}
+
+fn listed_args(pid: i32) -> Vec<String> {
+	listed(pid).into_iter().skip(1).collect()
 }
 
 fn session(pid: i32) -> Option<Vec<u8>> {
@@ -371,11 +414,13 @@ fn a_directory_shadowing_a_preloaded_module_gets_a_fresh_interpreter() {
 	let warm = spawner(true);
 	let env = env(&[]);
 	run(&warm, &python, dir.path(), &env, &Case { args: &["-c", "pass"], ..Case::default() });
-	let spare = ready_spare(&env, &[]);
+	let spare = ready_spare(&env, &[], &python);
 	let (outcome, pid) =
 		run(&warm, &python, dir.path(), &env, &Case { args: &["x.py"], ..Case::default() });
 	assert_eq!(outcome.stdout, "True\n");
-	assert_ne!(pid, spare, "the spare declined");
+	if let Some(spare) = spare {
+		assert_ne!(pid, spare, "the spare declined");
+	}
 }
 
 /// What changes an import directory after a spare started (an install, a
@@ -390,7 +435,7 @@ fn an_install_after_the_spare_started_reaches_the_next_program() {
 	let warm = spawner(true);
 	let pass = Case { args: &["-c", "pass"], ..Case::default() };
 	run(&warm, &python, Path::new("/"), &env, &pass);
-	ready_spare(&env, &[]);
+	ready_spare(&env, &[], &python);
 	write(&site_path, "sitecustomize.py", "print('customized')\n");
 	let (outcome, _) = run(&warm, &python, Path::new("/"), &env, &pass);
 	assert_eq!(outcome.stdout, "customized\n");

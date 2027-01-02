@@ -22,8 +22,8 @@ const profile = (id: string, foundationId: string) => ({
 
 const foundationModels = {
 	modelSummaries: [
-		summary("anthropic.claude-sonnet-4-5-20250929-v1:0", {
-			modelName: "Claude Sonnet 4.5",
+		summary("mistral.pixtral-large-2502-v1:0", {
+			modelName: "Pixtral Large",
 			inputModalities: ["TEXT", "IMAGE"],
 			inferenceTypesSupported: ["INFERENCE_PROFILE"],
 		}),
@@ -38,7 +38,7 @@ const foundationModels = {
 const profilePages: Record<string, unknown> = {
 	"": {
 		inferenceProfileSummaries: [
-			profile("apac.anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+			profile("apac.mistral.pixtral-large-2502-v1:0", "mistral.pixtral-large-2502-v1:0"),
 			profile("us.ai21.jamba-1-5-large-v1:0", "ai21.jamba-1-5-large-v1:0"),
 		],
 		nextToken: "page+2/=",
@@ -68,7 +68,7 @@ describe("Amazon Bedrock Runtime discovery", () => {
 		const rows = (await models) ?? [];
 
 		expect(rows.map(row => row.id)).toEqual([
-			"apac.anthropic.claude-sonnet-4-5-20250929-v1:0",
+			"apac.mistral.pixtral-large-2502-v1:0",
 			"deepseek.v3-v1:0",
 			"deepseek.v4-pro-v1:0",
 			"us.deepseek.v4-pro-v1:0",
@@ -76,7 +76,7 @@ describe("Amazon Bedrock Runtime discovery", () => {
 		expect(calls.map(call => new URL(call.url).searchParams.get("nextToken"))).toContain("page+2/=");
 
 		// An unbundled geo profile borrows its foundation model's bundled limits and price.
-		const sibling = getBundledModel("amazon-bedrock", "global.anthropic.claude-sonnet-4-5-20250929-v1:0");
+		const sibling = getBundledModel("amazon-bedrock", "mistral.pixtral-large-2502-v1:0");
 		const apac = rows[0];
 		expect(apac).toMatchObject({
 			api: "bedrock-converse-stream",

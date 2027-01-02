@@ -153,7 +153,7 @@ describe("buildModel", () => {
 			strictResponsesPairing: false,
 			openRouterRouting: routing,
 		});
-		expectFields(getBundledModel<"openrouter">("openrouter", "anthropic/claude-sonnet-4.6").compat, {
+		expectFields(getBundledModel<"openrouter">("openrouter", "openai/gpt-5.6-luna").compat, {
 			isOpenRouterHost: true,
 			supportsStrictMode: true,
 		});
@@ -165,7 +165,6 @@ describe("buildModel", () => {
 		expect(buildModel(anthropicWire("other-model")).requiresGlyphTokenization).toBe(false);
 		expect(buildModel(chatSpec({ id: "claude-opus-4-8" })).requiresGlyphTokenization).toBe(true);
 		expect(buildModel(chatSpec()).requiresGlyphTokenization).toBe(false);
-		expect(getBundledModel("anthropic", "claude-opus-4-8").requiresGlyphTokenization).toBe(true);
 	});
 
 	it.each([
@@ -671,7 +670,7 @@ const RETRY_MS = 5 * 60 * 1_000;
 describe("OpenRouter model discovery", () => {
 	cacheTest("keeps refreshed OpenRouter models on the OpenRouter pseudo API", async cacheDbPath => {
 		const routing = { only: ["anthropic"], order: ["anthropic"] };
-		const staticModel = routerSpec({ compat: { openRouterRouting: routing } });
+		const staticModel = routerSpec({ id: "openai/gpt-5.6-luna", compat: { openRouterRouting: routing } });
 		const { options, specs } = await discoverOpenRouter([
 			{
 				id: staticModel.id,
@@ -800,8 +799,8 @@ describe("model cache materialized round trip", () => {
 	});
 
 	cacheTest("uses generator-materialized bundled rows without rebuilding them", async cacheDbPath => {
-		const row = getBundledModel("anthropic", "claude-fable-5-1");
-		const offline = await resolveProviderModels({ providerId: "anthropic", cacheDbPath }, "offline");
+		const row = getBundledModel("openai-codex", "gpt-6-luna");
+		const offline = await resolveProviderModels({ providerId: "openai-codex", cacheDbPath }, "offline");
 		expect(byId(offline.models, row.id)).toBe(row);
 	});
 

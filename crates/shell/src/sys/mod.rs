@@ -55,6 +55,8 @@ pub mod utmp;
 
 #[cfg(windows)]
 pub(crate) use crate::sys::spawn::break_console_groups;
+#[cfg(test)]
+pub(crate) use crate::sys::spawn::test_user_notification_environment;
 pub(crate) use crate::sys::{
 	fs::host_path,
 	pump::{

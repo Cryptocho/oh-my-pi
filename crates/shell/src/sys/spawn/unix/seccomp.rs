@@ -339,6 +339,79 @@ pub(crate) fn supported() -> bool {
 	*SUPPORTED
 }
 
+/// Whether the test process can install a user-notification listener at all.
+/// This uses a separate allow-only filter so a regression in [`FILTER`] can
+/// never turn its own tests into an unsupported-environment skip.
+#[cfg(test)]
+pub(crate) fn test_environment_supports_user_notifications() -> Result<bool, i32> {
+	if AUDIT_ARCH.is_none()
+		|| !std::fs::read_to_string("/proc/sys/kernel/osrelease")
+			.is_ok_and(|release| kernel_at_least(&release, MIN_KERNEL))
+		|| !user_notifications_available()
+	{
+		eprintln!("seccomp user notifications unavailable: kernel or architecture lacks support");
+		return Ok(false);
+	}
+	let filter = [ret(SECCOMP_RET_ALLOW)];
+	// Only this test environment probe uses an extra fork. Its minimal filter
+	// reports EBUSY specifically when a parent listener is inherited.
+	let pid = unsafe { libc::fork() };
+	if pid < 0 {
+		return Err(errno());
+	}
+	if pid == 0 {
+		let (on, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
+		let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
+		// SAFETY: the child only installs an allow-all filter, closes its
+		// listener and exits; it cannot block on a notification.
+		let installed = unsafe {
+			if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, unused, unused, unused) != 0 {
+				-1
+			} else {
+				libc::syscall(
+					libc::SYS_seccomp,
+					SECCOMP_SET_MODE_FILTER,
+					SECCOMP_FILTER_FLAG_NEW_LISTENER,
+					&raw const prog,
+				) as libc::c_int
+			}
+		};
+		let result = if installed < 0 {
+			errno().clamp(1, 255)
+		} else {
+			0
+		};
+		if installed >= 0 {
+			unsafe { libc::close(installed) };
+		}
+		unsafe { libc::_exit(result) };
+	}
+	let mut status = 0;
+	loop {
+		// SAFETY: `pid` is our child and `status` is writable for the kernel.
+		let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+		if waited == pid {
+			if !libc::WIFEXITED(status) {
+				return Err(libc::EINTR);
+			}
+			return match libc::WEXITSTATUS(status) {
+				0 => Ok(true),
+				code if code == libc::EBUSY => {
+					eprintln!(
+						"seccomp user notifications unavailable: inherited listener returned EBUSY"
+					);
+					Ok(false)
+				},
+				code => Err(code),
+			};
+		}
+		if waited < 0 && errno() == libc::EINTR {
+			continue;
+		}
+		return Err(errno());
+	}
+}
+
 /// Whether kernel `release` (`6.8.0-45-generic`) is at least
 /// `major.minor`.
 fn kernel_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
@@ -827,9 +900,16 @@ mod tests {
 		/// A directory holding `files` (name, text); `None` where the kernel
 		/// cannot track.
 		fn new(files: &[(&str, &str)]) -> Option<Self> {
-			if !supported() {
-				eprintln!("seccomp user notifications unavailable: skipped");
-				return None;
+			match super::test_environment_supports_user_notifications() {
+				Ok(true) => assert!(
+					supported(),
+					"minimal listener probe succeeded but seccomp support reported unavailable"
+				),
+				Ok(false) => return None,
+				Err(error) => panic!(
+					"could not probe seccomp user-notification support: {}",
+					std::io::Error::from_raw_os_error(error)
+				),
 			}
 			let dir = tempfile::tempdir().unwrap();
 			// Canonical, as the supervisor resolves paths through `/proc`.

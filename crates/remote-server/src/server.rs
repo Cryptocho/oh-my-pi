@@ -50,7 +50,7 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_INSTANCES: usize = 256;
 const MAX_PENDING_ROUTES: usize = 4096;
-const PENDING_ROUTE_TTL: Duration = Duration::from_secs(5 * 60);
+const PENDING_ROUTE_TTL: Duration = Duration::from_mins(5);
 const MAX_LAUNCHERS: usize = MAX_CONNECTIONS;
 const MAX_PENDING_LAUNCHES: usize = 256;
 const MAX_LAUNCH_HISTORY: usize = 2048;
@@ -1249,10 +1249,8 @@ impl Relay {
 				state
 					.pending_launches
 					.insert(request_id.to_owned(), pending.clone());
-				if consumes_directory_selection {
-					if let Some(directory_id) = directory_id {
-						state.directory_selections.remove(directory_id);
-					}
+				if consumes_directory_selection && let Some(directory_id) = directory_id {
+					state.directory_selections.remove(directory_id);
 				}
 				(Some(launcher), client, Some(pending), None)
 			}
@@ -1468,7 +1466,7 @@ impl Relay {
 					.insert(directory_id.to_owned(), DirectorySelection {
 						computer_id: pending.computer_id.clone(),
 						launcher_connection_id: connection_id.to_owned(),
-						owner_id: pending.requester_identity_id.clone(),
+						owner_id: pending.requester_identity_id,
 						models,
 						efforts_by_model,
 						expires_at: now_ms() + LAUNCH_DIRECTORY_SELECTION_TTL_MS,
@@ -2066,17 +2064,15 @@ impl Relay {
 					{
 						return Err("invalid_payload");
 					}
-				} else {
-					if payload_type == "report"
-						|| (payload_type == "quota_reset"
-							&& (payload.get("instanceId").and_then(Value::as_str)
-								!= Some(&pending.instance_id)
-								|| payload.get("action").and_then(Value::as_str)
-									!= pending.operation.as_deref()
-								|| !quota_reset_reply_matches(&payload, pending.operation.as_deref())))
-					{
-						return Err("invalid_payload");
-					}
+				} else if payload_type == "report"
+					|| (payload_type == "quota_reset"
+						&& (payload.get("instanceId").and_then(Value::as_str)
+							!= Some(&pending.instance_id)
+							|| payload.get("action").and_then(Value::as_str)
+								!= pending.operation.as_deref()
+							|| !quota_reset_reply_matches(&payload, pending.operation.as_deref())))
+				{
+					return Err("invalid_payload");
 				}
 				if payload_type == "error"
 					&& (!payload.as_object().is_some_and(|object| {
@@ -4808,7 +4804,7 @@ fn validate_response_payload(payload: &Value) -> bool {
 				&& payload
 					.get("nextOffset")
 					.and_then(Value::as_u64)
-					.is_some_and(|offset| offset <= MAX_FILE_BYTES && offset <= MAX_SAFE_INTEGER)
+					.is_some_and(|offset| offset <= MAX_FILE_BYTES)
 		},
 		Some("image_upload") => {
 			payload
@@ -4938,7 +4934,7 @@ fn valid_identifier(value: &str) -> bool {
 	!value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
-fn can_view_instances(kind: DeviceKind) -> bool {
+const fn can_view_instances(kind: DeviceKind) -> bool {
 	matches!(kind, DeviceKind::Phone | DeviceKind::Desktop)
 }
 

@@ -523,7 +523,7 @@ describe("fetchCursorUsableModels", () => {
 
 	it("ignores Cursor cache rows written before 1M context windows were persisted", async () => {
 		const cacheDbPath = await createTempCachePath();
-		const staleSpec = modelSpec("claude-opus-4-8-high-fast", "cursor-agent", "cursor", {
+		const staleSpec = modelSpec("kimi-k3-max", "cursor-agent", "cursor", {
 			contextWindow: 200_000,
 			cursorMaxMode: true,
 		});
@@ -739,14 +739,14 @@ describe("cursor rich discovery review regressions", () => {
 
 	it("keeps cached rich lanes when AvailableModels fails transiently but GetUsableModels answers", async () => {
 		const routes: Record<string, Route> = {
-			[USABLE]: usableBody(["claude-opus-4-8-high"]),
+			[USABLE]: usableBody(["gpt-5.6-sol-medium"]),
 			[AVAILABLE]: availableBody([
 				lane({
-					name: "claude-opus-4-8",
+					name: "gpt-5.6-sol",
 					parameterDefinitions: [enumParameter("context", ["300k", "1m"])],
 					variants: [
-						richVariant("claude-opus-4-8-high", { context: "300k" }, { isDefaultNonMaxConfig: true }),
-						richVariant("claude-opus-4-8-high", { context: "1m" }),
+						richVariant("gpt-5.6-sol-medium", { context: "300k" }, { isDefaultNonMaxConfig: true }),
+						richVariant("gpt-5.6-sol-medium", { context: "1m" }),
 					],
 				}),
 			]),
@@ -761,7 +761,7 @@ describe("cursor rich discovery review regressions", () => {
 			);
 			return result.models.map(model => model.id).sort();
 		};
-		const rich = ["claude-opus-4-8", "claude-opus-4-8-1m"];
+		const rich = ["gpt-5.6-sol", "gpt-5.6-sol-1m"];
 		expect(await resolveIds("online", 1)).toEqual(rich);
 		// A failing AvailableModels must not replace the cached catalog with the legacy roster (no `-1m`
 		// lane), neither in this cycle nor in the row the next startup reads offline.

@@ -45,7 +45,6 @@ test("uses the regional account roster instead of keeping inaccessible bundled m
 });
 
 test("routes each Mantle model to its wire and prices it from the Bedrock Runtime row", async () => {
-	const claude = "anthropic.claude-opus-4-7";
 	const glm = "zai.glm-5";
 	const qwen = "qwen.qwen3-32b";
 	const unlisted = "writer.palmyra-x9-preview";
@@ -53,7 +52,7 @@ test("routes each Mantle model to its wire and prices it from the Bedrock Runtim
 	const fetch: FetchImpl = async () =>
 		Response.json({
 			data: [
-				{ id: claude, status: "available" },
+				{ id: "anthropic.claude-opus-4-7", status: "available" },
 				{ id: glm, status: "available" },
 				{ id: qwen, status: "available" },
 				{ id: unlisted, status: "available" },
@@ -65,15 +64,8 @@ test("routes each Mantle model to its wire and prices it from the Bedrock Runtim
 	const options = bedrockMantleModelManagerOptions({ authenticated: true, fetch });
 	const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
 	const byId = new Map(models.map(model => [model.id, model]));
-	expect([...byId.keys()].sort()).toEqual([claude, unlisted, luna, grok, qwen, glm].sort());
-
-	const runtimeClaude = getBundledModel(bedrock, claude);
-	expect(byId.get(claude)).toMatchObject({
-		api: "anthropic-messages",
-		baseUrl: "https://bedrock-mantle.{region}.api.aws/anthropic",
-		name: runtimeClaude.name,
-		cost: runtimeClaude.cost,
-	});
+	expect([...byId.keys()].sort()).toEqual([unlisted, luna, grok, qwen, glm].sort());
+	expect(byId.has("anthropic.claude-opus-4-7")).toBe(false);
 	const runtimeGlm = getBundledModel(bedrock, glm);
 	expect(byId.get(glm)).toMatchObject({
 		api: "openai-completions",

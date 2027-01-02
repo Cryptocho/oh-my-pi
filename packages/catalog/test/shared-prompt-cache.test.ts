@@ -75,7 +75,7 @@ describe("task sibling prompt-cache opt-in", () => {
 				{ ...go("muse-spark-1.3-contributor"), id: "muse-spark-1.3" },
 				{ ...go("muse-spark-1.2-contributor"), id: "muse-spark-1.2" },
 				// Zen shares the gateway family but is not opted in.
-				...["claude-haiku-5-5", "kimi-k2.7-code", "muse-spark-1.3-contributor-free"].map(id =>
+				...["glm-5.3-flash", "kimi-k2.7-code", "muse-spark-1.3-contributor-free"].map(id =>
 					getBundledModel("opencode-zen", id),
 				),
 				// Native Muse keeps only its six opted-in Spark and Wonder lanes.

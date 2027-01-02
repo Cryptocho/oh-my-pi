@@ -1,7 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
@@ -11,10 +10,17 @@ import {
 	AssistantMessageBlock,
 	type AssistantMessageModel,
 } from "../../../../src/ui/transcript/messages/assistant-message";
+import { testModel } from "../../../helpers/t-model-3";
 import { single } from "./harness";
 
 const T = 1_800_000_000_000;
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = testModel<"openai-responses">({
+	id: "request-trace-fixture",
+	name: "Request trace fixture",
+	api: "openai-responses",
+	provider: "test-provider",
+	baseUrl: "https://example.invalid/v1",
+});
 const traces: RequestTrace[] = [];
 
 afterEach(() => {

@@ -2,7 +2,7 @@
  * GitHub Copilot `billing.token_prices` tiers carry no cache-write price and often no `cache_price`.
  * An omitted leg carries over from the row the tier derives from, scaled by the tier's input ratio
  * only where the Copilot KDL (`tier-cache-follows-input`) says the rate card scales it. These assert
- * resolved models, after the merge with bundled rows and `buildModel`.
+ * resolved models; injected reference rows isolate inherited prices from the bundled roster.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { AmbiguousOverlapError } from "@oh-my-pi/pi-catalog/compat/cascade";
@@ -10,8 +10,11 @@ import * as resolve from "@oh-my-pi/pi-catalog/compat/resolve";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as bundledReferences from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { dueEffectiveRate } from "@oh-my-pi/pi-catalog/pricing";
 import { githubCopilotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { spec } from "./helpers/ucatalog2";
 
 /** A priced chat entry: `[max_prompt_tokens, input_price, output_price, cache_price?]` per tier. */
 type Tier = [number, number, number, number?];
@@ -34,12 +37,26 @@ function entry(id: string, ...tiers: [Tier, Tier]) {
 	};
 }
 
-const SONNET = entry("claude-sonnet-5.5", [200_000, 200, 1000], [936_000, 400, 1500]);
-const HAIKU = entry("claude-haiku-5.5", [100_000, 10, 50], [936_000, 50, 250]);
+const UNSCALED = entry("acme-unscaled", [200_000, 200, 1000], [936_000, 400, 1500]);
+const FIVE_X = entry("gpt-6.1-terra", [100_000, 100, 500], [936_000, 500, 2500]);
 const LUNA = entry("gpt-6-luna", [272_000, 10, 50], [936_000, 20, 75]);
 
 const copilotOptions = (data: unknown[]) =>
 	githubCopilotModelManagerOptions({ apiKey: "copilot-test-key", fetch: async () => Response.json({ data }) });
+
+function installReferences(references: readonly ModelSpec[]) {
+	const create = bundledReferences.createBundledReferenceMap;
+	spyOn(bundledReferences, "createBundledReferenceMap").mockImplementation(((providerId: string) => {
+		const models = create(providerId);
+		if (providerId === "github-copilot") {
+			for (const model of references) models.set(model.id, model);
+		}
+		return models;
+	}) as typeof bundledReferences.createBundledReferenceMap);
+}
+
+const reference = (id: string, cost: ModelSpec["cost"]) =>
+	spec("openai-responses", "github-copilot", id, { cost, contextWindow: 1_000_000, maxTokens: 64_000 });
 
 async function resolveCosts(data: unknown[]) {
 	const { models } = await resolveProviderModels({ ...copilotOptions(data), cacheDbPath: ":memory:" }, "online");
@@ -56,15 +73,16 @@ describe("Copilot tier cache pricing", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("carries omitted cache legs over unscaled, or scaled with input where the rate card does", async () => {
-		const cost = await resolveCosts([SONNET, LUNA, HAIKU]);
-		// The bundled Sonnet 5.5 row prices a cache read at $0.10/MTok and a write at $2.50/MTok.
-		expect(cost("claude-sonnet-5.5")).toEqual({ input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 });
-		expect(cost("claude-sonnet-5.5-1m")).toEqual({ input: 4, output: 15, cacheRead: 0.1, cacheWrite: 2.5 });
+		installReferences([reference("acme-unscaled", { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 })]);
+		const cost = await resolveCosts([UNSCALED, LUNA, FIVE_X]);
+		// An unreviewed tier keeps both cache legs when the tier has no scaling rule.
+		expect(cost("acme-unscaled")).toEqual({ input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 });
+		expect(cost("acme-unscaled-1m")).toEqual({ input: 4, output: 15, cacheRead: 0.1, cacheWrite: 2.5 });
 		expect(cost("gpt-6-luna")).toMatchObject({ cacheRead: 0.01, cacheWrite: 0.125 });
 		expect(cost("gpt-6-luna-1m")).toEqual({ input: 0.2, output: 0.75, cacheRead: 0.02, cacheWrite: 0.25 });
-		// Haiku 5.5's long tier: the rate card's 5x cache legs.
-		expect(cost("claude-haiku-5.5")).toEqual({ input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 });
-		expect(cost("claude-haiku-5.5-1m")).toEqual({ input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 });
+		// The same rule follows a 5x input rate card without relying on excluded provider rows.
+		expect(cost("gpt-6.1-terra")).toEqual({ input: 1, output: 5, cacheRead: 0.05, cacheWrite: 1.25 });
+		expect(cost("gpt-6.1-terra-1m")).toEqual({ input: 5, output: 25, cacheRead: 0.25, cacheWrite: 6.25 });
 	});
 
 	it("uses a reported long-tier cache_price over the scaled fallback", async () => {
@@ -80,35 +98,43 @@ describe("Copilot tier cache pricing", () => {
 		const resolveCatalogAxes = resolve.resolveCatalogAxes;
 		const unplaceable = new Set<string>();
 		spyOn(resolve, "resolveCatalogAxes").mockImplementation(spec => {
-			if (spec.id === "claude-sonnet-5.5-1m") {
+			if (spec.id === "acme-overlap-1m") {
 				unplaceable.add(spec.id);
 				throw new AmbiguousOverlapError("github-copilot", spec.id, "tierCacheFollowsInput", "a", "b");
 			}
-			if (spec.id === "claude-haiku-5.5-1m") {
+			if (spec.id === "acme-identity-1m") {
 				unplaceable.add(spec.id);
 				throw new AmbiguousIdentityError(spec.id, "a", "b", "family");
 			}
 			return resolveCatalogAxes(spec);
 		});
-		const data = [SONNET, HAIKU, entry("gpt-6-luna", [272_000, 13, 50], [936_000, 26, 75])];
+		const data = [
+			entry("acme-overlap", [200_000, 200, 1000], [936_000, 400, 1500]),
+			entry("acme-identity", [100_000, 10, 50], [936_000, 50, 250]),
+			entry("gpt-6-luna", [272_000, 13, 50], [936_000, 26, 75]),
+		];
+		installReferences([
+			reference("acme-overlap", { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }),
+			reference("acme-identity", { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }),
+		]);
 		const cost = await resolveCosts(data);
-		expect([...unplaceable].sort()).toEqual(["claude-haiku-5.5-1m", "claude-sonnet-5.5-1m"]);
+		expect([...unplaceable].sort()).toEqual(["acme-identity-1m", "acme-overlap-1m"]);
 		// Live prices, not the bundled fallback a rejected response would leave; only unplaceable tiers drop.
 		expect(cost("gpt-6-luna")?.input).toBe(0.13);
 		expect(cost("gpt-6-luna-1m")?.input).toBe(0.26);
-		expect(cost("claude-sonnet-5.5")?.input).toBe(2);
-		expect(cost("claude-haiku-5.5")?.input).toBe(0.1);
-		expect(cost("claude-sonnet-5.5-1m")).toBeUndefined();
-		expect(cost("claude-haiku-5.5-1m")).toBeUndefined();
+		expect(cost("acme-overlap")?.input).toBe(2);
+		expect(cost("acme-identity")?.input).toBe(0.1);
+		expect(cost("acme-overlap-1m")).toBeUndefined();
+		expect(cost("acme-identity-1m")).toBeUndefined();
 		// No sibling is synthesized, so neither base row promotes into a row that never resolves.
 		const specs = new Map(((await copilotOptions(data).fetchDynamicModels?.()) ?? []).map(spec => [spec.id, spec]));
-		expect(["claude-sonnet-5.5-1m", "claude-haiku-5.5-1m", "gpt-6-luna-1m"].map(id => specs.has(id))).toEqual([
+		expect(["acme-overlap-1m", "acme-identity-1m", "gpt-6-luna-1m"].map(id => specs.has(id))).toEqual([
 			false,
 			false,
 			true,
 		]);
-		expect(specs.get("claude-sonnet-5.5")?.contextPromotionTarget).toBeUndefined();
-		expect(specs.get("claude-haiku-5.5")?.contextPromotionTarget).toBeUndefined();
+		expect(specs.get("acme-overlap")?.contextPromotionTarget).toBeUndefined();
+		expect(specs.get("acme-identity")?.contextPromotionTarget).toBeUndefined();
 	});
 
 	it("maps explicit cache_read_price, cache_write_price, and custom batch_size on both tiers", async () => {

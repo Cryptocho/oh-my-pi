@@ -5,7 +5,7 @@ import type { Api, Model } from "../src/types";
 
 describe("compact model catalog", () => {
 	it("preserves absent and false flags across mask words and compat deltas", () => {
-		const original = getBundledModel("openrouter", "~anthropic/claude-fable-latest");
+		const original = getBundledModel("openrouter", "openai/gpt-5.6-luna");
 		const first = structuredClone(original);
 		const second = structuredClone(original);
 		second.id = "alternate";

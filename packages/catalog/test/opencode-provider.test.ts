@@ -28,7 +28,7 @@ const LIVE_FREE_MODEL_IDS = [
 	"nemotron-3-ultra-free",
 	"north-mini-code-free",
 ] as const;
-const LIVE_PAID_MODEL_IDS = ["claude-opus-4-8", "gpt-5.5"] as const;
+const LIVE_PAID_MODEL_IDS = ["gpt-5.5", "gemini-3.6-flash"] as const;
 /** Zen's System One rows, appended to every successful discovery. */
 const ZEN_SEED_IDS = seedModels("opencode-zen").map(model => model.id);
 const GO_V1 = "https://opencode.ai/inference/go/v1";

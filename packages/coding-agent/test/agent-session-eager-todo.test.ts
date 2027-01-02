@@ -24,6 +24,7 @@ const model = getBundledModel("openai", "gpt-4o")!;
 const sharedDir = TempDir.createSync("pi-agent-session-eager-todo-shared-");
 const authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
 authStorage.keys.setRuntime("openai", "test-key");
+authStorage.keys.setRuntime("deepseek", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
 const previousNoTitle = Bun.env.PI_NO_TITLE;
 afterAll(() => {

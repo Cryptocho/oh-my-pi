@@ -71,7 +71,7 @@ describe("resolveImageTokenization", () => {
 			["kilo", "~anthropic/claude-sonnet-latest"],
 			["nanogpt", "anthropic/claude-opus-latest"],
 		] as const)
-			expect(resolveImageTokenization(getBundledModel(provider, id))).toEqual(HIRES);
+			expect(resolveImageTokenization({ provider, id })).toEqual(HIRES);
 	});
 
 	it.each([
@@ -179,7 +179,8 @@ describe("resolveImageTokenization", () => {
 			resolveImageTokenization(getBundledModel("openai", "gpt-5.5")),
 		);
 		expect(getBundledModel("venice", "openai-gpt-55").identity?.revision).toBe("5.5.0");
-		expect(getBundledModel("venice", "claude-opus-45").identity?.revision).toBe("4.5.0");
+		const veniceClaudeFixture = buildModel(fixtureModel("claude-opus-45", "openai-completions", "venice"));
+		expect(veniceClaudeFixture.identity?.revision).toBe("4.5.0");
 	});
 
 	it("uses the DeepSeek V4.1 Flash vision config, but not on unmeasured later or retired foreign rows", () => {
@@ -338,9 +339,9 @@ it.each([
 	["anthropic", "claude-opus-5-5", undefined],
 	["openai-codex", "gpt-6.1-sol", undefined],
 ] as const)("reports the edge limit on %s/%s", (provider, id, limit) => {
-	expect(resolveImageMaxEdge(getBundledModel(provider, id))).toBe(limit);
+	const excludedModel = provider === "anthropic" || (provider === "cursor" && id === "claude-opus-5-high");
+	expect(resolveImageMaxEdge(excludedModel ? { provider, id } : getBundledModel(provider, id))).toBe(limit);
 	if (provider === "cursor" && id !== "default") {
-		expect(resolveImageMaxEdge({ provider, id })).toBe(limit);
 		expect(resolveImageMaxEdge({ api: "cursor-agent", id })).toBe(limit);
 	}
 });

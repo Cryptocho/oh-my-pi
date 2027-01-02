@@ -14,14 +14,19 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { getTestModel } from "./helpers/model-fixtures";
+import { testModel } from "./helpers/t-model-3";
 
 describe("proc://<id>/kill of a running subagent", () => {
 	it("records the parent agent's kill on the child's transcript instead of a user interrupt", async () => {
 		using tempDir = TempDir.createSync("pi-agent-kill-label-");
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		const model = getTestModel("anthropic");
+		const model = testModel<"anthropic-messages">({
+			id: "anthropic-test",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
 		const streaming = Promise.withResolvers<void>();
 		const endedAssistants: AssistantMessage[] = [];
 		const mock = createMockModel({

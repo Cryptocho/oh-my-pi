@@ -656,21 +656,19 @@ describe("merge-point collapsing (resolveProviderModels)", () => {
 
 	it("converges stale static raw ids with collapsed dynamic results", async () => {
 		const cacheDbPath = await tempDb();
-		const staticModels = ["claude-opus-5-low", "claude-opus-5-high", "standalone-model"].map(id =>
-			devinMemberSpec(id),
-		);
-		const liveCollapsed = collapseDevin(["claude-opus-5-low", "claude-opus-5-high"]);
+		const staticModels = ["kimi-k3-low", "kimi-k3-high", "standalone-model"].map(id => devinMemberSpec(id));
+		const liveCollapsed = collapseDevin(["kimi-k3-low", "kimi-k3-high"]);
 		const resolve = (dynamic: ModelSpec[] | null) =>
 			resolveProviderModels(
 				{ providerId: "devin", staticModels, fetchDynamicModels: () => Promise.resolve(dynamic), cacheDbPath },
 				"online",
 			);
 
-		expect(ids((await resolve(liveCollapsed)).models)).toEqual(["claude-opus-5", "standalone-model"]);
+		expect(ids((await resolve(liveCollapsed)).models)).toEqual(["kimi-k3", "standalone-model"]);
 		// The cache snapshot written above is collapsed too: a later resolve
 		// whose dynamic fetch fails must not resurrect raw ids.
 		const offline = await resolve(null);
-		expect(offline.models.filter(m => m.id.startsWith("claude-opus-5")).map(m => m.id)).toEqual(["claude-opus-5"]);
+		expect(offline.models.filter(m => m.id.startsWith("kimi-k3")).map(m => m.id)).toEqual(["kimi-k3"]);
 	});
 
 	it("collapses X/X-thinking pairs for providers without a hand table", async () => {
