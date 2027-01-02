@@ -353,7 +353,10 @@ def _omp_warm():
     retitle([b"omp: idle interpreter"])
     rename(b"omp-spare")
     current_fds = open_fds()
-    if initial_fds is None or current_fds is None or current_fds - initial_fds:
+    if initial_fds is None or current_fds is None:
+        ctl.sendall(b"X")
+        return
+    if current_fds - initial_fds:
         ctl.sendall(b"U")
         return
 

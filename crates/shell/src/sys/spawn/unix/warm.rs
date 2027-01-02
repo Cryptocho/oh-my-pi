@@ -29,7 +29,8 @@
 //! its argument strings, and an idle one shows `omp: idle interpreter`.
 //!
 //! **Protocol** on the control socket (fd 3 in the spare): spare `R` (ready),
-//! or `U` (bootstrap descriptors cannot be hidden safely),
+//! `U` (bootstrap opened an extra descriptor), or `X` (descriptor enumeration
+//! was unavailable),
 //! spawner the job ([`Job::message`]), spare `A` (installed) or `D`
 //! (declined), spawner `G` (run). The program starts only on `G`: a spare
 //! that declines, dies or stays silent for [`ANSWER`] is killed and the spawn
@@ -126,25 +127,25 @@ struct Pool {
 	spares:   Vec<Spare>,
 	/// Keys a spare is being started for.
 	starting: Vec<Key>,
-	/// Interpreters (path, file) whose spare died before it was ready.
-	broken:   Vec<(BString, FileId)>,
+	/// Interpreters (path, file) whose spare declined or exited before
+	/// readiness.
+	broken:   Vec<(BString, FileId, StartupFailure)>,
 	/// Whether the janitor thread runs.
 	janitor:  bool,
 }
 
 impl Pool {
-	fn is_broken(&self, key: &Key) -> bool {
-		self
-			.broken
-			.iter()
-			.any(|(path, file)| *path == key.path && *file == key.file)
+	fn startup_failure(&self, path: &[u8], file: FileId) -> Option<StartupFailure> {
+		self.broken.iter().find_map(|(known, id, reason)| {
+			(known.as_slice() == path && *id == file).then_some(*reason)
+		})
 	}
 
-	fn mark_broken(&mut self, key: &Key) {
+	fn mark_broken(&mut self, key: &Key, reason: StartupFailure) {
 		if self.broken.len() >= MAX_BROKEN {
 			self.broken.remove(0);
 		}
-		self.broken.push((key.path.clone(), key.file));
+		self.broken.push((key.path.clone(), key.file, reason));
 	}
 
 	/// Add `spare`; the spares it evicts, to drop once the pool is unlocked.
@@ -346,7 +347,7 @@ pub(super) fn claim(
 	let key = &job.key;
 	let gone: Vec<Spare> = {
 		let mut pool = POOL.lock();
-		if pool.is_broken(key) {
+		if pool.startup_failure(&key.path, key.file).is_some() {
 			return None;
 		}
 		pool
@@ -354,16 +355,10 @@ pub(super) fn claim(
 			.extract_if(.., |s| s.key == *key && s.check() == Readiness::Gone)
 			.collect()
 	};
-	// An interpreter that cannot be a spare returns before it is ready; a
-	// spare killed while it started (`pkill python`) proves nothing.
-	let mut unsupported = false;
-	for mut spare in gone {
-		let status = spare.end();
-		unsupported |= spare.unsupported || libc::WIFEXITED(status) && !spare.ready;
-	}
+	let failure = gone.into_iter().find_map(Spare::reap_startup_failure);
 	let mut pool = POOL.lock();
-	if unsupported {
-		pool.mark_broken(key);
+	if let Some(reason) = failure {
+		pool.mark_broken(key, reason);
 		return None;
 	}
 	let ready = (fds.len() <= MAX_FDS)
@@ -473,7 +468,7 @@ impl Recipe {
 			pid,
 			ctl: ours,
 			ready: false,
-			unsupported: false,
+			decline: None,
 			released: false,
 			expires: Instant::now() + IDLE,
 		})
@@ -483,17 +478,23 @@ impl Recipe {
 /// A started interpreter waiting for its job. Dropping one that did not
 /// become a job kills and reaps it.
 struct Spare {
-	key:         Key,
-	pid:         i32,
-	ctl:         UnixStream,
+	key:      Key,
+	pid:      i32,
+	ctl:      UnixStream,
 	/// It sent `R`.
-	ready:       bool,
+	ready:    bool,
 	/// It declined spare use before readiness.
-	unsupported: bool,
+	decline:  Option<StartupFailure>,
 	/// It runs a job: the spawn's `ExtProc` owns the process.
-	released:    bool,
+	released: bool,
 	/// When the janitor kills it unless a job takes it first.
-	expires:     Instant,
+	expires:  Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupFailure {
+	ExtraDescriptor,
+	Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,7 +517,11 @@ impl Spare {
 				Readiness::Ready
 			},
 			Ok(1) if byte == *b"U" => {
-				self.unsupported = true;
+				self.decline = Some(StartupFailure::ExtraDescriptor);
+				Readiness::Gone
+			},
+			Ok(1) if byte == *b"X" => {
+				self.decline = Some(StartupFailure::Other);
 				Readiness::Gone
 			},
 			Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
@@ -550,6 +555,15 @@ impl Spare {
 }
 
 impl Spare {
+	/// A spare killed while starting (e.g. `pkill python`) proves nothing
+	/// about its interpreter, unless the bootstrap already sent a decline.
+	fn reap_startup_failure(mut self) -> Option<StartupFailure> {
+		let status = self.end();
+		self
+			.decline
+			.or_else(|| (libc::WIFEXITED(status) && !self.ready).then_some(StartupFailure::Other))
+	}
+
 	/// Kill and reap the spare: its wait status (an exit it made itself, if
 	/// it had already exited).
 	fn end(&mut self) -> libc::c_int {
@@ -806,44 +820,6 @@ fn parse(argv: &[BString]) -> Option<Parsed<'_>> {
 		Some(script) => (Mode::Script, script.as_slice(), sys_argv),
 	};
 	Some(Parsed { flags, mode, operand, sys_argv })
-}
-
-/// The ready spares: pid and key.
-#[cfg(test)]
-fn ready_spares() -> Vec<(i32, Key)> {
-	let mut pool = POOL.lock();
-	let mut ready = Vec::new();
-	let mut at = 0;
-	while at < pool.spares.len() {
-		match pool.spares[at].check() {
-			Readiness::Ready => {
-				let spare = &pool.spares[at];
-				ready.push((spare.pid, spare.key.clone()));
-				at += 1;
-			},
-			Readiness::Starting => at += 1,
-			Readiness::Gone => {
-				let mut spare = pool.spares.swap_remove(at);
-				let status = spare.end();
-				if spare.unsupported || libc::WIFEXITED(status) && !spare.ready {
-					pool.mark_broken(&spare.key);
-				}
-			},
-		}
-	}
-	ready
-}
-
-#[cfg(test)]
-fn interpreter_broken(path: &[u8]) -> bool {
-	let Some(file) = interpreter(path) else {
-		return false;
-	};
-	POOL
-		.lock()
-		.broken
-		.iter()
-		.any(|(known, id)| known.as_slice() == path && *id == file)
 }
 
 #[cfg(test)]

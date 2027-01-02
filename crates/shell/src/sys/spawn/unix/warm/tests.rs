@@ -14,7 +14,7 @@ use std::{
 use bstr::{BString, ByteSlice};
 use parking_lot::Mutex;
 
-use super::{Mode, Parsed, digest, interpreter_broken, is_python, parse, ready_spares};
+use super::{Mode, POOL, Parsed, Readiness, StartupFailure, digest, interpreter, is_python, parse};
 use crate::{
 	bash::{EnvView, ExitStatus, ExtProc, FdRef, SigSet, Signal, StdioSpec},
 	sys::spawn::{
@@ -68,18 +68,40 @@ fn spawner(warm: bool) -> NativeSpawner {
 /// other's spares.
 static SPARES: Mutex<()> = Mutex::new(());
 
-/// A ready spare's pid, or `None` if the interpreter declined spare use.
+/// A ready spare's pid, or `None` only after the bootstrap explicitly
+/// declined because it opened an extra descriptor.
 fn ready_spare(env: &EnvView, flags: &[&str], python: &BString) -> Option<i32> {
 	let deadline = Instant::now() + Duration::from_secs(30);
 	let env = digest(env);
+	let file = interpreter(python.as_slice()).expect("expected a native Python interpreter");
 	loop {
-		if let Some(&(pid, _)) = ready_spares()
-			.iter()
-			.find(|(_, key)| key.flags == flags && key.env == env)
-		{
-			return Some(pid);
-		}
-		if interpreter_broken(python.as_slice()) {
+		let failure = {
+			let mut pool = POOL.lock();
+			if let Some(reason) = pool.startup_failure(python.as_slice(), file) {
+				Some(reason)
+			} else if let Some(i) = pool.spares.iter().position(|spare| {
+				let key = &spare.key;
+				key.path == *python && key.file == file && key.flags == flags && key.env == env
+			}) {
+				match pool.spares[i].check() {
+					Readiness::Ready => return Some(pool.spares[i].pid),
+					Readiness::Starting => None,
+					Readiness::Gone => {
+						let spare = pool.spares.swap_remove(i);
+						let key = spare.key.clone();
+						let reason = spare
+							.reap_startup_failure()
+							.expect("spare died before sending readiness or a decline");
+						pool.mark_broken(&key, reason);
+						Some(reason)
+					},
+				}
+			} else {
+				None
+			}
+		};
+		if let Some(reason) = failure {
+			assert_eq!(reason, StartupFailure::ExtraDescriptor, "unexpected bootstrap failure");
 			return None;
 		}
 		assert!(Instant::now() < deadline, "no spare became ready");
@@ -349,36 +371,22 @@ fn process_listings_show_the_job_not_the_spare() {
 		.into_iter()
 		.map(str::to_owned)
 		.collect::<Vec<_>>();
+	let expected_session = b"job@2";
 	let mut fresh = cold.spawn(spec(&argv, &env, NEW)).unwrap();
-	let expected_session = Some(b"job@2".to_vec());
 	// Observe the processes sequentially so their process-group lifecycle and
 	// /proc snapshots cannot perturb one another.
-	let deadline = Instant::now() + Duration::from_secs(10);
-	while (listed_args(fresh.pid() as i32) != expected_args
-		|| session(fresh.pid() as i32) != expected_session)
-		&& Instant::now() < deadline
-	{
-		thread::sleep(Duration::from_millis(10));
-	}
-	let fresh_args = listed_args(fresh.pid() as i32);
-	assert_eq!(fresh_args, expected_args, "arguments of a fresh interpreter");
-	assert_eq!(session(fresh.pid() as i32), expected_session, "fresh process environment");
+	let fresh_listing =
+		wait_for_process_snapshot(fresh.pid() as i32, &expected_args, expected_session);
 	fresh.signal(Signal::Kill).unwrap();
 	wait(&mut fresh);
 
 	let mut served = warm.spawn(spec(&argv, &env, NEW)).unwrap();
-	if spare.is_some() {
-		assert_eq!(served.pid() as i32, spare.unwrap());
+	let served_listing =
+		wait_for_process_snapshot(served.pid() as i32, &expected_args, expected_session);
+	if let Some(spare) = spare {
+		assert_eq!(served.pid() as i32, spare);
+		assert_eq!(served_listing, fresh_listing, "the spare shows the same full command line");
 	}
-	let deadline = Instant::now() + Duration::from_secs(10);
-	while (listed_args(served.pid() as i32) != fresh_args
-		|| session(served.pid() as i32) != expected_session)
-		&& Instant::now() < deadline
-	{
-		thread::sleep(Duration::from_millis(10));
-	}
-	assert_eq!(fresh_args, listed_args(served.pid() as i32), "served process arguments");
-	assert_eq!(session(served.pid() as i32), expected_session, "served process environment");
 	served.signal(Signal::Kill).unwrap();
 	wait(&mut served);
 }
@@ -394,8 +402,21 @@ fn listed(pid: i32) -> Vec<String> {
 	}
 }
 
-fn listed_args(pid: i32) -> Vec<String> {
-	listed(pid).into_iter().skip(1).collect()
+fn wait_for_process_snapshot(pid: i32, args: &[String], session_value: &[u8]) -> Vec<String> {
+	let deadline = Instant::now() + Duration::from_secs(10);
+	loop {
+		let command = listed(pid);
+		if command.iter().skip(1).eq(args.iter()) && session(pid).as_deref() == Some(session_value) {
+			return command;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"process {pid} did not expose expected arguments and environment; cmdline={command:?}, \
+			 env={:?}",
+			session(pid)
+		);
+		thread::sleep(Duration::from_millis(10));
+	}
 }
 
 fn session(pid: i32) -> Option<Vec<u8>> {
