@@ -3661,6 +3661,7 @@ fn validate_session_status_fields(object: &serde_json::Map<String, Value>) -> bo
 	object
 		.get("imagineModeEnabled")
 		.is_none_or(Value::is_boolean)
+		&& object.get("canCloseInstance").is_none_or(Value::is_boolean)
 }
 
 fn parse_launch_registration(frame: &Value) -> Option<(String, Vec<LaunchProject>)> {
@@ -4153,6 +4154,7 @@ fn validate_action_payload(payload: &Value) -> bool {
 			images + files <= MAX_TRANSFER_REFERENCES
 		},
 		Some("interrupt" | "new_session") => true,
+		Some("close_instance") => has_only_fields(action, &["kind"]),
 		Some("ask") => {
 			action.get("askId").and_then(Value::as_str).is_some()
 				&& action.get("answers").is_some_and(Value::is_object)
@@ -9070,6 +9072,7 @@ setTimeout(() => fail(6), 5000);
 			json!({"kind":"rewind","operation":"select","operationId":"op-8","blockId":"block-1","pointId":"point-2","confirmed":true,"summarize":false}),
 			json!({"kind":"rewind","operation":"select","operationId":"op-9","pointId":"point-3","confirmed":true,"summarize":true}),
 			json!({"kind":"model","model":"provider/model"}),
+			json!({"kind":"close_instance"}),
 			json!({"kind":"global_fast"}),
 			json!({"kind":"global_fast","enabled":true}),
 			json!({"kind":"global_fast","enabled":false}),
@@ -9109,6 +9112,7 @@ setTimeout(() => fail(6), 5000);
 			json!({"kind":"rewind","operation":"select","operationId":"op-4","pointId":"point-1","confirmed":true,"blockId":false}),
 			json!({"kind":"rewind","operation":"select","operationId":"op-4","pointId":"point-1","confirmed":true,"summarize":"yes"}),
 			json!({"kind":"switch","model":"provider/model"}),
+			json!({"kind":"close_instance","sessionId":"another-session"}),
 			json!({"kind":"global_fast","enabled":null}),
 			json!({"kind":"global_fast","enabled":"true"}),
 			json!({"kind":"global_fast","enabled":1}),
@@ -9303,7 +9307,7 @@ setTimeout(() => fail(6), 5000);
 	}
 
 	#[test]
-	fn instance_status_accepts_valid_imagine_state() {
+	fn instance_status_accepts_boolean_capability_state() {
 		let mut status = json!({
 			"sessionId":"session",
 			"project":"/project",
@@ -9313,8 +9317,14 @@ setTimeout(() => fail(6), 5000);
 		assert!(validate_status(&status).is_ok());
 		status["imagineModeEnabled"] = json!(true);
 		assert!(validate_status(&status).is_ok());
+		status["canCloseInstance"] = json!(true);
+		assert!(validate_status(&status).is_ok());
+		status["canCloseInstance"] = json!(false);
+		assert!(validate_status(&status).is_ok());
 
-		for (field, value) in [("imagineModeEnabled", json!("true"))] {
+		for (field, value) in
+			[("imagineModeEnabled", json!("true")), ("canCloseInstance", json!("true"))]
+		{
 			let mut invalid = json!({
 				"sessionId":"session",
 				"project":"/project",

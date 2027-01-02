@@ -1318,6 +1318,7 @@ class RemoteSnapshot {
     this.fastModeActive = false,
     this.globalFastModeEnabled = false,
     this.imagineModeEnabled,
+    this.canCloseInstance = false,
   });
 
   final String sessionId;
@@ -1347,6 +1348,7 @@ class RemoteSnapshot {
   final bool fastModeActive;
   final bool globalFastModeEnabled;
   final bool? imagineModeEnabled;
+  final bool canCloseInstance;
 
   factory RemoteSnapshot.fromJson(JsonMap json) => RemoteSnapshot(
     sessionId: _string(json, 'sessionId'),
@@ -1402,6 +1404,7 @@ class RemoteSnapshot {
     imagineModeEnabled: json['imagineModeEnabled'] is bool
         ? json['imagineModeEnabled']! as bool
         : null,
+    canCloseInstance: _bool(json, 'canCloseInstance'),
   );
 }
 

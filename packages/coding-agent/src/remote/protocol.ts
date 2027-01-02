@@ -260,6 +260,7 @@ export interface RemoteSessionProjection {
 	branchRevision?: number;
 	queuedMessages?: RemoteQueuedMessages;
 	imagineModeEnabled?: boolean;
+	canCloseInstance?: boolean;
 	promptPreset?: string;
 	promptPresets?: string[];
 	ask?: RemoteAsk;
@@ -318,6 +319,7 @@ export type RemoteAction =
 	  }
 	| { kind: "interrupt" }
 	| { kind: "new_session" }
+	| { kind: "close_instance" }
 	| { kind: "prompt_preset"; preset: string }
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
@@ -448,6 +450,7 @@ export type RemoteSessionResponse =
 			branchRevision?: number;
 			queuedMessages?: RemoteQueuedMessages;
 			imagineModeEnabled?: boolean;
+			canCloseInstance?: boolean;
 			promptPreset?: string;
 			promptPresets?: string[];
 			rights: RemoteRights;
@@ -537,6 +540,7 @@ export type RemoteSessionResponse =
 			branchSummaryEnabled?: boolean;
 			queuedMessages?: RemoteQueuedMessages;
 			imagineModeEnabled?: boolean;
+			canCloseInstance?: boolean;
 			promptPreset?: string;
 			promptPresets?: string[];
 			fastModeActive?: boolean;
@@ -615,6 +619,7 @@ export interface RemoteDesktopHost {
 	listQuotaResetOptions?(actor: RemoteActor): Promise<RemoteQuotaResetOption[]>;
 	redeemQuotaReset?(actor: RemoteActor, selectionId: string): Promise<{ ok: boolean; code: string }>;
 	createSession(actor: RemoteActor, authorization?: RemoteActionAuthorization): Promise<string | undefined>;
+	requestCloseInstance?(): Promise<void> | false;
 	onControlRequest?(notice: RemoteControlRequestNotice): void;
 	onControlStateChanged?(requests: readonly RemoteControlRequest[], grants: readonly RemoteGrant[]): void;
 	onControlOpenChanged?(sessionId: string, open: boolean): void;

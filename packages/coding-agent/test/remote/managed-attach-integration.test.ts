@@ -12,6 +12,15 @@ interface Child {
 	stderrDone: Promise<void>;
 }
 
+interface IsolatedRuntime {
+	root: string;
+	projectDir: string;
+	readyFile: string;
+	remoteStateFile: string;
+	closeRequestFile: string;
+	env: Record<string, string>;
+}
+
 async function drain(stream: ReadableStream<Uint8Array>, append: (text: string) => void): Promise<void> {
 	const reader = stream.getReader();
 	const decoder = new TextDecoder();
@@ -29,6 +38,27 @@ async function drain(stream: ReadableStream<Uint8Array>, append: (text: string) 
 
 function spawnChild(script: string, args: string[], cwd: string, env: Record<string, string>): Child {
 	const child = Bun.spawn([process.execPath, script, ...args], {
+		cwd,
+		env,
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const result: Child = {
+		process: child,
+		stdout: "",
+		stderr: "",
+		stdoutDone: Promise.resolve(),
+		stderrDone: Promise.resolve(),
+	};
+	result.stdoutDone = drain(child.stdout, text => (result.stdout += text));
+	result.stderrDone = drain(child.stderr, text => (result.stderr += text));
+	return result;
+}
+
+function spawnInteractiveChild(script: string, cwd: string, env: Record<string, string>): Child {
+	const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+	const child = Bun.spawn(["script", "-q", "-e", "-c", `${quote(process.execPath)} ${quote(script)}`, "/dev/null"], {
 		cwd,
 		env,
 		stdin: "pipe",
@@ -109,8 +139,8 @@ async function stopChild(child: Child): Promise<void> {
 	await Promise.all([child.stdoutDone, child.stderrDone]);
 }
 
-test("managed attach survives terminal loss and /detach while one Remote-backed task runs once; /quit exits the runtime", async () => {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "ma-"));
+async function createIsolatedRuntime(prefix: string, managed: boolean): Promise<IsolatedRuntime> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
 	await fs.chmod(root, 0o700);
 	const home = path.join(root, "home");
 	const runtimeDir = path.join(root, "runtime");
@@ -121,6 +151,7 @@ test("managed attach survives terminal loss and /detach while one Remote-backed 
 	);
 	const readyFile = path.join(root, "ready.json");
 	const remoteStateFile = path.join(root, "remote-state.txt");
+	const closeRequestFile = path.join(root, "close-request.txt");
 	const env = {
 		PATH: process.env.PATH ?? "",
 		HOME: home,
@@ -134,7 +165,15 @@ test("managed attach survives terminal loss and /detach while one Remote-backed 
 		OMP_TEST_PROJECT_DIR: projectDir,
 		OMP_TEST_READY_FILE: readyFile,
 		OMP_TEST_REMOTE_STATE_FILE: remoteStateFile,
+		OMP_TEST_CLOSE_REQUEST_FILE: closeRequestFile,
+		...(managed ? { OMP_TEST_MANAGED_INSTANCE: "1" } : {}),
 	};
+	return { root, projectDir, readyFile, remoteStateFile, closeRequestFile, env };
+}
+
+test("managed attach survives terminal loss and /detach while one Remote-backed task runs once; /quit exits the runtime", async () => {
+	const isolated = await createIsolatedRuntime("ma-", true);
+	const { root, projectDir, readyFile, remoteStateFile, env } = isolated;
 	const runtimeScript = path.join(import.meta.dir, "../fixtures/managed-attach-runtime.ts");
 	const clientScript = path.join(import.meta.dir, "../fixtures/managed-attach-client.ts");
 	const abortOnAcceptScript = path.join(import.meta.dir, "../fixtures/managed-attach-abort-on-accept.ts");
@@ -143,7 +182,7 @@ test("managed attach survives terminal loss and /detach while one Remote-backed 
 
 	try {
 		await waitFor(async () => await Bun.file(readyFile).exists(), "managed runtime readiness");
-		const ready = (await Bun.file(readyFile).json()) as { socketPath: string };
+		const ready = (await Bun.file(readyFile).json()) as { socketPath: string; sessionId: string };
 		expect(await probeManagedTerminal(ready.socketPath)).toBe(true);
 		await waitFor(async () => (await lines(remoteStateFile)).includes("registered"), "Remote registration");
 
@@ -204,6 +243,7 @@ test("managed attach survives terminal loss and /detach while one Remote-backed 
 		expect(await probeManagedTerminal(ready.socketPath)).toBe(false);
 		expect((await lines(remoteStateFile)).filter(line => line === "closed")).toHaveLength(1);
 		expect((await lines(remoteStateFile)).filter(line => line === "tool-started")).toHaveLength(1);
+		expect((await lines(remoteStateFile)).filter(line => line === "tool-finished")).toHaveLength(1);
 	} catch (error) {
 		const remoteState = await lines(remoteStateFile);
 		throw new Error(
@@ -216,3 +256,50 @@ test("managed attach survives terminal loss and /detach while one Remote-backed 
 		await fs.rm(root, { recursive: true, force: true });
 	}
 }, 45_000);
+
+test.skipIf(process.platform !== "linux")(
+	"owner close exits ordinary TUI and detached managed processes through graceful shutdown",
+	async () => {
+		const runtimeScript = path.join(import.meta.dir, "../fixtures/managed-attach-runtime.ts");
+		for (const managed of [false, true]) {
+			const isolated = await createIsolatedRuntime(managed ? "mc-" : "oc-", managed);
+			const { root, projectDir, readyFile, remoteStateFile, closeRequestFile, env } = isolated;
+			const runtime = managed
+				? spawnChild(runtimeScript, [], projectDir, env)
+				: spawnInteractiveChild(runtimeScript, projectDir, env);
+			try {
+				await waitFor(
+					async () => await Bun.file(readyFile).exists(),
+					`${managed ? "managed" : "ordinary"} TUI registration`,
+				);
+				const ready = (await Bun.file(readyFile).json()) as { sessionId: string; socketPath?: string };
+				if (ready.socketPath) expect(await probeManagedTerminal(ready.socketPath)).toBe(true);
+				await waitFor(async () => (await lines(remoteStateFile)).includes("registered"), "Remote registration");
+				await Bun.write(closeRequestFile, ready.sessionId);
+				await waitFor(
+					async () => (await lines(remoteStateFile)).includes("close-action-accepted"),
+					"owner close action acknowledgement",
+				);
+				await waitFor(() => runtime.process.exitCode !== null, "OMP runtime process exit", 15_000);
+				const exitCode = await runtime.process.exited;
+				await Promise.all([runtime.stdoutDone, runtime.stderrDone]);
+
+				expect(exitCode, runtime.stderr).toBe(0);
+				expect(await lines(remoteStateFile)).toContain("close-capable");
+				expect((await lines(remoteStateFile)).filter(line => line === "close-action-accepted")).toHaveLength(1);
+				expect((await lines(remoteStateFile)).filter(line => line === "closed")).toHaveLength(1);
+				if (ready.socketPath) expect(await probeManagedTerminal(ready.socketPath)).toBe(false);
+			} catch (error) {
+				const remoteState = await lines(remoteStateFile);
+				throw new Error(
+					`${error instanceof Error ? error.message : String(error)}\nRuntime stderr:\n${runtime.stderr}\nRuntime stdout:\n${runtime.stdout}\nRemote state: ${remoteState.join(", ")}`,
+					{ cause: error },
+				);
+			} finally {
+				await stopChild(runtime);
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		}
+	},
+	45_000,
+);

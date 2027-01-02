@@ -49,6 +49,9 @@ class SessionPage extends StatefulWidget {
   static final Expando<Route<dynamic>> _activeRoutes = Expando(
     'active session routes',
   );
+  static final Expando<String> _pendingInstanceClose = Expando(
+    'pending instance close',
+  );
   static int _nextOpenRouteOrder = 0;
 
   const SessionPage({
@@ -61,6 +64,21 @@ class SessionPage extends StatefulWidget {
   final RemoteAppState app;
   final RemoteInstance instance;
   final String initialSessionId;
+
+  static bool hasPendingInstanceClose(RemoteAppState app) =>
+      _pendingInstanceClose[app] != null;
+
+  static bool beginInstanceClose(RemoteAppState app, String instanceId) {
+    if (hasPendingInstanceClose(app)) return false;
+    _pendingInstanceClose[app] = instanceId;
+    return true;
+  }
+
+  static void endInstanceClose(RemoteAppState app, String instanceId) {
+    if (_pendingInstanceClose[app] == instanceId) {
+      _pendingInstanceClose[app] = null;
+    }
+  }
 
   static Route<dynamic>? openRouteForInstance(
     RemoteAppState app,
@@ -1379,6 +1397,15 @@ class _SessionPageState extends State<SessionPage> {
         subtitle: '/globalfast',
         searchTerms: const ['快速模式', '/globalfast'],
       );
+      if (_session.canCloseInstance) {
+        add(
+          'close_instance',
+          '关闭实例',
+          Icons.power_settings_new_rounded,
+          subtitle: '结束此电脑上的 OMP 实例',
+          searchTerms: const ['关闭实例', '退出', '结束 OMP', '/exit', '/quit'],
+        );
+      }
       if (_session.loaded) {
         final known = !_session.stale && _session.controlOpenKnown;
         final open = known && _session.controlOpen;
@@ -1650,6 +1677,9 @@ class _SessionPageState extends State<SessionPage> {
         } catch (error) {
           _message('$error');
         }
+      case 'close_instance':
+        await _confirmCloseInstance();
+        return;
       case 'resume':
         await _openResumeSessions();
       case 'goal_set':
@@ -1660,6 +1690,108 @@ class _SessionPageState extends State<SessionPage> {
         await _sendGoalAction('resume');
       case 'goal_drop':
         await _confirmGoalDrop();
+    }
+  }
+
+  Future<void> _confirmCloseInstance() async {
+    if (!_session.isOwner) {
+      _message('只有电脑所有者可以关闭实例。');
+      return;
+    }
+    final targetRoute = ModalRoute.of(context);
+    final targetSessionId = _session.sessionId;
+    final targetInstanceId = _session.instance.instanceId;
+    final targetStatus = _session.status;
+    final targetTitle = targetStatus?.title.trim();
+    final project = targetStatus?.project.trim();
+    final hasRunningWork =
+        targetStatus == null ||
+        targetStatus.state != InstanceState.idle ||
+        (targetStatus.subagentCount ?? 0) > 0;
+    final workWarning = targetStatus == null
+        ? '实例状态未知；关闭时可能中断正在执行的工作。'
+        : hasRunningWork
+        ? '当前任务及其子 Agent 会立即中止，未完成的工作可能丢失。'
+        : '此操作会结束当前 OMP 实例，无法撤销。';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('关闭实例？'),
+        content: Text(
+          '目标：${targetTitle == null || targetTitle.isEmpty ? 'OMP 实例' : targetTitle}\n'
+          '项目：${project == null || project.isEmpty ? '未知项目' : project}\n'
+          '实例 ID：$targetInstanceId\n\n'
+          '$workWarning',
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('close-instance-cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('close-instance-confirm'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('关闭实例'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    if (!_session.isOwner ||
+        _session.sessionId != targetSessionId ||
+        _session.instance.instanceId != targetInstanceId ||
+        _session.stale ||
+        !_session.loaded) {
+      _message('实例状态已变化，请重新打开命令面板后再试。');
+      return;
+    }
+    if (!SessionPage.beginInstanceClose(widget.app, targetInstanceId)) {
+      _message('正在关闭另一个实例，请稍后再试。');
+      return;
+    }
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final progressRoute = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope<void>(
+        canPop: false,
+        child: AlertDialog(
+          title: const Text('正在关闭实例'),
+          content: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox.square(
+                dimension: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              SizedBox(width: 12),
+              Flexible(child: Text('等待电脑确认；超时后会保留当前页面。')),
+            ],
+          ),
+        ),
+      ),
+    );
+    unawaited(navigator.push<void>(progressRoute));
+    try {
+      await _session.sendAction(
+        {'kind': 'close_instance'},
+        awaitAck: true,
+        acknowledgementLabel: '关闭实例',
+      );
+      final route = targetRoute;
+      if (!mounted ||
+          route == null ||
+          !route.isActive ||
+          _session.instance.instanceId != targetInstanceId) {
+        return;
+      }
+      navigator.removeRoute(route);
+    } catch (error) {
+      if (mounted) _message('$error');
+    } finally {
+      if (progressRoute.isActive) navigator.removeRoute(progressRoute);
+      SessionPage.endInstanceClose(widget.app, targetInstanceId);
     }
   }
 

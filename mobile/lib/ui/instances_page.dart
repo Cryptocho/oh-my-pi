@@ -247,15 +247,25 @@ class _InstancesPageState extends State<InstancesPage> {
                         final card = _InstanceCard(
                           instance: instance,
                           connectionActive: app.client?.isOpen == true,
-                          onTap: () => Navigator.of(context).push<void>(
-                            MaterialPageRoute(
-                              builder: (_) => SessionPage(
-                                app: app,
-                                instance: instance,
-                                initialSessionId: instance.status.sessionId,
+                          onTap: () {
+                            if (SessionPage.hasPendingInstanceClose(app)) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('正在等待电脑关闭实例，请稍后再打开其他实例。'),
+                                ),
+                              );
+                              return;
+                            }
+                            Navigator.of(context).push<void>(
+                              MaterialPageRoute(
+                                builder: (_) => SessionPage(
+                                  app: app,
+                                  instance: instance,
+                                  initialSessionId: instance.status.sessionId,
+                                ),
                               ),
-                            ),
-                          ),
+                            );
+                          },
                         );
                         return Padding(
                           key: ValueKey(instance.instanceId),

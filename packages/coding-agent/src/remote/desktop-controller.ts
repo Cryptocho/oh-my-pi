@@ -208,6 +208,7 @@ function parseAction(value: unknown): RemoteAction | undefined {
 		}
 		case "interrupt":
 		case "new_session":
+		case "close_instance":
 			return { kind: value.kind };
 		case "ask": {
 			if (!nonEmptyString(value.askId) || !isRecord(value.answers)) return undefined;
@@ -851,6 +852,7 @@ export class RemoteDesktopController {
 	#disposed = false;
 	#transportReady = true;
 	#pendingNewSession: PendingRemoteNewSession | undefined;
+	#closeInstanceRequested = false;
 	#syncTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(options: {
@@ -1990,6 +1992,51 @@ export class RemoteDesktopController {
 		if (!this.#isCurrentSession(targetSessionId)) {
 			return { accepted: false, code: "session_changed", message: "The session is no longer active." };
 		}
+		if (action.kind === "close_instance") {
+			if (!this.#isOwner(actor)) {
+				return {
+					accepted: false,
+					code: "owner_only",
+					message: "Only the computer owner can close this instance.",
+				};
+			}
+			if (!this.#host.requestCloseInstance) {
+				return {
+					accepted: false,
+					code: "close_unavailable",
+					message: "This OMP instance cannot be closed remotely.",
+				};
+			}
+			if (this.#closeInstanceRequested) return { accepted: true };
+			let closing: Promise<void> | false;
+			try {
+				closing = this.#host.requestCloseInstance();
+			} catch {
+				return {
+					accepted: false,
+					code: "action_rejected",
+					message: "The OMP instance could not start closing.",
+				};
+			}
+			if (closing === false) {
+				return {
+					accepted: false,
+					code: "close_unavailable",
+					message: "This OMP instance could not start closing.",
+				};
+			}
+			this.#closeInstanceRequested = true;
+			void closing.then(
+				() => {
+					this.#closeInstanceRequested = false;
+				},
+				() => {
+					this.#closeInstanceRequested = false;
+				},
+			);
+			onAccepted();
+			return { accepted: true };
+		}
 		const grant = this.#authorizeControl(actor, targetSessionId);
 		if (!grant)
 			return { accepted: false, code: "read_only", message: "Control has not been approved for this device." };
@@ -2592,6 +2639,8 @@ export class RemoteDesktopController {
 			delta.promptPresets = projection.promptPresets ?? ["default"];
 		if (!sameJson(subscription.projection.imagineModeEnabled, projection.imagineModeEnabled))
 			delta.imagineModeEnabled = projection.imagineModeEnabled ?? false;
+		if (!sameJson(subscription.projection.canCloseInstance, projection.canCloseInstance))
+			delta.canCloseInstance = projection.canCloseInstance ?? false;
 		const oldTransients = new Map((subscription.projection.transients ?? []).map(event => [event.id, event]));
 		const nextTransients = new Map((projection.transients ?? []).map(event => [event.id, event]));
 		const changedTransients = [...nextTransients.values()].filter(

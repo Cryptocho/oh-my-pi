@@ -224,6 +224,95 @@ void main() {
   );
 
   testWidgets(
+    'notification route changes cannot switch subscriptions while instance close is pending',
+    (tester) async {
+      final client = _Client();
+      final app = _App(client, [
+        const RemoteInstance(
+          instanceId: 'omp-a',
+          computerId: 'computer-a',
+          computerLabel: '工作站 A',
+          ownerId: 'owner-a',
+          ownerName: '我',
+          online: true,
+          status: InstanceStatus(
+            sessionId: 'session-a',
+            project: '/project-a',
+            title: '会话 A',
+            state: InstanceState.idle,
+          ),
+        ),
+        const RemoteInstance(
+          instanceId: 'omp-b',
+          computerId: 'computer-b',
+          computerLabel: '工作站 B',
+          ownerId: 'owner-b',
+          ownerName: '同事',
+          online: true,
+          status: InstanceStatus(
+            sessionId: 'session-b',
+            project: '/project-b',
+            title: '会话 B',
+            state: InstanceState.idle,
+          ),
+        ),
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: HomeShell(app: app),
+        ),
+      );
+      app.openNotification(
+        RemoteNotification(
+          kind: 'complete',
+          instanceId: 'omp-a',
+          sessionId: 'session-a',
+          at: 100,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(client.subscriptions, [('omp-a', 'session-a')]);
+      expect(SessionPage.beginInstanceClose(app, 'omp-a'), isTrue);
+
+      app.openNotification(
+        RemoteNotification(
+          kind: 'complete',
+          instanceId: 'omp-b',
+          sessionId: 'session-b',
+          at: 101,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(SessionPage), findsOneWidget);
+      expect(client.subscriptions, [('omp-a', 'session-a')]);
+
+      SessionPage.endInstanceClose(app, 'omp-a');
+      app.openNotification(
+        RemoteNotification(
+          kind: 'complete',
+          instanceId: 'omp-b',
+          sessionId: 'session-b',
+          at: 102,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(SessionPage), findsNWidgets(2));
+      expect(client.subscriptions, [
+        ('omp-a', 'session-a'),
+        ('omp-b', 'session-b'),
+      ]);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+      await client._frames.close();
+    },
+  );
+
+  testWidgets(
     'covered session pages cannot reclaim the relay on status or connection changes',
     (tester) async {
       tester.view.physicalSize = const Size(360, 780);

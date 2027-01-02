@@ -130,6 +130,147 @@ function acknowledgeRegistration(controller: RemoteDesktopController, frames: Re
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
 describe("remote desktop controller", () => {
+	test("only the owner can close an instance, and repeated close actions schedule one shutdown", async () => {
+		const fixture = controllerFixture();
+		let closeRequests = 0;
+		const closing = Promise.withResolvers<void>();
+		fixture.host.requestCloseInstance = () => {
+			closeRequests++;
+			return closing.promise;
+		};
+		request(fixture.controller, owner, { type: "subscribe", id: "close-owner-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, { type: "subscribe", id: "close-guest-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "close-control-request",
+			sessionId: "session-1",
+			action: "send",
+		});
+		expect(fixture.controller.decideControlRequest("close-control-request", "allow_session")).toBe(true);
+
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "guest-close",
+			sessionId: "session-1",
+			action: { kind: "close_instance" },
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "ack")).toMatchObject({
+			id: "guest-close",
+			accepted: false,
+			code: "owner_only",
+		});
+		expect(closeRequests).toBe(0);
+
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "owner-close",
+			sessionId: "session-1",
+			action: { kind: "close_instance" },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "owner-close",
+			accepted: true,
+		});
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "owner-close-again",
+			sessionId: "session-1",
+			action: { kind: "close_instance" },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "owner-close-again",
+			accepted: true,
+		});
+		expect(closeRequests).toBe(1);
+		closing.resolve();
+		fixture.controller.dispose();
+	});
+
+	test("a completed failed close attempt can be retried with a new action ID", async () => {
+		const fixture = controllerFixture();
+		let closeRequests = 0;
+		const retryClosing = Promise.withResolvers<void>();
+		fixture.host.requestCloseInstance = () => {
+			closeRequests++;
+			return closeRequests === 1 ? Promise.resolve() : retryClosing.promise;
+		};
+		request(fixture.controller, owner, { type: "subscribe", id: "close-retry-sub", sessionId: "session-1" });
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "close-first-attempt",
+			sessionId: "session-1",
+			action: { kind: "close_instance" },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "close-first-attempt",
+			accepted: true,
+		});
+
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "close-retry",
+			sessionId: "session-1",
+			action: { kind: "close_instance" },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "close-retry",
+			accepted: true,
+		});
+		expect(closeRequests).toBe(2);
+		retryClosing.resolve();
+		fixture.controller.dispose();
+	});
+
+	test("a close request for a session that is no longer current cannot close the instance", async () => {
+		const fixture = controllerFixture();
+		let closeRequests = 0;
+		const closing = Promise.withResolvers<void>();
+		fixture.host.requestCloseInstance = () => {
+			closeRequests++;
+			return closing.promise;
+		};
+		request(fixture.controller, owner, { type: "subscribe", id: "close-stale-sub", sessionId: "session-1" });
+		fixture.setSessionId("session-2");
+		fixture.emit();
+		acknowledgeRegistration(fixture.controller, fixture.frames);
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "stale-close",
+			sessionId: "session-1",
+			action: { kind: "close_instance" },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "error")).toMatchObject({
+			id: "stale-close",
+			code: "not_subscribed",
+		});
+		expect(closeRequests).toBe(0);
+		fixture.controller.dispose();
+	});
+
+	test("instances without a close lifecycle reject close requests", async () => {
+		const fixture = controllerFixture();
+		request(fixture.controller, owner, { type: "subscribe", id: "close-unavailable-sub", sessionId: "session-1" });
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "close-unavailable",
+			sessionId: "session-1",
+			action: { kind: "close_instance" },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "close-unavailable",
+			accepted: false,
+			code: "close_unavailable",
+		});
+		fixture.controller.dispose();
+	});
+
 	test("sends live Agent Hub fields only when the agent projection changes", async () => {
 		const fixture = controllerFixture();
 		request(fixture.controller, owner, { type: "subscribe", id: "agent-sub", sessionId: "session-1" });

@@ -81,6 +81,12 @@ class _HomeShellState extends State<HomeShell> {
 
   Future<void> _openSession(RemoteInstance instance, String sessionId) async {
     if (!mounted || sessionId.isEmpty) return;
+    if (SessionPage.hasPendingInstanceClose(widget.app)) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('正在等待电脑关闭实例，请稍后再打开其他实例。')));
+      return;
+    }
     final existingRoute = SessionPage.openRouteForInstance(
       widget.app,
       instance.instanceId,

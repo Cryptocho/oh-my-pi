@@ -42,6 +42,7 @@ class SessionController extends ChangeNotifier {
   final ValueNotifier<bool> fastModeActive = ValueNotifier(false);
   bool globalFastModeEnabled = false;
   bool? imagineModeEnabled;
+  bool canCloseInstance = false;
   RemoteQueuedMessages queuedMessages = const RemoteQueuedMessages();
   String promptPreset = 'default';
   List<String> promptPresets = const ['default'];
@@ -196,6 +197,7 @@ class SessionController extends ChangeNotifier {
     fastModeActive.value = false;
     globalFastModeEnabled = false;
     imagineModeEnabled = null;
+    canCloseInstance = false;
     rights = null;
     status = nextStatus;
     ask = null;
@@ -543,6 +545,7 @@ class SessionController extends ChangeNotifier {
     fastModeActive.value = false;
     globalFastModeEnabled = false;
     imagineModeEnabled = null;
+    canCloseInstance = false;
     rights = null;
     status = null;
     ask = null;
@@ -730,6 +733,7 @@ class SessionController extends ChangeNotifier {
     fastModeActive.value = next.fastModeActive;
     globalFastModeEnabled = next.globalFastModeEnabled;
     imagineModeEnabled = next.imagineModeEnabled;
+    canCloseInstance = next.canCloseInstance;
     rights = next.rights;
     controlOpen = next.controlOpen;
     controlOpenKnown = true;
@@ -848,6 +852,9 @@ class SessionController extends ChangeNotifier {
     }
     if (payload['imagineModeEnabled'] is bool) {
       imagineModeEnabled = payload['imagineModeEnabled']! as bool;
+    }
+    if (payload['canCloseInstance'] is bool) {
+      canCloseInstance = payload['canCloseInstance']! as bool;
     }
     final remove = payload['remove'];
     final removed = remove is List

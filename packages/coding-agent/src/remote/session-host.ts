@@ -80,6 +80,7 @@ export interface RemoteSessionUi {
 	onControlOpenChanged?: RemoteDesktopHost["onControlOpenChanged"];
 	subscribe?(listener: () => void): () => void;
 	createSession?(authorization?: RemoteActionAuthorization): Promise<string | undefined>;
+	requestCloseInstance?(): Promise<void> | false;
 	resumeSession?(sessionPath: string, canResume?: () => boolean): Promise<boolean>;
 	handleGoalAction?(action: RemoteGoalAction, context: RemoteGoalActionContext): Promise<void>;
 }
@@ -1782,6 +1783,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 					followUp: queued?.followUp.map(redact) ?? [],
 					liveSteered: queued?.liveSteered ?? 0,
 				},
+				...(ui.requestCloseInstance ? { canCloseInstance: true } : {}),
 				imagineModeEnabled: session.imagineModeEnabled,
 				promptPreset: session.promptPreset ?? DEFAULT_PROMPT_PRESET,
 				promptPresets,
@@ -2101,6 +2103,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			});
 			return created ? createdSessionId : undefined;
 		},
+		...(ui.requestCloseInstance ? { requestCloseInstance: ui.requestCloseInstance } : {}),
 		onControlRequest: ui.onControlRequest,
 		onControlStateChanged: ui.onControlStateChanged,
 		onControlOpenChanged: ui.onControlOpenChanged,

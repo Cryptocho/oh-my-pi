@@ -87,6 +87,18 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 		await expectEscaped();
 	});
 
+	it("uses the existing safe exit fallback after a confirmed remote close hits the store failure", async () => {
+		await mode.shutdown({
+			cancellable: false,
+			preserveWorktrees: true,
+			forceExitOnFailure: true,
+		});
+
+		await expectEscaped();
+		expect(quitSpy).toHaveBeenCalledWith(130);
+		expect(mode.teardownFailed).toBe(true);
+	});
+
 	it.each([
 		["shutdown", (m: InteractiveMode) => m.shutdown()],
 		["restart", (m: InteractiveMode) => m.restart()],

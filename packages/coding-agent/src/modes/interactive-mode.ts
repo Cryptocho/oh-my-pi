@@ -4669,8 +4669,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/** Close the session and quit; operator quits can be cancelled before teardown begins. */
-	async shutdown(options?: { cancellable?: boolean }): Promise<void> {
+	/** Close the session and quit; remote closes preserve worktrees instead of waiting for local confirmation. */
+	async shutdown(options?: {
+		cancellable?: boolean;
+		preserveWorktrees?: boolean;
+		forceExitOnFailure?: boolean;
+	}): Promise<void> {
 		if (this.#isShuttingDown) {
 			// Another close request ends the pending attempt's prompts; that attempt keeps the teardown.
 			this.#closeAttempt?.abort();
@@ -4703,11 +4707,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// A signal teardown or stop() took over while the managed-instance prompt was open.
 		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
-		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
+		const worktreePlan = options?.preserveWorktrees ? [] : await this.#planOwnedWorktreeExit(signal);
 		try {
 			await this.#teardown({ clearResume: true });
 		} catch (error) {
 			this.#handleTeardownError("close", error);
+			if (options?.forceExitOnFailure) await this.#quitHostOwned(130);
 			return;
 		}
 		for (const message of await removeExitWorktrees(worktreePlan)) {
@@ -5754,6 +5759,14 @@ export class InteractiveMode implements InteractiveModeContext {
 						() => authorization?.isAuthorized() ?? true,
 					);
 					return createdSessionId;
+				},
+				requestCloseInstance: () => {
+					if (this.#isShuttingDown) return false;
+					return this.shutdown({
+						cancellable: false,
+						preserveWorktrees: true,
+						forceExitOnFailure: true,
+					});
 				},
 				resumeSession: (sessionPath, canResume) =>
 					this.#selectorController.handleResumeSession(sessionPath, { followContinuation: true }, canResume),

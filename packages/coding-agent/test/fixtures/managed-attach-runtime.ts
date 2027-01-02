@@ -29,8 +29,9 @@ interface RelayFrame {
 
 const readyFile = process.env.OMP_TEST_READY_FILE;
 const remoteStateFile = process.env.OMP_TEST_REMOTE_STATE_FILE;
+const closeRequestFile = process.env.OMP_TEST_CLOSE_REQUEST_FILE;
 const projectDir = process.env.OMP_TEST_PROJECT_DIR;
-if (!readyFile || !remoteStateFile || !projectDir) {
+if (!readyFile || !remoteStateFile || !closeRequestFile || !projectDir) {
 	throw new Error("Missing private managed-runtime fixture paths.");
 }
 
@@ -92,16 +93,31 @@ class OfflineRelaySocket extends EventTarget {
 				break;
 			case "register":
 				appendRemoteState("registered");
+				if (process.env.OMP_TEST_MANAGED_INSTANCE !== "1") {
+					const status = isRecord(frame.status) ? frame.status : undefined;
+					if (typeof status?.sessionId === "string") {
+						fs.writeFileSync(readyFile!, JSON.stringify({ sessionId: status.sessionId }));
+					}
+				}
 				this.deliver({ v: 1, type: "ok", id: frame.id });
 				break;
 			case "deliver": {
 				const payload = frame.payload;
 				if (frame.to === "fixture-phone-connection" && isRecord(payload) && payload.type === "snapshot") {
+					if (payload.canCloseInstance === true) appendRemoteState("close-capable");
 					appendRemoteState(
 						JSON.stringify(payload).includes("TASK_COMPLETED_MARKER")
 							? "remote-observed-task-result"
 							: "remote-snapshot-missing-result",
 					);
+				}
+				if (
+					frame.to === "fixture-phone-connection" &&
+					isRecord(payload) &&
+					payload.type === "ack" &&
+					payload.id === "fixture-close-instance"
+				) {
+					appendRemoteState(payload.accepted === true ? "close-action-accepted" : "close-action-rejected");
 				}
 				break;
 			}
@@ -133,11 +149,44 @@ class OfflineRelaySocket extends EventTarget {
 			payload: { type: "subscribe", id: "fixture-subscribe", sessionId },
 		});
 	}
+
+	requestCloseInstance(sessionId: string): void {
+		this.requestSnapshot(sessionId);
+		this.deliver({
+			v: 1,
+			type: "request",
+			from: {
+				connectionId: "fixture-phone-connection",
+				identityId: "fixture-owner",
+				deviceId: "fixture-phone",
+				name: "Fixture phone",
+			},
+			payload: {
+				type: "action",
+				id: "fixture-close-instance",
+				sessionId,
+				action: { kind: "close_instance" },
+			},
+		});
+	}
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+const closeRequestPoll = setInterval(() => {
+	try {
+		if (!remoteSocket || !fs.existsSync(closeRequestFile)) return;
+		const sessionId = fs.readFileSync(closeRequestFile, "utf8").trim();
+		if (!sessionId) return;
+		fs.unlinkSync(closeRequestFile);
+		remoteSocket.requestCloseInstance(sessionId);
+	} catch {
+		// The isolated test will fail on its bounded wait if the request cannot be delivered.
+	}
+}, 20);
+closeRequestPoll.unref();
 
 Reflect.set(globalThis, "WebSocket", OfflineRelaySocket);
 
@@ -212,20 +261,28 @@ try {
 		createAgentSession: async () => {
 			return { session, setToolUIContext: () => {}, eventBus };
 		},
-		managedInstance: {
-			instanceId: socketId,
-			socketPath,
-			projectIdentity: (() => {
-				const stat = fs.statSync(projectDir);
-				return { dev: stat.dev, ino: stat.ino };
-			})(),
-			onReady: async (sessionId, state, remoteInstanceId) => {
-				await Bun.write(readyFile, JSON.stringify({ sessionId, state, remoteInstanceId, socketPath, socketId }));
-			},
-			onUpdate: async () => {},
-		},
+		...(process.env.OMP_TEST_MANAGED_INSTANCE === "1"
+			? {
+					managedInstance: {
+						instanceId: socketId,
+						socketPath,
+						projectIdentity: (() => {
+							const stat = fs.statSync(projectDir);
+							return { dev: stat.dev, ino: stat.ino };
+						})(),
+						onReady: async (sessionId, state, remoteInstanceId) => {
+							await Bun.write(
+								readyFile,
+								JSON.stringify({ sessionId, state, remoteInstanceId, socketPath, socketId }),
+							);
+						},
+						onUpdate: async () => {},
+					},
+				}
+			: {}),
 	});
 } finally {
+	clearInterval(closeRequestPoll);
 	await session.dispose().catch(() => {});
 	authStorage.close();
 	releaseSettings();

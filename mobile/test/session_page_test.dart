@@ -118,6 +118,8 @@ class ChatClient extends Fake implements RemoteClient {
   Completer<void>? sending;
   Completer<void>? imageUploading;
   bool online = true;
+  bool rejectCloseInstance = false;
+  bool deferCloseInstanceAcknowledgement = false;
 
   @override
   bool get isOpen => online;
@@ -285,6 +287,15 @@ class ChatClient extends Fake implements RemoteClient {
     }
     if (action['kind'] == 'global_fast') {
       deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
+    }
+    if (action['kind'] == 'close_instance' &&
+        !deferCloseInstanceAcknowledgement) {
+      deliver({
+        'type': 'ack',
+        'id': id,
+        'accepted': !rejectCloseInstance,
+        if (rejectCloseInstance) 'message': '桌面拒绝了此操作',
+      });
     }
     if (action['kind'] == 'set_imagine') {
       deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
@@ -586,6 +597,7 @@ Future<ChatClient> openChat(
   Set<String> invalidAttachments = const {},
   Map<String, String> blockTextResponses = const {},
   bool disableAnimations = false,
+  Widget? home,
   void Function(ChatApp app)? onAppCreated,
 }) async {
   tester.view.devicePixelRatio = devicePixelRatio;
@@ -608,7 +620,7 @@ Future<ChatClient> openChat(
     locale: const Locale('zh', 'CN'),
     supportedLocales: const [Locale('zh', 'CN')],
     localizationsDelegates: GlobalMaterialLocalizations.delegates,
-    home: const SizedBox.shrink(),
+    home: home ?? const SizedBox.shrink(),
     initialRoute: '/session',
     routes: {
       '/session': (context) {
@@ -1247,6 +1259,7 @@ void main() {
     expect(find.text('临时换模型'), findsOneWidget);
     expect(find.text('提示词预设 · default'), findsOneWidget);
     expect(find.text('想象模式'), findsNothing);
+    expect(find.text('关闭实例'), findsNothing);
     await tester.enterText(
       find.byKey(const ValueKey('session-command-search')),
       '/tree',
@@ -1831,6 +1844,208 @@ void main() {
   });
 
   testWidgets(
+    'owner confirms closing the exact instance with active-work warning',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'status': {
+            ...instance.status.toJson(),
+            'state': 'working',
+            'subagentCount': 2,
+          },
+          'canCloseInstance': true,
+        },
+        home: const Scaffold(body: Center(child: Text('实例列表'))),
+      );
+      await tester.tap(find.byTooltip('更多会话操作'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('session-command-search')),
+        '关闭实例',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('session-command-close_instance')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('关闭实例？'), findsOneWidget);
+      expect(find.textContaining('目标：移动端消息同步'), findsOneWidget);
+      expect(find.textContaining('项目：/project'), findsOneWidget);
+      expect(find.textContaining('实例 ID：instance'), findsOneWidget);
+      expect(find.textContaining('当前任务及其子 Agent 会立即中止'), findsOneWidget);
+      expect(client.actions, isEmpty);
+
+      await tester.tap(find.byKey(const ValueKey('close-instance-confirm')));
+      await tester.pumpAndSettle();
+      expect(client.actions, [
+        {'kind': 'close_instance'},
+      ]);
+      expect(client.actionSessions, ['session']);
+      expect(find.text('实例列表'), findsOneWidget);
+    },
+  );
+
+  testWidgets('canceling the close confirmation sends no action', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {'canCloseInstance': true},
+    );
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/exit',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('session-command-close_instance')),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/quit',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('session-command-close_instance')),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '关闭实例',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('session-command-close_instance')),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('close-instance-cancel')));
+    await tester.pumpAndSettle();
+    expect(client.actions, isEmpty);
+  });
+
+  testWidgets('rejected close leaves the session route open', (tester) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {'canCloseInstance': true},
+      home: const Scaffold(body: Center(child: Text('实例列表'))),
+    );
+    client.rejectCloseInstance = true;
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '关闭实例',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('session-command-close_instance')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('close-instance-confirm')));
+    await tester.pumpAndSettle();
+
+    expect(client.actions.single, {'kind': 'close_instance'});
+    expect(find.text('实例列表'), findsNothing);
+    expect(find.byTooltip('更多会话操作'), findsOneWidget);
+  });
+
+  testWidgets(
+    'accepted close does not pop a route opened while its acknowledgement is pending',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {'canCloseInstance': true},
+        home: const Scaffold(body: Center(child: Text('实例列表'))),
+      );
+      client.deferCloseInstanceAcknowledgement = true;
+      await tester.tap(find.byTooltip('更多会话操作'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('session-command-search')),
+        '关闭实例',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('session-command-close_instance')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('close-instance-confirm')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final sessionContext = tester.element(find.byTooltip('更多会话操作'));
+      Navigator.of(sessionContext).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Center(child: Text('其他页面'))),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      client.deliver({'type': 'ack', 'id': client.actionId, 'accepted': true});
+      await tester.pumpAndSettle();
+
+      expect(find.text('其他页面'), findsOneWidget);
+      expect(find.text('实例列表'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'pending close blocks navigation until its ACK and then returns to instances',
+    (tester) async {
+      late ChatApp app;
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {'canCloseInstance': true},
+        home: const Scaffold(body: Center(child: Text('实例列表'))),
+        onAppCreated: (value) {
+          app = value;
+        },
+      );
+      client.deferCloseInstanceAcknowledgement = true;
+      await tester.tap(find.byTooltip('更多会话操作'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('session-command-search')),
+        '关闭实例',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('session-command-close_instance')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('close-instance-confirm')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(client.actions, [
+        {'kind': 'close_instance'},
+      ]);
+      expect(SessionPage.hasPendingInstanceClose(app), isTrue);
+      expect(find.text('正在关闭实例'), findsOneWidget);
+      final progressContext = tester.element(find.text('正在关闭实例'));
+      await Navigator.of(progressContext).maybePop();
+      await tester.pump();
+      expect(find.text('正在关闭实例'), findsOneWidget);
+
+      client.deliver({'type': 'ack', 'id': client.actionId, 'accepted': true});
+      await tester.pumpAndSettle();
+      expect(SessionPage.hasPendingInstanceClose(app), isFalse);
+      expect(find.text('实例列表'), findsOneWidget);
+      expect(find.byTooltip('更多会话操作'), findsNothing);
+    },
+  );
+
+  testWidgets(
     'command sheet closes instead of retargeting a switched session',
     (tester) async {
       final client = await openChat(tester, []);
@@ -1861,6 +2076,7 @@ void main() {
       identityId: 'collaborator',
       snapshot: {
         'rights': {'mode': 'control'},
+        'canCloseInstance': true,
         'imagineModeEnabled': true,
       },
       disableAnimations: true,
@@ -1869,6 +2085,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('想象模式'), findsNothing);
     expect(find.text('临时换模型'), findsOneWidget);
+    expect(find.text('关闭实例'), findsNothing);
     await tester.enterText(
       find.byKey(const ValueKey('session-command-search')),
       '/resume',

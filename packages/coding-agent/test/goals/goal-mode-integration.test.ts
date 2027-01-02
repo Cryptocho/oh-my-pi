@@ -489,6 +489,17 @@ describe("InteractiveMode goal mode integration", () => {
 		return { shown: shown.promise, answer: answer.resolve };
 	}
 
+	it("remote close preserves an owned worktree that needs local exit confirmation", async () => {
+		await holdWorktreeExitConfirm();
+		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
+
+		await mode.shutdown({ cancellable: false, preserveWorktrees: true });
+
+		expect(mode.showHookConfirm).not.toHaveBeenCalled();
+		expect(session.isDisposed).toBe(true);
+		expect(postmortem.quit).toHaveBeenCalledTimes(1);
+	});
+
 	// The worktree-exit prompt waits before teardown cancels timers. A failed abort leaves the goal active
 	// (no pause, no cancel), so a continuation firing then would write into the worktree about to be removed.
 	it("does not submit an armed goal continuation while the worktree-exit prompt is pending", async () => {
