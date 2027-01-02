@@ -2353,7 +2353,6 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 			setToolUIContext,
 			modelFallbackMessage,
 			mcpManager,
-			startBackgroundModelDiscovery,
 			hydrateDeferredModelCaches,
 			startDeferredInteractiveWork,
 		} = createdSession;
@@ -2433,8 +2432,8 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 				if (configuredScope.length > 0) {
 					rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
 				}
-				void startBackgroundModelDiscovery?.();
 			};
+			// The tracked refresh owns discovery and signals when the startup catalog has settled.
 			if (hydrateDeferredModelCaches) {
 				modelRegistry.refreshInBackgroundAfterStartup(async () => {
 					try {
