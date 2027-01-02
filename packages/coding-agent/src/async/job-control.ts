@@ -107,8 +107,14 @@ export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | u
  * `running` with no live turn is exactly the stale entry an operator must see
  * here to cancel it (#8634). Hiding it would match the badge count to nothing
  * and remove the only discovery path for the id.
+ *
+ * `visibleJobs` is an already-scoped read view for callers such as `proc://`;
+ * omitting it preserves this helper's normal owner-scoped manager lookup.
  */
-export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySnapshot[] {
+export function runningAgentsOutsideJobs(
+	session: ToolSession,
+	visibleJobs?: readonly AsyncJob[],
+): AgentActivitySnapshot[] {
 	const registry = session.agentRegistry;
 	if (!registry) return [];
 	const selfId = session.getAgentId?.() ?? undefined;
@@ -117,11 +123,11 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 	// (e.g. via a peer message) and is running again without a job.
 	const covered = new Set<string>();
 	const manager = session.asyncJobManager;
-	if (manager) {
-		for (const job of manager.getRunningJobs({ ownerId: selfId })) {
-			covered.add(job.id);
-			if (job.agentId) covered.add(job.agentId);
-		}
+	const jobs = visibleJobs ?? manager?.getRunningJobs({ ownerId: selfId }) ?? [];
+	for (const job of jobs) {
+		if (job.status !== "running") continue;
+		covered.add(job.id);
+		if (job.agentId) covered.add(job.agentId);
 	}
 	const now = Date.now();
 	// Accepted runs that never terminalized: reported as actionable state

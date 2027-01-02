@@ -63,7 +63,7 @@ export function sessionResolveContext(
 				? () => session.getAgentSession?.()?.imagineModeEnabled === true
 				: undefined,
 		memoryAgentDir: session.getAgentSession?.()?.memoryAgentDir,
-		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
+		getSessionBranch: session.getReadOnlyHistoryBranch ?? (() => getExperimentalContextSession(session).getBranch()),
 		sessionId: owningSessionId(session),
 		agentRegistry: session.agentRegistry,
 		localProtocolOptions: contextLocalProtocolOptions(session),

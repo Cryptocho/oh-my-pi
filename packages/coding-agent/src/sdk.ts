@@ -5803,6 +5803,12 @@ async function createAgentSessionScoped(
 				}: typeof CursorBridgeTools = require("./cursor-bridge-tools");
 				const advisorSession = createAdvisorToolSession();
 				advisorSession.getAgentId = () => agent.id;
+				// BTW can inspect the caller's proc view without becoming the job
+				// owner. Proc writes remain scoped to its own isolated identity.
+				if (agent === sideTurnAgent) {
+					advisorSession.procReadOwnerId = toolSession.getAgentId?.() ?? null;
+					advisorSession.getReadOnlyHistoryBranch = () => toolSession.sessionManager?.getBranch() ?? [];
+				}
 				// Descriptions, schemas, and execute-time gates read this live. A name
 				// is active only once its factory returns a tool, so a grant for an
 				// unavailable built-in is not advertised.

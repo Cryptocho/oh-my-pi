@@ -97,6 +97,16 @@ function ownerJobs(session: ToolSession): AsyncJob[] {
 	return session.asyncJobManager?.getAllJobs({ ownerId: session.getAgentId?.() ?? undefined }) ?? [];
 }
 
+/** Explicit `null` is the unowned scope, not a fallback to the reader's identity. */
+function readOwnerId(session: ToolSession): string | undefined {
+	if (session.procReadOwnerId !== undefined) return session.procReadOwnerId ?? undefined;
+	return session.getAgentId?.() ?? undefined;
+}
+
+function readableJobs(session: ToolSession): AsyncJob[] {
+	return session.asyncJobManager?.getAllJobs({ ownerId: readOwnerId(session) }) ?? [];
+}
+
 /**
  * The running job of agent `agentId` under another id: a woken agent's turn job
  * takes a `-N` suffix while the agent's earlier job row is still retained.
@@ -207,16 +217,17 @@ async function streamPage(
 
 /** The caller's job behind `proc://<id>/streams`; the error says what `id` is when it is not one. */
 async function streamsJob(session: ToolSession, id: string, signal: AbortSignal | undefined): Promise<AsyncJob> {
-	const job = ownerJobs(session).find(item => item.id === id);
+	const jobs = readableJobs(session);
+	const job = jobs.find(item => item.id === id);
 	if (!job) {
-		const kind = runningAgentsOutsideJobs(session).some(agent => agent.id === id)
+		const kind = runningAgentsOutsideJobs(session, jobs).some(agent => agent.id === id)
 			? "an agent"
 			: cfgLaunchEnabled.get(session.settings) &&
 				  (await listServicesTolerant(session, signal)).services.some(service => service.key === id)
 				? "a service"
 				: undefined;
 		if (kind) throw new Error(`${id} is ${kind}; it has no streams. Read proc://${id} for its output.`);
-		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
+		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: readOwnerId(session) });
 		throw new Error(evicted ? `No streams kept: ${describeEvictedJob(evicted)}` : `Background job not found: ${id}`);
 	}
 	return job;
@@ -235,7 +246,7 @@ function pipeStreams(job: AsyncJob): PipeStreams {
 /** In a worker, listing and paging cross the registry boundary. Don't return a recycled or transferred row. */
 function assertStreamsRetained(session: ToolSession, job: AsyncJob): void {
 	const current = session.asyncJobManager?.getJob(job.id);
-	if (!current || current.generation !== job.generation || current.ownerId !== (session.getAgentId?.() ?? undefined)) {
+	if (!current || current.generation !== job.generation || current.ownerId !== readOwnerId(session)) {
 		throw new Error(`Stream no longer owned or retained: proc://${job.id}/streams`);
 	}
 }
@@ -327,8 +338,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (!session) throw new Error("proc:// requires a tool session");
 		const { id, action } = target(url);
 		if (!id || action !== "stdin" || !cfgLaunchEnabled.get(session.settings)) return null;
-		if (ownerJobs(session).some(job => job.id === id)) return null;
-		if (runningAgentsOutsideJobs(session).some(agent => agent.id === id)) return null;
+		const jobs = readableJobs(session);
+		if (jobs.some(job => job.id === id)) return null;
+		if (runningAgentsOutsideJobs(session, jobs).some(agent => agent.id === id)) return null;
 		const logPath = await serviceLogPath(session, id);
 		if (!logPath) return null;
 		return options?.create || (await Bun.file(logPath).exists()) ? logPath : null;
@@ -351,8 +363,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (id || procTarget.action !== "stdin") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
 
 		const names = new Map<string, "job" | "other">();
-		for (const job of ownerJobs(session)) names.set(job.id, "job");
-		for (const agent of runningAgentsOutsideJobs(session)) {
+		const jobs = readableJobs(session);
+		for (const job of jobs) names.set(job.id, "job");
+		for (const agent of runningAgentsOutsideJobs(session, jobs)) {
 			if (!names.has(agent.id)) names.set(agent.id, "other");
 		}
 		if (cfgLaunchEnabled.get(session.settings)) {
@@ -374,12 +387,13 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context);
 		if (procTarget.action !== "stdin") throw new Error(writeOnlyError(id || "<id>", procTarget.action));
 		if (!id && context?.skipDirectoryListing) return textResource(url, "", undefined, true);
-		const jobs = ownerJobs(session);
+		const jobs = readableJobs(session);
 		// Jobs and agents are in-process; a hung daemon must not hide them.
 		const { services, error: servicesError } = cfgLaunchEnabled.get(session.settings)
 			? await listServicesTolerant(session, context?.signal)
 			: { services: [], error: undefined };
 		if (!id) {
+			const agents = runningAgentsOutsideJobs(session, jobs);
 			const now = Date.now();
 			const snapshots = snapshotJobs(session, jobs);
 			const rows = [
@@ -392,7 +406,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 					const intent = job.intent ? `${job.intent} — ` : "";
 					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}`;
 				}),
-				...runningAgentsOutsideJobs(session).map(
+				...agents.map(
 					agent =>
 						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`,
 				),
@@ -401,7 +415,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			];
 			return textResource(url, rows.join("\n") || "No background jobs or services.", undefined, true, {
 				jobs: snapshots,
-				agents: runningAgentsOutsideJobs(session),
+				agents,
 				daemons: services,
 			});
 		}
@@ -443,7 +457,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				log: lines.slice(1).join("\n"),
 			});
 		}
-		const agent = runningAgentsOutsideJobs(session).find(item => item.id === id);
+		const agent = runningAgentsOutsideJobs(session, jobs).find(item => item.id === id);
 		if (agent)
 			return textResource(
 				url,
@@ -452,7 +466,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				false,
 				{ agents: [agent] },
 			);
-		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
+		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: readOwnerId(session) });
 		if (evicted) return textResource(url, describeEvictedJob(evicted));
 		if (servicesError)
 			throw new Error(`Background job or service not found: ${id} (services unavailable: ${servicesError})`);

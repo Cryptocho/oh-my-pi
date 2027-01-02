@@ -29,7 +29,7 @@ import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notif
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
 import type { CustomMessage } from "../session/messages";
-import type { UsageStatistics } from "../session/session-entries";
+import type { SessionEntry, UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
@@ -288,6 +288,8 @@ export interface ToolSession {
 				| "getRecapJournalPath"
 			>
 		>;
+	/** Read-only branch view for side contexts that must retain an isolated session identity. */
+	getReadOnlyHistoryBranch?: () => readonly SessionEntry[];
 	/**
 	 * Session-owned raw SSE capture, shared with the `/debug` report. Optional:
 	 * helper and standalone contexts without one simply forgo `/debug` capture.
@@ -394,6 +396,12 @@ export interface ToolSession {
 	agentOutputManager?: AgentOutputManager;
 	/** Manager of this session's root, shared only with that root's subagents. */
 	asyncJobManager?: AsyncJobManagerApi;
+	/**
+	 * Optional owner whose jobs this read-only side session may inspect through
+	 * `proc://`; `null` explicitly selects unowned jobs. Writes always remain
+	 * scoped to `getAgentId()`.
+	 */
+	procReadOwnerId?: string | null;
 	/** MCP manager visible to subagents without relying on the process-global singleton. */
 	mcpManager?: MCPManagerApi;
 	/** This session's view of {@link mcpManager}; subagents it spawns start from it. Unset for the owner. */
