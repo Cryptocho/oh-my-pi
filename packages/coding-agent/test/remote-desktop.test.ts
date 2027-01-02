@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -2764,6 +2764,57 @@ describe("remote project file browsing", () => {
 		fixture.controller.dispose();
 	});
 
+	test("only the owner can read a local file reference from the host", async () => {
+		const fixture = controllerFixture();
+		const reads: string[] = [];
+		fixture.host.getLocalFile = async requestedPath => {
+			reads.push(requestedPath);
+			return {
+				name: "meeting.bin",
+				mime: "application/octet-stream",
+				size: 3,
+				version: "synthetic-version",
+				bytes: Uint8Array.of(0, 128, 255),
+			};
+		};
+		request(fixture.controller, owner, { type: "subscribe", id: "download-owner-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, { type: "subscribe", id: "download-guest-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, {
+			type: "file_download",
+			id: "guest-download",
+			sessionId: "session-1",
+			path: "/outside/private.bin",
+			offset: 0,
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "error")).toMatchObject({
+			id: "guest-download",
+			code: "owner_only",
+		});
+		expect(reads).toEqual([]);
+
+		request(fixture.controller, owner, {
+			type: "file_download",
+			id: "owner-download",
+			sessionId: "session-1",
+			path: "../outside/meeting.bin",
+			offset: 0,
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "file_download_chunk")).toMatchObject({
+			id: "owner-download",
+			path: "../outside/meeting.bin",
+			name: "meeting.bin",
+			mime: "application/octet-stream",
+			size: 3,
+			version: "synthetic-version",
+			offset: 0,
+			data: "AID/",
+		});
+		expect(reads).toEqual(["../outside/meeting.bin"]);
+		fixture.controller.dispose();
+	});
+
 	test("lets owners browse above cwd while confining collaborators and hiding project memory", async () => {
 		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-files-"));
 		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-files-outside-"));
@@ -2849,6 +2900,63 @@ describe("remote project file browsing", () => {
 		} finally {
 			await fs.rm(project, { recursive: true, force: true });
 			await fs.rm(outside, { recursive: true, force: true });
+		}
+	});
+
+	test("reads relative and outside-cwd local files in bounded binary chunks", async () => {
+		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-download-"));
+		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-download-outside-"));
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-download-home-"));
+		const homeDirectory = spyOn(os, "homedir").mockReturnValue(home);
+		try {
+			await fs.writeFile(path.join(project, "meeting.txt"), Buffer.from("transcript"));
+			const outsideFile = path.join(outside, "arbitrary.bin");
+			const outsideContents = Uint8Array.from({ length: 128 * 1024 + 3 }, (_, index) => index % 256);
+			await fs.writeFile(outsideFile, outsideContents);
+			await fs.writeFile(path.join(project, "empty.data"), new Uint8Array());
+			await fs.mkdir(path.join(home, "Downloads"));
+			await fs.writeFile(path.join(home, "Downloads", "中文会议.txt"), "home file");
+			const session = {
+				sessionManager: { getSessionId: () => "session-local-download", getCwd: () => project },
+				settings: { getAgentDir: () => path.join(project, "agent") },
+			} as unknown as AgentSession;
+			const host = createRemoteDesktopHost(session, {
+				getAsk: () => undefined,
+				answerAsk: () => false,
+				getAgents: () => [],
+				getTodos: () => [],
+			});
+
+			const relativeChunk = await host.getLocalFile?.("meeting.txt", 0, 128 * 1024);
+			expect(relativeChunk).toMatchObject({
+				name: "meeting.txt",
+				mime: "application/octet-stream",
+				size: 10,
+			});
+			expect(relativeChunk?.bytes).toEqual(new Uint8Array(Buffer.from("transcript")));
+			const outsideChunk = await host.getLocalFile?.(outsideFile, 0, 128 * 1024);
+			expect(outsideChunk).toMatchObject({
+				name: "arbitrary.bin",
+				size: outsideContents.length,
+			});
+			expect(outsideChunk?.bytes).toEqual(outsideContents.subarray(0, 128 * 1024));
+			const outsideTail = await host.getLocalFile?.(path.relative(project, outsideFile), 128 * 1024, 128 * 1024);
+			expect(outsideTail?.bytes).toEqual(outsideContents.subarray(128 * 1024));
+			const emptyChunk = await host.getLocalFile?.("empty.data", 0, 128 * 1024);
+			expect(emptyChunk).toMatchObject({
+				name: "empty.data",
+				size: 0,
+			});
+			expect(emptyChunk?.bytes).toEqual(new Uint8Array());
+			const downloadsChunk = await host.getLocalFile?.("~/Downloads/中文会议.txt", 0, 128 * 1024);
+			expect(downloadsChunk?.name).toBe("中文会议.txt");
+			expect(downloadsChunk?.bytes).toEqual(new Uint8Array(Buffer.from("home file")));
+			expect(await host.getLocalFile?.(project, 0, 128 * 1024)).toBeUndefined();
+		} finally {
+			homeDirectory.mockRestore();
+			await fs.rm(project, { recursive: true, force: true });
+			await fs.rm(outside, { recursive: true, force: true });
+			await fs.rm(home, { recursive: true, force: true });
 		}
 	});
 });

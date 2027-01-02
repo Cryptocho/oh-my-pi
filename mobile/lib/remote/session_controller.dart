@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import 'app_state.dart';
+import 'file_downloads.dart';
 import 'file_transfers.dart';
 import 'image_transfers.dart';
 import 'models.dart';
@@ -533,6 +534,8 @@ class SessionController extends ChangeNotifier {
         if (!loaded) error = message;
       case 'attachment':
         break;
+      case 'file_download_chunk':
+        return;
     }
     if (notifyAfterFrame) notifyListeners();
   }
@@ -775,13 +778,18 @@ class SessionController extends ChangeNotifier {
     final previousById = <String, RemoteBlock>{};
     if (keepHistory) {
       for (final block in previousBlocks) {
-        if (nextIds.contains(block.blockId)) previousById[block.blockId] = block;
+        if (nextIds.contains(block.blockId))
+          previousById[block.blockId] = block;
       }
     }
-    final nextBlocks = next.blocks.map((block) {
-      final previous = previousById[block.blockId];
-      return previous == null ? block : _mergeIncomingBlockText(previous, block);
-    }).toList(growable: false);
+    final nextBlocks = next.blocks
+        .map((block) {
+          final previous = previousById[block.blockId];
+          return previous == null
+              ? block
+              : _mergeIncomingBlockText(previous, block);
+        })
+        .toList(growable: false);
     var retainedCount = 0;
     final retainedIds = <String>{};
     if (sharedIndex >= 0) {
@@ -876,7 +884,9 @@ class SessionController extends ChangeNotifier {
       _blocks.removeWhere((block) => removed.contains(block.blockId));
     }
     for (final block in incomingBlocks) {
-      final index = _blocks.indexWhere((value) => value.blockId == block.blockId);
+      final index = _blocks.indexWhere(
+        (value) => value.blockId == block.blockId,
+      );
       if (index < 0) {
         _blocks.add(block);
         _hydrateBlockText(block);
@@ -2206,6 +2216,34 @@ class SessionController extends ChangeNotifier {
           sessionId == targetSession &&
           branchRevision == targetBranchRevision,
       onProgress: onProgress,
+    );
+  }
+
+  Future<LocalFileDownload> fetchLocalFile(String path) async {
+    final client = app.client;
+    if (!isOwner) {
+      throw const FileDownloadException('只有电脑所有者可以下载电脑上的本地文件。');
+    }
+    if (client == null || !client.isOpen) {
+      throw const FileDownloadException('连接已断开，无法下载文件。');
+    }
+    if (instanceUnavailable) {
+      throw const FileDownloadException('实例已离线，无法下载文件。');
+    }
+    final targetSession = sessionId;
+    final targetBranchRevision = branchRevision;
+    return FileDownloadClient(client).download(
+      instanceId: instance.instanceId,
+      sessionId: targetSession,
+      path: path,
+      isCurrent: () =>
+          !_disposed &&
+          !instanceUnavailable &&
+          identical(app.client, client) &&
+          client.isOpen &&
+          isOwner &&
+          sessionId == targetSession &&
+          branchRevision == targetBranchRevision,
     );
   }
 

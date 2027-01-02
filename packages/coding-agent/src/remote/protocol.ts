@@ -415,6 +415,7 @@ export type RemoteRequest =
 			branchRevision?: number;
 	  }
 	| { type: "attachment"; id: string; sessionId: string; attachmentId: string; offset: number }
+	| { type: "file_download"; id: string; sessionId: string; path: string; offset: number }
 	| { type: "project_files"; id: string; sessionId: string; path: string; cursor?: string }
 	| { type: "resume_sessions"; id: string; sessionId: string; cursor?: string }
 	| { type: "resume_session"; id: string; sessionId: string; targetSessionId: string }
@@ -509,6 +510,18 @@ export type RemoteSessionResponse =
 			offset: number;
 			data: string;
 	  }
+	| {
+			type: "file_download_chunk";
+			id: string;
+			sessionId: string;
+			path: string;
+			name: string;
+			mime: string;
+			size: number;
+			version: string;
+			offset: number;
+			data: string;
+	  }
 	| ({ type: "project_files_result"; id: string; sessionId: string } & RemoteProjectFilesResult)
 	| {
 			type: "resume_sessions";
@@ -577,6 +590,14 @@ export interface RemoteControlRequestNotice {
 	actor: RemoteActor;
 }
 
+export interface RemoteLocalFileChunk {
+	name: string;
+	mime: string;
+	size: number;
+	version: string;
+	bytes: Uint8Array;
+}
+
 /** Projection and action boundary around a live OMP session. */
 export interface RemoteDesktopHost {
 	getSessionId(): string | undefined;
@@ -602,6 +623,7 @@ export interface RemoteDesktopHost {
 		offset: number,
 		length: number,
 	): Promise<{ mime: string; size: number; bytes: Uint8Array } | undefined>;
+	getLocalFile?(filePath: string, offset: number, length: number): Promise<RemoteLocalFileChunk | undefined>;
 	getProjectFiles?(
 		path: string,
 		cursor: string | undefined,

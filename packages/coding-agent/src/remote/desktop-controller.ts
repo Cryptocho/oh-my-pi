@@ -14,6 +14,7 @@ import type {
 	RemoteRequest,
 	RemoteSessionAction,
 	RemoteProjectFilesResult,
+	RemoteLocalFileChunk,
 } from "./protocol";
 import type { DashboardReportRange, RemoteReportHandler } from "./report-provider";
 
@@ -472,6 +473,24 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 						id: value.id,
 						sessionId: value.sessionId,
 						attachmentId: value.attachmentId,
+						offset: value.offset as number,
+					}
+				: undefined;
+		case "file_download":
+			return nonEmptyString(value.sessionId) &&
+				typeof value.path === "string" &&
+				Buffer.byteLength(value.path, "utf8") > 0 &&
+				Buffer.byteLength(value.path, "utf8") <= MAX_PROJECT_FILE_PATH_BYTES &&
+				!value.path.includes("\0") &&
+				Number.isSafeInteger(value.offset) &&
+				(value.offset as number) >= 0 &&
+				(value.offset as number) <= MAX_TRANSFER_BYTES &&
+				(value.offset as number) % UPLOAD_CHUNK_BYTES === 0
+				? {
+						type: "file_download",
+						id: value.id,
+						sessionId: value.sessionId,
+						path: value.path,
 						offset: value.offset as number,
 					}
 				: undefined;
@@ -1558,6 +1577,57 @@ export class RemoteDesktopController {
 				size: attachment.size,
 				offset: request.offset,
 				data: Buffer.from(attachment.bytes).toString("base64"),
+			});
+			return;
+		}
+
+		if (request.type === "file_download") {
+			if (!this.#isOwner(actor)) {
+				this.#respondError(actor, request.id, "owner_only", "Only the computer owner can download local files.");
+				return;
+			}
+			if (!this.#isCurrentSession(request.sessionId) || !this.#host.getLocalFile) {
+				this.#respondError(actor, request.id, "file_unavailable", "The local file is unavailable.");
+				return;
+			}
+			let file: RemoteLocalFileChunk | undefined;
+			try {
+				file = await this.#host.getLocalFile(request.path, request.offset, UPLOAD_CHUNK_BYTES);
+			} catch {
+				file = undefined;
+			}
+			if (
+				!this.#isCurrentSession(request.sessionId) ||
+				!this.#hasSubscription(actor, request.sessionId) ||
+				!file ||
+				!isFileName(file.name) ||
+				!isFileMime(file.mime) ||
+				!Number.isSafeInteger(file.size) ||
+				file.size < 0 ||
+				file.size > MAX_TRANSFER_BYTES ||
+				!nonEmptyString(file.version, 256) ||
+				request.offset > file.size ||
+				(request.offset === file.size && file.size !== 0)
+			) {
+				this.#respondError(actor, request.id, "file_unavailable", "The local file is unavailable.");
+				return;
+			}
+			const expectedLength = file.size === 0 ? 0 : Math.min(UPLOAD_CHUNK_BYTES, file.size - request.offset);
+			if (file.bytes.byteLength !== expectedLength) {
+				this.#respondError(actor, request.id, "file_unavailable", "The local file is unavailable.");
+				return;
+			}
+			this.#deliver(actor.connectionId, {
+				type: "file_download_chunk",
+				id: request.id,
+				sessionId: request.sessionId,
+				path: request.path,
+				name: file.name,
+				mime: file.mime,
+				size: file.size,
+				version: file.version,
+				offset: request.offset,
+				data: Buffer.from(file.bytes).toString("base64"),
 			});
 			return;
 		}

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import * as fsNative from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1969,6 +1970,70 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			const bytes = decoded.subarray(offset % 3, (offset % 3) + byteLength);
 			if (bytes.byteLength !== byteLength) return undefined;
 			return { mime: image.mime, size, bytes: Uint8Array.from(bytes) };
+		},
+		getLocalFile: async (requestedPath, offset, length) => {
+			if (
+				!requestedPath ||
+				Buffer.byteLength(requestedPath, "utf8") > MAX_PROJECT_FILE_PATH_BYTES ||
+				requestedPath.includes("\0") ||
+				!Number.isSafeInteger(offset) ||
+				offset < 0 ||
+				!Number.isSafeInteger(length) ||
+				length <= 0 ||
+				length > 128 * 1024
+			) {
+				return undefined;
+			}
+			let handle: fs.FileHandle;
+			let resolvedPath: string;
+			try {
+				const home = os.homedir();
+				const expandedPath =
+					requestedPath === "~"
+						? home
+						: requestedPath.startsWith("~/")
+							? path.resolve(home, requestedPath.slice(2))
+							: requestedPath;
+				resolvedPath = path.resolve(session.sessionManager.getCwd(), expandedPath);
+				const initialStat = await fs.stat(resolvedPath, { bigint: true });
+				if (!initialStat.isFile() || initialStat.size > BigInt(MAX_ATTACHMENT_BYTES)) return undefined;
+				handle = await fs.open(resolvedPath, fsNative.constants.O_RDONLY | fsNative.constants.O_NONBLOCK);
+			} catch {
+				return undefined;
+			}
+			try {
+				const stat = await handle.stat({ bigint: true });
+				if (
+					!stat.isFile() ||
+					stat.size > BigInt(MAX_ATTACHMENT_BYTES) ||
+					BigInt(offset) > stat.size ||
+					(BigInt(offset) === stat.size && stat.size !== 0n)
+				) {
+					return undefined;
+				}
+				const size = Number(stat.size);
+				const byteLength = size === 0 ? 0 : Math.min(length, size - offset);
+				const bytes = Buffer.alloc(byteLength);
+				if (byteLength > 0) {
+					const { bytesRead } = await handle.read(bytes, 0, byteLength, offset);
+					if (bytesRead !== byteLength) return undefined;
+				}
+				const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+				const afterStat = await handle.stat({ bigint: true });
+				const afterVersion = `${afterStat.dev}:${afterStat.ino}:${afterStat.size}:${afterStat.mtimeNs}:${afterStat.ctimeNs}`;
+				if (version !== afterVersion) return undefined;
+				return {
+					name: safeRemoteFileName(path.basename(resolvedPath)),
+					mime: "application/octet-stream",
+					size,
+					version,
+					bytes: Uint8Array.from(bytes),
+				};
+			} catch {
+				return undefined;
+			} finally {
+				await handle.close().catch(() => {});
+			}
 		},
 		getProjectFiles: (requestedPath, cursor, authorization) =>
 			listProjectFiles(session, requestedPath, cursor, authorization),

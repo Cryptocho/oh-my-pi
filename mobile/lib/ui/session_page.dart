@@ -18,6 +18,7 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:mime/mime.dart';
 
 import '../remote/app_state.dart';
+import '../remote/file_downloads.dart';
 import '../remote/file_transfers.dart';
 import '../remote/image_transfers.dart';
 import '../remote/models.dart';
@@ -185,6 +186,7 @@ class _SessionPageState extends State<SessionPage> {
   final Map<String, Future<ImageDownload>> _attachmentLoads = {};
   final Map<String, String> _operationStates = {};
   final Map<String, _PendingComposerSend> _pendingComposerSends = {};
+  var _downloadingFile = false;
   int _composerRevision = 0;
   String _lastComposerText = '';
   String? _transferProgress;
@@ -2605,6 +2607,36 @@ class _SessionPageState extends State<SessionPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(value)));
   }
 
+  Future<void> _downloadLocalFile(String path) async {
+    if (!_session.isOwner) return;
+    if (_downloadingFile) {
+      _message('已有文件正在下载，请稍后再试。');
+      return;
+    }
+    _downloadingFile = true;
+    _message('正在下载文件…');
+    final targetSession = _sessionId;
+    try {
+      final file = await _session.fetchLocalFile(path);
+      if (!mounted || targetSession != _sessionId) return;
+      final destination = await FilePicker.saveFile(
+        fileName: file.name,
+        bytes: file.bytes,
+        mimeType: file.mime,
+        dialogTitle: '保存文件',
+      );
+      if (mounted && targetSession == _sessionId && destination != null) {
+        _message('已保存：${file.name}');
+      }
+    } catch (error) {
+      if (mounted && targetSession == _sessionId) {
+        _message('文件下载失败：$error');
+      }
+    } finally {
+      _downloadingFile = false;
+    }
+  }
+
   Future<void> _copyReply(RemoteBlock block) async {
     if (block.kind != 'assistant') return;
     final targetSession = _sessionId;
@@ -2962,6 +2994,9 @@ class _SessionPageState extends State<SessionPage> {
           ? blocks[index + 1]
           : null,
       onRewind: _openRewindTargets,
+      onDownloadFile: blocks[index].kind == 'assistant' && _session.isOwner
+          ? _downloadLocalFile
+          : null,
       onCopyReply: () => _copyReply(blocks[index]),
       onAttachment: _openAttachment,
       loadAttachment: _loadAttachment,
@@ -3229,6 +3264,7 @@ class _ChatMessage extends StatelessWidget {
     required this.previous,
     required this.next,
     required this.onRewind,
+    required this.onDownloadFile,
     required this.onCopyReply,
     required this.onAttachment,
     required this.loadAttachment,
@@ -3245,6 +3281,7 @@ class _ChatMessage extends StatelessWidget {
   final RemoteBlock? previous;
   final RemoteBlock? next;
   final ValueChanged<RemoteBlock> onRewind;
+  final ValueChanged<String>? onDownloadFile;
   final VoidCallback onCopyReply;
   final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
   final Future<ImageDownload> Function(String id) loadAttachment;
@@ -3342,6 +3379,7 @@ class _ChatMessage extends StatelessWidget {
               text: block.text,
               subdued: system,
               onRewind: () => onRewind(block),
+              onDownloadFile: block.kind == 'assistant' ? onDownloadFile : null,
             ),
         if (block.textBytes != null)
           if (loadingText)
@@ -4176,10 +4214,12 @@ class _MessageMarkdown extends StatefulWidget {
     required this.text,
     this.subdued = false,
     this.onRewind,
+    this.onDownloadFile,
   });
   final String text;
   final bool subdued;
   final VoidCallback? onRewind;
+  final ValueChanged<String>? onDownloadFile;
 
   @override
   State<_MessageMarkdown> createState() => _MessageMarkdownState();
@@ -4275,15 +4315,38 @@ class _MessageMarkdownState extends State<_MessageMarkdown> {
       selectable: true,
       // The Markdown package's default toolbar expects the SDK's old
       // MaterialLocalizations. Use the app's material_ui toolbar instead.
-      contextMenuBuilder: (_, state) => _selectableToolbar(
-        state,
-        widget.onRewind,
-        linkHref: _linkBuilder.hrefAtSelection(
+      contextMenuBuilder: (_, state) {
+        final plainText = state.renderEditable.text?.toPlainText() ?? '';
+        final selectedLink = _linkBuilder.hrefAtSelection(
           state.renderEditable.text,
           state.textEditingValue.selection,
-        ),
-      ),
-      imageBuilder: (_, title, alt) => Text(alt ?? title ?? '图片'),
+        );
+        return _selectableToolbar(
+          state,
+          widget.onRewind,
+          linkHref: selectedLink,
+          downloadPath: selectedLink == null
+              ? localFilePathAtSelection(
+                  plainText,
+                  state.textEditingValue.selection.start,
+                  state.textEditingValue.selection.end,
+                )
+              : localFilePathFromReference(selectedLink),
+          onDownloadFile: widget.onDownloadFile,
+        );
+      },
+      imageBuilder: (uri, title, alt) {
+        final label = alt ?? title ?? '图片';
+        final path = widget.onDownloadFile == null
+            ? null
+            : localFilePathFromReference(uri.toString());
+        if (path == null) return Text(label);
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onLongPress: () => widget.onDownloadFile?.call(path),
+          child: Text(label),
+        );
+      },
       builders: {
         'a': _linkBuilder,
         'pre': _PreformattedBuilder(onRewind: widget.onRewind),
@@ -4396,8 +4459,11 @@ Widget _selectableToolbar(
   EditableTextState state,
   VoidCallback? onRewind, {
   String? linkHref,
+  String? downloadPath,
+  ValueChanged<String>? onDownloadFile,
 }) {
   final items = [...state.contextMenuButtonItems];
+  var customItems = 0;
   if (linkHref != null) {
     final copyIndex = items.indexWhere(
       (item) => item.type == ContextMenuButtonType.copy,
@@ -4413,13 +4479,31 @@ Widget _selectableToolbar(
         },
       ),
     );
+    customItems++;
+  }
+  if (downloadPath != null && onDownloadFile != null) {
+    final copyIndex = items.indexWhere(
+      (item) => item.type == ContextMenuButtonType.copy,
+    );
+    items.insert(
+      copyIndex < 0 ? customItems : copyIndex + 1 + customItems,
+      ContextMenuButtonItem(
+        type: ContextMenuButtonType.custom,
+        label: '下载文件',
+        onPressed: () {
+          state.hideToolbar();
+          onDownloadFile(downloadPath);
+        },
+      ),
+    );
+    customItems++;
   }
   if (onRewind != null) {
     final copyIndex = items.indexWhere(
       (item) => item.type == ContextMenuButtonType.copy,
     );
     items.insert(
-      copyIndex < 0 ? 0 : copyIndex + 1 + (linkHref == null ? 0 : 1),
+      copyIndex < 0 ? customItems : copyIndex + 1 + customItems,
       ContextMenuButtonItem(
         type: ContextMenuButtonType.custom,
         label: '回退到这里',

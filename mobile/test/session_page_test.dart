@@ -85,6 +85,7 @@ class ChatClient extends Fake implements RemoteClient {
   final projectFileEntries = <String, List<JsonMap>>{};
   final projectFileCursors = <String, String>{};
   final attachmentRequests = <String>[];
+  final fileDownloadRequests = <JsonMap>[];
   final imageBegins = <JsonMap>[];
   final fileBegins = <JsonMap>[];
   final fileChunks = <JsonMap>[];
@@ -388,6 +389,21 @@ class ChatClient extends Fake implements RemoteClient {
           'todos': const [],
         });
         return {'type': 'ack', 'accepted': true};
+      case 'file_download':
+        fileDownloadRequests.add(fields);
+        final path = fields['path']! as String;
+        final bytes = Uint8List.fromList([0, 128, 255]);
+        return {
+          'type': 'file_download_chunk',
+          'sessionId': sessionId,
+          'path': path,
+          'name': path.split('/').last,
+          'mime': 'application/octet-stream',
+          'size': bytes.length,
+          'version': 'synthetic-file-version',
+          'offset': fields['offset'],
+          'data': base64Encode(bytes),
+        };
       case 'block_text':
         final blockId = fields['blockId']! as String;
         final field = fields['field']! as String;
@@ -554,6 +570,32 @@ class MemoryFilePicker extends FilePickerPlatform {
   }) async {
     requests.add({'dialogTitle': dialogTitle, 'type': type.name});
     return results.removeAt(0);
+  }
+}
+
+class SavingFilePicker extends FilePickerPlatform {
+  String? savedName;
+  String? savedMime;
+  Uint8List? savedBytes;
+
+  @override
+  Future<Uri?> saveFile({
+    required String fileName,
+    required Uint8List bytes,
+    required String mimeType,
+    String? dialogTitle,
+    String? initialDirectory,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    savedName = fileName;
+    savedMime = mimeType;
+    savedBytes = Uint8List.fromList(bytes);
+    return Uri.file('/synthetic-downloads/$fileName');
   }
 }
 
@@ -5554,6 +5596,100 @@ const answer = 42;
     await tester.pumpAndSettle();
     expect(copied, [firstHref]);
     expect(copied, isNot(contains(secondHref)));
+  });
+
+  testWidgets(
+    'long press on a sandbox link downloads its decoded Chinese path',
+    (tester) async {
+      final previousPicker = FilePickerPlatform.instance;
+      final picker = SavingFilePicker();
+      FilePickerPlatform.instance = picker;
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final client = await openChat(tester, [
+        message(0, '[会议原文](sandbox:/synthetic-omp-downloads/新录音-会议%20原文.txt)'),
+      ]);
+
+      await tester.longPress(find.text('会议原文'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('复制链接'), findsOneWidget);
+      expect(find.text('下载文件'), findsOneWidget);
+      await tester.tap(find.text('下载文件'));
+      await tester.pumpAndSettle();
+      expect(
+        client.fileDownloadRequests.single['path'],
+        '/synthetic-omp-downloads/新录音-会议 原文.txt',
+      );
+      expect(picker.savedName, '新录音-会议 原文.txt');
+      expect(picker.savedMime, 'application/octet-stream');
+      expect(picker.savedBytes, [0, 128, 255]);
+    },
+  );
+
+  testWidgets(
+    'long press on a local Markdown image downloads the source file',
+    (tester) async {
+      final previousPicker = FilePickerPlatform.instance;
+      final picker = SavingFilePicker();
+      FilePickerPlatform.instance = picker;
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final client = await openChat(tester, [
+        message(0, '![会议附件](sandbox:/synthetic-omp-downloads/会议附件.pdf)'),
+      ]);
+
+      await tester.longPress(find.text('会议附件'));
+      await tester.pumpAndSettle();
+
+      expect(
+        client.fileDownloadRequests.single['path'],
+        '/synthetic-omp-downloads/会议附件.pdf',
+      );
+      expect(picker.savedName, '会议附件.pdf');
+      expect(picker.savedBytes, [0, 128, 255]);
+    },
+  );
+
+  testWidgets(
+    'long press on a word in an inline file path resolves the whole path',
+    (tester) async {
+      final previousPicker = FilePickerPlatform.instance;
+      final picker = SavingFilePicker();
+      FilePickerPlatform.instance = picker;
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final path = '/synthetic-omp-downloads/会议记录.txt';
+      final client = await openChat(tester, [message(0, '`$path`')]);
+      final reference = find.byWidgetPredicate(
+        (widget) => widget is EditableText && widget.controller.text == path,
+      );
+
+      await tester.longPress(reference);
+      await tester.pumpAndSettle();
+      expect(find.text('下载文件'), findsOneWidget);
+      await tester.tap(find.text('下载文件'));
+      await tester.pumpAndSettle();
+
+      expect(client.fileDownloadRequests.single['path'], path);
+      expect(picker.savedName, '会议记录.txt');
+    },
+  );
+
+  testWidgets('collaborators can copy but cannot download host file links', (
+    tester,
+  ) async {
+    await openChat(
+      tester,
+      [message(0, '[会议原文](sandbox:/synthetic-omp-downloads/会议原文.txt)')],
+      identityId: 'guest',
+      snapshot: {
+        'rights': {'mode': 'read'},
+      },
+    );
+
+    await tester.longPress(find.text('会议原文'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('复制链接'), findsOneWidget);
+    expect(find.text('下载文件'), findsNothing);
   });
 
   testWidgets(

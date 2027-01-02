@@ -101,6 +101,7 @@ enum RouteKind {
 	Report,
 	QuotaReset,
 	BlockText,
+	FileDownload,
 	ProjectFiles,
 	ResumeSessions,
 	ResumeSession,
@@ -1872,7 +1873,7 @@ impl Relay {
 		{
 			return Err("owner_required");
 		}
-		if matches!(payload_type, "resume_sessions" | "resume_session")
+		if matches!(payload_type, "file_download" | "resume_sessions" | "resume_session")
 			&& client.device.identity_id != instance.owner_id
 		{
 			return Err("owner_required");
@@ -1980,6 +1981,7 @@ impl Relay {
 					"report" => RouteKind::Report,
 					"quota_reset" => RouteKind::QuotaReset,
 					"block_text" => RouteKind::BlockText,
+					"file_download" => RouteKind::FileDownload,
 					"project_files" => RouteKind::ProjectFiles,
 					"resume_sessions" => RouteKind::ResumeSessions,
 					"resume_session" => RouteKind::ResumeSession,
@@ -1997,6 +1999,12 @@ impl Relay {
 						.get("path")
 						.and_then(Value::as_str)
 						.map(str::to_owned)
+				} else if payload_type == "file_download" {
+					payload
+						.get("path")
+						.and_then(Value::as_str)
+						.zip(payload.get("offset").and_then(Value::as_u64))
+						.map(|(path, offset)| format!("{path}\n{offset}"))
 				} else {
 					None
 				},
@@ -2104,6 +2112,8 @@ impl Relay {
 				|| matches!(pending.kind, RouteKind::Report | RouteKind::QuotaReset)
 				|| (pending.kind == RouteKind::BlockText
 					&& !matches!(payload_type, "block_text" | "error"))
+				|| (pending.kind == RouteKind::FileDownload
+					&& !matches!(payload_type, "file_download_chunk" | "error"))
 				|| (pending.kind == RouteKind::ProjectFiles
 					&& !matches!(payload_type, "project_files_result" | "error"))
 				|| (pending.kind == RouteKind::ResumeSessions
@@ -2117,6 +2127,13 @@ impl Relay {
 			&& pending
 				.as_ref()
 				.is_none_or(|pending| pending.kind != RouteKind::BlockText)
+		{
+			return Err("request_not_found");
+		}
+		if payload_type == "file_download_chunk"
+			&& pending
+				.as_ref()
+				.is_none_or(|pending| pending.kind != RouteKind::FileDownload)
 		{
 			return Err("request_not_found");
 		}
@@ -2151,6 +2168,27 @@ impl Relay {
 				!= payload.get("sessionId").and_then(Value::as_str)
 		{
 			return Err("stale_session");
+		}
+		if payload_type == "file_download_chunk" {
+			if recipient
+				.subscription
+				.as_ref()
+				.map(|subscription| subscription.session_id.as_str())
+				!= payload.get("sessionId").and_then(Value::as_str)
+			{
+				return Err("stale_session");
+			}
+			let operation = pending
+				.as_ref()
+				.and_then(|pending| pending.operation.as_deref());
+			let actual_operation = payload
+				.get("path")
+				.and_then(Value::as_str)
+				.zip(payload.get("offset").and_then(Value::as_u64))
+				.map(|(path, offset)| format!("{path}\n{offset}"));
+			if operation != actual_operation.as_deref() {
+				return Err("invalid_payload");
+			}
 		}
 		if payload_type == "project_files_result" {
 			if recipient
@@ -4415,6 +4453,26 @@ fn validate_routed_request(payload: &Value) -> bool {
 					.and_then(Value::as_u64)
 					.is_some_and(valid_chunk_offset)
 		},
+		Some("file_download") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			has_only_fields(object, &["type", "id", "sessionId", "path", "offset"])
+				&& payload
+					.get("sessionId")
+					.and_then(Value::as_str)
+					.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+				&& payload
+					.get("path")
+					.and_then(Value::as_str)
+					.is_some_and(|path| {
+						!path.is_empty() && valid_text(path, MAX_PROJECT_FILE_PATH_BYTES)
+					})
+				&& payload
+					.get("offset")
+					.and_then(Value::as_u64)
+					.is_some_and(valid_chunk_offset)
+		},
 		Some("file_begin") => {
 			let Some(object) = payload.as_object() else {
 				return false;
@@ -4790,6 +4848,64 @@ fn validate_response_payload(payload: &Value) -> bool {
 				&& offset < size
 				&& decoded_size == MAX_IMAGE_CHUNK_BYTES.min((size - offset) as usize)
 		},
+		Some("file_download_chunk") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			let Some(data) = payload.get("data").and_then(Value::as_str) else {
+				return false;
+			};
+			let Some(size) = payload.get("size").and_then(Value::as_u64) else {
+				return false;
+			};
+			let Some(offset) = payload.get("offset").and_then(Value::as_u64) else {
+				return false;
+			};
+			let Some(decoded_size) = decode_chunk(data).map(|bytes| bytes.len()) else {
+				return false;
+			};
+			has_only_fields(object, &[
+				"type",
+				"id",
+				"sessionId",
+				"path",
+				"name",
+				"mime",
+				"size",
+				"offset",
+				"version",
+				"data",
+			]) && payload
+				.get("sessionId")
+				.and_then(Value::as_str)
+				.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+				&& payload
+					.get("path")
+					.and_then(Value::as_str)
+					.is_some_and(|path| {
+						!path.is_empty() && valid_text(path, MAX_PROJECT_FILE_PATH_BYTES)
+					})
+				&& payload
+					.get("name")
+					.and_then(Value::as_str)
+					.is_some_and(valid_file_name)
+				&& payload
+					.get("mime")
+					.and_then(Value::as_str)
+					.is_some_and(valid_file_mime)
+				&& payload
+					.get("version")
+					.and_then(Value::as_str)
+					.is_some_and(|version| !version.is_empty() && valid_text(version, 256))
+				&& size <= MAX_FILE_BYTES
+				&& offset <= MAX_SAFE_INTEGER
+				&& offset.is_multiple_of(MAX_IMAGE_CHUNK_BYTES as u64)
+				&& (if size == 0 {
+					offset == 0 && decoded_size == 0
+				} else {
+					offset < size && decoded_size == MAX_IMAGE_CHUNK_BYTES.min((size - offset) as usize)
+				})
+		},
 		Some("file_upload") => {
 			let Some(object) = payload.as_object() else {
 				return false;
@@ -5029,6 +5145,7 @@ fn is_request_type(kind: &str) -> bool {
 			| "history"
 			| "block_text"
 			| "attachment"
+			| "file_download"
 			| "file_begin"
 			| "file_chunk"
 			| "file_cancel"
@@ -5935,6 +6052,74 @@ mod tests {
 		let private_history_denied = test_receive_json(&mut collaborator_socket).await;
 		assert_eq!(private_history_denied["type"], "error");
 		assert_eq!(private_history_denied["code"], "owner_required");
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"file_download",
+						"id":"collaborator-file-download",
+						"sessionId":"session",
+						"path":"/outside/private.bin",
+						"offset":0
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("attempt collaborator local-file download");
+		let file_download_denied = test_receive_json(&mut collaborator_socket).await;
+		assert_eq!(file_download_denied["type"], "error");
+		assert_eq!(file_download_denied["code"], "owner_required");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"file_download",
+						"id":"owner-file-download",
+						"sessionId":"session",
+						"path":"../outside/meeting.bin",
+						"offset":0
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("request owner local-file download");
+		let file_download_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(file_download_request["payload"]["type"], "file_download");
+		assert_eq!(file_download_request["payload"]["path"], "../outside/meeting.bin");
+		assert_eq!(file_download_request["payload"]["offset"], 0);
+		test_host_deliver(
+			&mut desktop_socket,
+			owner_connection_id,
+			"owner-file-download-result",
+			json!({
+				"type":"file_download_chunk",
+				"id":"owner-file-download",
+				"sessionId":"session",
+				"path":"../outside/meeting.bin",
+				"name":"meeting.bin",
+				"mime":"application/octet-stream",
+				"size":3,
+				"version":"synthetic-version",
+				"offset":0,
+				"data":"AID/"
+			}),
+		)
+		.await;
+		let file_download_result = test_receive_json(&mut phone_socket).await;
+		assert_eq!(file_download_result["payload"]["type"], "file_download_chunk");
+		assert_eq!(file_download_result["payload"]["data"], "AID/");
+
 		phone_socket
 			.send(ClientMessage::Text(
 				json!({
@@ -9492,6 +9677,49 @@ setTimeout(() => fail(6), 5000);
 		});
 		assert!(validate_response_payload(&response));
 		response["offset"] = Value::from(0);
+		assert!(!validate_response_payload(&response));
+	}
+
+	#[test]
+	fn local_file_download_frames_are_bounded_and_match_the_requested_range() {
+		use base64::Engine;
+
+		let request = json!({
+			"type":"file_download",
+			"id":"download-1",
+			"sessionId":"session",
+			"path":"../outside/arbitrary.bin",
+			"offset":0
+		});
+		assert!(validate_routed_request(&request));
+		let mut invalid_request = request.clone();
+		invalid_request["offset"] = Value::from(1);
+		assert!(!validate_routed_request(&invalid_request));
+		invalid_request = request.clone();
+		invalid_request["path"] = Value::String("x".repeat(MAX_PROJECT_FILE_PATH_BYTES + 1));
+		assert!(!validate_routed_request(&invalid_request));
+
+		let final_byte = base64::engine::general_purpose::STANDARD.encode([42]);
+		let mut response = json!({
+			"type":"file_download_chunk",
+			"id":"download-1",
+			"sessionId":"session",
+			"path":"../outside/arbitrary.bin",
+			"name":"arbitrary.bin",
+			"mime":"application/octet-stream",
+			"size":MAX_IMAGE_CHUNK_BYTES + 1,
+			"version":"1:2:3",
+			"offset":MAX_IMAGE_CHUNK_BYTES,
+			"data":final_byte
+		});
+		assert!(validate_response_payload(&response));
+		response["offset"] = Value::from(0);
+		assert!(!validate_response_payload(&response));
+		response["size"] = Value::from(0);
+		response["offset"] = Value::from(0);
+		response["data"] = Value::String(String::new());
+		assert!(validate_response_payload(&response));
+		response["data"] = Value::String(final_byte);
 		assert!(!validate_response_payload(&response));
 	}
 
